@@ -14,6 +14,8 @@ python3 -m venv .venv
 
 Use `py -3` instead of `python3` on Windows. Keep inspection files and credentials outside the repository.
 
+Install dependencies with `.venv/bin/python -m pip install -r requirements.txt`.
+
 ## Source history
 
 This repository was assembled from saved source snapshots, not an original Git log. Commit dates represent reconstructed milestones. The `Assembled-at` trailer records when the history was built.
