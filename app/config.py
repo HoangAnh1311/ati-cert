@@ -1,0 +1,64 @@
+import os
+import secrets
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_env() -> None:
+    env_file = BASE_DIR / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+_load_env()
+
+DATA_DIR = Path(os.getenv("GSKT_DATA_DIR", str(BASE_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+TEMPLATE_PATH = Path(os.getenv("GSKT_TEMPLATE", str(BASE_DIR / "templates" / "certificate.docx")))
+SEED_CATALOG_PATH = BASE_DIR / "app" / "seed_catalog.json"
+
+APP_PASSWORD = os.getenv("GSKT_PASSWORD", "")
+SESSION_DAYS = int(os.getenv("GSKT_SESSION_DAYS", "14"))
+
+
+def _secret() -> str:
+    value = os.getenv("GSKT_SECRET")
+    if value:
+        return value
+    key_file = DATA_DIR / "secret.key"
+    if not key_file.exists():
+        key_file.write_text(secrets.token_hex(32))
+        key_file.chmod(0o600)
+    return key_file.read_text().strip()
+
+
+SECRET = _secret()
+
+VISION_BASE_URL = os.getenv("VISION_BASE_URL", "http://127.0.0.1:8811/v1")
+VISION_API_KEY = os.getenv("VISION_API_KEY", "EMPTY")
+VISION_MODEL = os.getenv("VISION_MODEL", "gskt-vl")
+VISION_CONCURRENCY = int(os.getenv("VISION_CONCURRENCY", "8"))
+# "none": keep only the thumbnail and the AI result (the 2000px copy is deleted once read); "full": keep everything
+IMAGE_STORE = os.getenv("GSKT_IMAGE_STORE", "none")
+BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "")
+OPENFDA_API_KEY = os.getenv("OPENFDA_API_KEY", "")
+VISION_TIMEOUT = float(os.getenv("VISION_TIMEOUT", "120"))
+
+RETENTION_DAYS = int(os.getenv("GSKT_RETENTION_DAYS", "90"))
+MAX_SIDE = int(os.getenv("GSKT_MAX_SIDE", "2000"))
+THUMB_SIDE = int(os.getenv("GSKT_THUMB_SIDE", "360"))
+MAX_UPLOAD_MB = int(os.getenv("GSKT_MAX_UPLOAD_MB", "40"))
+MAX_PIXELS = int(os.getenv("GSKT_MAX_PIXELS", "60000000"))
+NORMALIZE_CONCURRENCY = int(os.getenv("GSKT_NORMALIZE_CONCURRENCY", "2"))
+# transient vision failures (timeout, 429, 5xx) are retried with backoff base * 2^n seconds before the image is marked error
+VISION_RETRIES = int(os.getenv("VISION_RETRIES", "5"))
+VISION_RETRY_BASE = float(os.getenv("VISION_RETRY_BASE", "5"))
+VISION_HEALTH_TIMEOUT = float(os.getenv("VISION_HEALTH_TIMEOUT", "15"))
