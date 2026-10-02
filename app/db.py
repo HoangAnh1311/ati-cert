@@ -48,3 +48,102 @@ _conn.executescript(
     );
     """
 )
+_columns = {r["name"] for r in _conn.execute("PRAGMA table_info(images)")}
+if "attempt" not in _columns:
+    _conn.execute("ALTER TABLE images ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+if "updated_at" not in _columns:
+    _conn.execute("ALTER TABLE images ADD COLUMN updated_at REAL")
+    _conn.execute("UPDATE images SET updated_at=created_at")
+if "content_sha" not in _columns:
+    _conn.execute("ALTER TABLE images ADD COLUMN content_sha TEXT")
+NOW_SQL = "((julianday('now') - 2440587.5) * 86400.0)"
+# updated_at is maintained by triggers so every UPDATE (status, ai, key_main, purge…) is seen by `since` polling.
+_conn.executescript(
+    f"""
+    CREATE INDEX IF NOT EXISTS idx_images_updated ON images(cert_id, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_images_content ON images(cert_id, content_sha);
+    CREATE INDEX IF NOT EXISTS idx_images_status ON images(status);
+    CREATE TABLE IF NOT EXISTS deleted_images (
+        id TEXT PRIMARY KEY,
+        cert_id TEXT NOT NULL,
+        deleted_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_deleted_cert ON deleted_images(cert_id, deleted_at);
+    CREATE TRIGGER IF NOT EXISTS images_touch_insert AFTER INSERT ON images WHEN NEW.updated_at IS NULL
+    BEGIN UPDATE images SET updated_at={NOW_SQL} WHERE id=NEW.id; END;
+    CREATE TRIGGER IF NOT EXISTS images_touch_update AFTER UPDATE ON images WHEN NEW.updated_at IS OLD.updated_at
+    BEGIN UPDATE images SET updated_at={NOW_SQL} WHERE id=NEW.id; END;
+    CREATE TRIGGER IF NOT EXISTS images_tombstone AFTER DELETE ON images
+    BEGIN INSERT OR REPLACE INTO deleted_images(id, cert_id, deleted_at) VALUES(OLD.id, OLD.cert_id, {NOW_SQL}); END;
+    """
+)
+_conn.commit()
+
+
+def execute(sql: str, params: tuple = ()) -> int:
+    with _lock:
+        cursor = _conn.execute(sql, params)
+        _conn.commit()
+        return cursor.rowcount
+
+
+def db_now() -> float:
+    """SQLite's clock, the one the updated_at triggers use."""
+    return query_one(f"SELECT {NOW_SQL} AS t")["t"]
+
+
+def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    with _lock:
+        return _conn.execute(sql, params).fetchall()
+
+
+def query_one(sql: str, params: tuple = ()) -> Optional[sqlite3.Row]:
+    with _lock:
+        return _conn.execute(sql, params).fetchone()
+
+
+def kv_get(key: str, default: Any = None) -> Any:
+    row = query_one("SELECT value FROM kv WHERE key=?", (key,))
+    return json.loads(row["value"]) if row else default
+
+
+def kv_set(key: str, value: Any) -> None:
+    execute(
+        "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, json.dumps(value, ensure_ascii=False)),
+    )
+
+
+def kv_update(key: str, update: Callable[[Any], Any], default: Any = None) -> Any:
+    """Read-modify-write one kv entry atomically (concurrent writers would otherwise drop each other's changes)."""
+    with _lock:
+        value = update(kv_get(key, default))
+        kv_set(key, value)
+        return value
+
+
+def image_to_dict(row: sqlite3.Row, lite: bool = False) -> dict:
+    ai = json.loads(row["ai"]) if row["ai"] else None
+    if lite and ai:
+        ai["has_text"] = bool(ai.pop("text", ""))
+    return {
+        "id": row["id"],
+        "group_id": row["group_id"],
+        "unit": row["unit"],
+        "sha256": row["sha256"],
+        "filename": row["filename"],
+        "has_original": bool(row["key_original"]),
+        "has_main": bool(row["key_main"]),
+        "original_size": row["original_size"],
+        "taken_at": row["taken_at"],
+        "status": row["status"],
+        "attempt": row["attempt"],
+        "ai": ai,
+        "error": row["error"],
+        "purged": bool(row["purged"]),
+        "created_at": row["created_at"],
+    }
+
+
+def now() -> float:
+    return time.time()
