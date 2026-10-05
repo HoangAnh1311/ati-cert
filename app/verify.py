@@ -312,3 +312,100 @@ def _lookalike(sn: str, view, hit) -> tuple[str, str, Optional[float]]:
     return sn, f"OCR đọc SN là {printed} (ký tự dễ nhầm O/0, I/1…) – kiểm tra lại ảnh", 0.55
 
 
+async def _locate(value: str, jpeg: bytes, cache: dict):
+    """The OCR view where value is printed and its position: upright, then 2× bands, then rotated 90/270."""
+    for key in (0, "bands", 90, 270):
+        if key not in cache:
+            async with _gate:
+                cache[key] = await asyncio.to_thread(_bands, jpeg) if key == "bands" else [await asyncio.to_thread(_ocr, jpeg, key)]
+        for view in cache[key]:
+            hit = _find(value, view[0])
+            if hit:
+                return view, hit
+    return cache[0][0], None
+
+
+async def _ground_sn(sn: str, result: dict, jpeg: bytes, cache: dict) -> tuple[str, str, str, Optional[float], Optional[bool]]:
+    """(value, note, dropped value, confidence cap, verdict): verdict True kept, False rejected,
+    None printed but no marker seen (rejected alone, kept as a sibling of a marked serial)."""
+    view, hit = await _locate(sn, jpeg, cache)
+    if not hit:
+        base = cache[0][0]
+        part = _printed_prefix(sn, base[0])
+        if part and await _marker_check(base, part[:2]):
+            return part[2], f"SN AI đọc thừa “{_norm(sn)[len(_norm(part[2])):]}” (mã in gần đó) – đã lấy đúng theo tem: {part[2]}", "", 0.7, True
+        return "", f"Bỏ SN {sn}: không thấy số này trên ảnh", "", None, False
+    verdict = await _marker_check(view, hit)
+    no_marker = f"Bỏ SN {sn}: không có ký hiệu số series (SN, S/N, Serial, (21)…) đứng trước"
+    if verdict is False:
+        return "", no_marker, sn, None, False
+    value, note, cap = _lookalike(sn, view, hit)
+    if verdict is None:
+        if not _ai_marker(result.get("text", ""), sn):
+            return value, no_marker, sn, cap, None
+        note = "; ".join(filter(None, [note, "Ảnh mờ/nhỏ: OCR không đọc rõ ký hiệu S/N, AI đọc thấy – kiểm tra lại ảnh"]))
+        cap = min(cap or 1.0, 0.55)
+    return value, note, "", cap, True
+
+
+def _drop(result: dict, photo: str, note: str) -> dict:
+    return {**result, "kind": "none", "photo": photo, "sn": "", "sn_list": [], "model": "", "ref": "", "product": "", "year": "",
+            "mfg_date": "", "maker": "", "country": "", "confidence": 0.0, "check": note}
+
+
+async def ground(result: dict, jpeg: bytes) -> dict:
+    """Return the vision result corrected by OCR evidence (adds a short 'check' note when something was removed)."""
+    sn = result.get("sn") or ""
+    if result.get("photo", "tem") != "tem" or (result.get("kind") == "none" and not sn):
+        return result
+    if result.get("kind") == "none":
+        result = {**result, "kind": "other"}
+    async with _gate:
+        try:
+            base = await asyncio.to_thread(_ocr, jpeg)
+        except Exception:
+            log.exception("OCR failed, keeping vision result unverified")
+            return result
+    lines = base[0]
+    ocr_text = "\n".join(lines)
+    if len(_norm(ocr_text)) < MIN_LABEL_CHARS:
+        return _drop(result, "thiet_bi", "Không đọc được chữ nào trên ảnh – không phải ảnh tem")
+    if _is_shipping(ocr_text) or _is_shipping(result.get("text", "")):
+        return _drop(result, "van_chuyen", "Tem vận chuyển / kiện hàng – không phải tem thiết bị")
+    support = _text_support(result.get("text", ""), ocr_text)
+    if support < 0.3:
+        return _drop(result, "khac", f"Chữ AI đọc không khớp chữ thật trên ảnh ({support:.0%}) – bỏ để tránh tem bịa")
+
+    result = gs1_fix(result, ocr_text)
+    sn = result.get("sn") or ""
+    sns = [s for s in result.get("sn_list") or [] if s] or _split_by_ocr(sn, lines) or ([sn] if sn else [])
+    cache = {0: [base]}
+    checks = [await _ground_sn(s, result, jpeg, cache) for s in sns]
+    marked = any(c[4] for c in checks)
+    notes, kept, dropped = [], [], ""
+    for value, note, drop, cap, verdict in checks:
+        if verdict or (verdict is None and marked):
+            kept.append(value)
+            if cap is not None:
+                result = {**result, "confidence": min(float(result.get("confidence") or 0), cap)}
+            if verdict and note:
+                notes.append(note)
+        else:
+            dropped = dropped or drop
+            notes.append(note)
+    if not kept:
+        notes.append("Tem không có ký hiệu số series – không tính là tem")
+        return {**result, "kind": "none", "photo": "khong_sn", "sn": "", "sn_list": [], "dropped_sn": dropped, "check": "; ".join(notes)}
+    seen = [line for views in cache.values() for view in views for line in view[0]]
+    for field in ("model", "ref"):
+        value = result.get(field) or ""
+        if value and _norm(value) and not _find(value, seen) and _text_support(value, "\n".join(seen)) < 0.5:
+            notes.append(f"Bỏ {field} {value}: không thấy trên ảnh")
+            result = {**result, field: ""}
+    if not (result.get("model") or "").strip() and not (result.get("ref") or "").strip():
+        notes.append("Tem không có model hay ký mã hiệu – không tính là tem")
+        return {**result, "kind": "none", "photo": "khong_model", "sn": "", "sn_list": [], "check": "; ".join(notes)}
+    out = {**result, "sn": kept[0], "sn_list": kept if len(kept) > 1 else []}
+    if notes:
+        out["check"] = "; ".join(notes)
+    return out
