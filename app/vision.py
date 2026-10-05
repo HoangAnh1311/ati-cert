@@ -230,3 +230,76 @@ def normalize_result(result: dict, kinds: list[str]) -> dict:
     }
 
 
+async def _complete(client: httpx.AsyncClient, payload: dict) -> str:
+    resp = await client.post(
+        f"{config.VISION_BASE_URL}/chat/completions",
+        json=payload,
+        headers={"Authorization": f"Bearer {config.VISION_API_KEY}"},
+    )
+    resp.raise_for_status()
+    content = resp.json()["choices"][0]["message"]["content"] or ""
+    return re.sub(r"^```(?:json)?|```$", "", content.strip()).strip()
+
+
+_FIELD_RE = re.compile(r'"(\w+)"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)')
+
+
+def _parse(content: str) -> Optional[dict]:
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    fields = {key: json.loads(value) for key, value in _FIELD_RE.findall(content)}
+    return fields if fields.get("photo") and fields.get("photo") != "tem" or fields.get("kind") and "sn" in fields else None
+
+
+async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] = None) -> dict:
+    rows = labeled_rows(item)
+    kinds = [r["key"] for r in rows] + ["other", "none"]
+    candidates = "\n".join(
+        f"- {r['key']}: {r['ten']}" + (f" (model {r['model']})" if r["model"] else "") + (f". Gợi ý: {r['nhan_dien']}" if r["nhan_dien"] else "")
+        for r in rows
+    )
+    prompt = PROMPT.format(
+        group_name=item.get("ten_hang") or "chưa xác định",
+        group_model=item.get("model") or "chưa biết, hãy đọc từ tem",
+        candidates=candidates,
+    )
+    payload = {
+        "model": config.VISION_MODEL,
+        "temperature": 0,
+        "max_tokens": 700,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "label", "schema": _schema(kinds)}},
+    }
+    own_client = client is None
+    client = client or httpx.AsyncClient(timeout=config.VISION_TIMEOUT)
+    try:
+        result = _parse(await _complete(client, payload))
+        if result is None:
+            payload["frequency_penalty"] = 0.5
+            payload["messages"][0]["content"][1]["text"] += "\n- text: tối đa 5 dòng ngắn, không lặp lại."
+            result = _parse(await _complete(client, payload))
+        if result is None:
+            raise ValueError("AI trả kết quả không hợp lệ")
+        return normalize_result(result, kinds)
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+async def health() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            resp = await client.get(f"{config.VISION_BASE_URL}/models", headers={"Authorization": f"Bearer {config.VISION_API_KEY}"})
+            return resp.status_code == 200
+    except Exception:
+        return False
