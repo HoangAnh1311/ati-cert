@@ -234,3 +234,81 @@ def _sn_marker_ok(lines: list[str], boxes: list, im: Optional[Image.Image], hit:
     return verdict
 
 
+def _text_support(model_text: str, ocr_text: str) -> float:
+    tokens = {_norm(t) for t in re.findall(r"[0-9A-Za-zÀ-ỹ][0-9A-Za-zÀ-ỹ./-]{3,}", model_text or "")}
+    tokens = {t for t in tokens if len(t) >= 4}
+    if not tokens:
+        return 1.0
+    hay = _norm(ocr_text)
+    return sum(1 for t in tokens if t in hay) / len(tokens)
+
+
+def _is_shipping(text: str) -> bool:
+    return len(set(m.group(0).upper() for m in SHIPPING_WORDS.finditer(text or ""))) >= 2
+
+
+async def _marker_check(view, hit) -> Optional[bool]:
+    async with _gate:
+        return await asyncio.to_thread(_sn_marker_ok, view[0], view[1], view[2], hit)
+
+
+def gs1(text: str) -> dict:
+    """GS1 human-readable fields {AI: value}: "(01)0888…(11)240515(21)4712" -> {"01": "0888…", "11": "240515", "21": "4712"}."""
+    return {ai: value for ai, value in GS1.findall(text or "")}
+
+
+def gs1_fix(result: dict, text: str) -> dict:
+    """In GS1 the serial is (21), never (01) GTIN, (10) LOT, (11)/(17) dates or any other AI value."""
+    fields = gs1(text)
+    if not fields:
+        return result
+    out = dict(result)
+    marker = re.match(r"\s*\((\d{2,4})\)", out.get("sn_marker") or "")
+    other = {_norm(v) for k, v in fields.items() if k != "21"}
+    if out.get("sn") and (_norm(out["sn"]) in other or (marker and marker.group(1) != "21")):
+        out["sn"] = fields.get("21", "")
+        out["sn_marker"] = "(21)" if out["sn"] else ""
+        out["sn_list"] = []
+    if fields.get("21") and _norm(out.get("ref")) == _norm(fields["21"]):
+        out["ref"] = ""
+    date = re.fullmatch(r"(\d{2})(\d{2})\d{2}", fields.get("11", ""))
+    if date and 1 <= int(date.group(2)) <= 12:
+        out["mfg_date"], out["year"] = date.group(0), "20" + date.group(1)
+    return out
+
+
+def split_sns(text: str) -> list[str]:
+    """Several serials of one box ("21A0011 21A0012", "…678, …679"): only same-length tokens of 6+ chars, so a spaced
+    serial ("3601 2400 8755") stays one."""
+    parts = [p for p in re.split(r"[,;\s]+", (text or "").strip(" ;,.")) if p]
+    if len(parts) >= 2 and all(len(_norm(p)) >= 6 for p in parts) and len({len(_norm(p)) for p in parts}) == 1:
+        return parts
+    return []
+
+
+def _split_by_ocr(sn: str, lines: list[str]) -> list[str]:
+    """The model glued a printed list of serials into one value."""
+    target = _norm(sn)
+    for line in lines:
+        tokens = [t for t in re.split(r"[\s,;]+", re.sub(r"^.*?[:：]", "", line)) if _norm(t)]
+        for a in range(len(tokens)):
+            for b in range(a + 2, len(tokens) + 1):
+                if "".join(_norm(t) for t in tokens[a:b]) == target and split_sns(" ".join(tokens[a:b])):
+                    return tokens[a:b]
+    return []
+
+
+def _lookalike(sn: str, view, hit) -> tuple[str, str, Optional[float]]:
+    """Printed source wins over the model on look-alike characters (O/0, I/1, S/5…) when OCR is confident about that line."""
+    i, pos = hit
+    target = _norm(sn)
+    printed = _norm(view[0][i])[pos:pos + len(target)]
+    if printed == target or printed.translate(LOOKALIKE) != target.translate(LOOKALIKE):
+        return sn, "", None
+    if view[3][i] >= 0.9:
+        chars = iter(printed)
+        fixed = "".join(next(chars) if re.match(r"[0-9A-Za-z]", c) else c for c in sn)
+        return fixed, f"SN theo chữ in trên tem (O/0, I/1…), AI đọc {sn}", None
+    return sn, f"OCR đọc SN là {printed} (ký tự dễ nhầm O/0, I/1…) – kiểm tra lại ảnh", 0.55
+
+
