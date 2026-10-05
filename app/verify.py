@@ -1,0 +1,236 @@
+"""Ground the vision model's answer in what is actually printed on the photo.
+
+A vision LLM will happily invent a plausible label for a wide shot of a crate, and treats any
+long number as a serial. An independent OCR pass (RapidOCR, CPU) is used as evidence:
+  * the label text the model returns must largely appear in the OCR text, otherwise it is invented;
+  * the serial number must appear in the OCR text and sit after a serial-number marker
+    (SN, S/N, Serial, SER, (21), N°, a bare "No."), never after LOT / REF / P/N / PO / package markers;
+  * shipping / logistics labels are not equipment labels;
+  * a label needs a serial number plus a model (or a product code / REF when no model is printed).
+"""
+import asyncio
+import io
+import logging
+import re
+from typing import Optional
+
+from PIL import Image
+
+log = logging.getLogger("gskt")
+
+_engine = None
+_gate = asyncio.Semaphore(4)
+
+SN_MARKER = re.compile(
+    r"(?i)(?:\bS\s*/\s*N\b|\bSN\b|\bS\.N\.?|\bSERIAL|\bSER\b|\bSERIE\b|\bSÉRIE\b|\bSERIEN|\bSERIENNUMMER\b|\bNUMERO DE SERIE\b|"
+    r"\bSERIAL\s*#|\bSERVICE\s*TAG\b|\(21\)|N°|Nº|№|\bN[UÚ]MERO DE S[EÉ]RIE\b|\bSNO\b|\bS\.\s*NO\b|"
+    r"製造番号|製造號碼|製造NO|序列号|序列號|出厂编号|出廠編號|机号|機番|シリアル|제조번호|일련번호|시리얼)"
+)
+BARE_NO = re.compile(r"(?i)^\s*(?:NO|N0)\s*[.:#]?\s*$")
+NOT_SN_MARKER = re.compile(
+    r"(?i)(\bLOT\b|\bBATCH\b|\bREF\b|\bCAT\b|\bP\s*/\s*N\b|\bP\s*/\s*T\b|\bPART\b|\bPO\b|\bP\.O\.|\bORDER\b|\bMODEL\b|\bTYPE\b|\bBOARD\b|"
+    r"\bPKG\b|\bCONT\b|\bPRO\b|\bAWB\b|\bHAWB\b|\bMAWB\b|\bINVOICE\b|\bTRACKING\b|\bUDI\b|\(01\)|\(10\)|\(11\)|\(17\)|\bQTY\b|\bGTIN\b|\bCASE\b)"
+)
+SHIPPING_WORDS = re.compile(
+    r"(?i)\b(HAWB|MAWB|AWB|CONSIGNEE|SHIPPER|SHIP TO|SHIP FROM|DESTINATION|DEST|PALLET|PKG|CONT|BULTOS|CAJAS|CARGA|"
+    r"FREIGHT|TRACKING|PRO\s*#|GROSS WEIGHT|NET WEIGHT|G\.W|N\.W|S\.MARKS|SHIPPING MARK|CARTON|LAGERADRESSE|FRAGT|"
+    r"PO#|PO NO|PACKING LIST|INVOICE|\d+\s*(?:OF|DE|/)\s*\d+\s*(?:CAJAS|BOXES|PKGS|CTNS))\b"
+)
+
+MIN_LABEL_CHARS = 12
+GS1 = re.compile(r"\((\d{2,4})\)\s*([0-9A-Za-z][^()\s]*)")
+LOOKALIKE = str.maketrans({"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "G": "6"})
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^0-9A-Z]", "", (text or "").upper())
+
+
+def _lev_at_most(a: str, b: str, limit: int) -> bool:
+    if abs(len(a) - len(b)) > limit:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > limit:
+            return False
+        prev = cur
+    return prev[-1] <= limit
+
+
+def _engine_get():
+    global _engine
+    if _engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _engine = RapidOCR()
+    return _engine
+
+
+def _jpeg(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _ocr(jpeg: bytes, rotate: int = 0) -> tuple[list[str], list, Optional[Image.Image], list[float]]:
+    """OCR lines, their boxes, the (rotated) image they refer to, and the line scores."""
+    im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    if rotate:
+        im = im.rotate(rotate, expand=True)
+    result, _ = _engine_get()(_jpeg(im) if rotate else jpeg)
+    result = result or []
+    return [r[1] for r in result], [r[0] for r in result], im, [float(r[2]) for r in result]
+
+
+def _bands(jpeg: bytes) -> list[tuple]:
+    """OCR of 3 overlapping horizontal bands at 2×: the detector downsizes wide images and loses long thin lines (GS1 text)."""
+    im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    h = im.height
+    views = []
+    for top in (0, h // 3, h // 2):
+        crop = im.crop((0, top, im.width, min(h, top + h // 2)))
+        crop = crop.resize((crop.width * 2, crop.height * 2))
+        result, _ = _engine_get()(_jpeg(crop))
+        result = result or []
+        views.append(([r[1] for r in result], [r[0] for r in result], crop, [float(r[2]) for r in result]))
+    return views
+
+
+def _ocr_lines(jpeg: bytes, rotate: int = 0) -> list[str]:
+    return _ocr(jpeg, rotate)[0]
+
+
+def _marker_near_box(im: Image.Image, box) -> Optional[bool]:
+    """Re-read the strip left of and the line above a value: markers printed in boxes or inverted are often missed by full-page OCR."""
+    xs = [p[0] for p in box]
+    ys = [p[1] for p in box]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    h = max(8.0, y1 - y0)
+    regions = [(x0 - 5 * h, y0 - 0.4 * h, x0 + 2, y1 + 0.4 * h), (x0 - 2 * h, y0 - 1.6 * h, x1, y0 + 2)]
+    for a, b, c, d in regions:
+        a, b = max(0, int(a)), max(0, int(b))
+        c, d = min(im.width, int(c)), min(im.height, int(d))
+        if c - a < 6 or d - b < 6:
+            continue
+        crop = im.crop((a, b, c, d))
+        crop = crop.resize((crop.width * 3, crop.height * 3))
+        result, _ = _engine_get()(_jpeg(crop))
+        text = " ".join(r[1] for r in result or [])
+        verdict = _marker_verdict(text)
+        if verdict is None and BARE_NO.match(text):
+            verdict = True
+        if verdict is not None:
+            return verdict
+    return None
+
+
+def _find(value: str, lines: list[str]) -> Optional[tuple[int, int]]:
+    """(line index, char offset in the normalized line) where value occurs, allowing one OCR slip for long values,
+    then once more with look-alike characters (O/0, I/1, S/5…) folded."""
+    target = _norm(value)
+    norms = [_norm(line) for line in lines]
+    hit = _find_norm(target, norms)
+    if hit is None and len(target) >= 4:
+        hit = _find_norm(target.translate(LOOKALIKE), [n.translate(LOOKALIKE) for n in norms])
+    return hit
+
+
+def _find_norm(target: str, norms: list[str]) -> Optional[tuple[int, int]]:
+    if not target:
+        return None
+    limit = 1 if len(target) >= 6 else 0
+    for i, norm in enumerate(norms):
+        pos = norm.find(target)
+        if pos >= 0:
+            return i, pos
+        if limit:
+            for k in range(0, max(1, len(norm) - len(target) + 2)):
+                for size in (len(target) - 1, len(target), len(target) + 1):
+                    if size > 0 and k + size <= len(norm) and _lev_at_most(target, norm[k:k + size], limit):
+                        return i, k
+    return None
+
+
+def _printed_prefix(value: str, lines: list[str]) -> Optional[tuple[int, int, str]]:
+    """A printed code that is the start of value: the model glued a nearby code (REV A02, a date) onto the serial."""
+    target = _norm(value)
+    best = None
+    for i, line in enumerate(lines):
+        for m in re.finditer(r"[0-9A-Za-z][0-9A-Za-z./-]*[0-9A-Za-z]", line):
+            token = _norm(m.group(0))
+            if len(token) >= max(6, 0.6 * len(target)) and len(token) < len(target) and target.startswith(token):
+                if best is None or len(token) > len(_norm(best[2])):
+                    best = (i, len(_norm(line[:m.start()])), m.group(0))
+    return best
+
+
+def _prefix_before(line: str, norm_offset: int) -> str:
+    """The raw text of a line before the character that starts the normalized match."""
+    count = 0
+    for idx, ch in enumerate(line):
+        if re.match(r"[0-9A-Za-z]", ch):
+            if count == norm_offset:
+                return line[:idx]
+            count += 1
+    return line
+
+
+def _marker_verdict(text: str) -> Optional[bool]:
+    """True if the nearest marker in text (reading right to left) is a serial marker, False if it is another code's marker."""
+    good = [m.end() for m in SN_MARKER.finditer(text)]
+    bad = [m.end() for m in NOT_SN_MARKER.finditer(text)]
+    if not good and not bad:
+        return None
+    return max(good, default=-1) > max(bad, default=-1)
+
+
+def _line_above(boxes: list, i: int) -> Optional[int]:
+    """The OCR line printed directly above line i in the same column (not merely the previous line in reading order)."""
+    if i >= len(boxes):
+        return None
+    xs = [p[0] for p in boxes[i]]
+    ys = [p[1] for p in boxes[i]]
+    x0, x1, top = min(xs), max(xs), min(ys)
+    h = max(8.0, max(ys) - top)
+    best, best_gap = None, None
+    for j, box in enumerate(boxes):
+        if j == i:
+            continue
+        bx = [p[0] for p in box]
+        by = [p[1] for p in box]
+        gap = top - max(by)
+        overlap = min(x1, max(bx)) - max(x0, min(bx))
+        if -0.3 * h <= gap <= 2.5 * h and overlap > 0.3 * min(x1 - x0, max(bx) - min(bx)):
+            if best_gap is None or gap < best_gap:
+                best, best_gap = j, gap
+    return best
+
+
+def _ai_marker(text: str, sn: str) -> bool:
+    """The vision transcript prints a serial marker right before the SN on the same line ("S/N: 607NT...")."""
+    target = _norm(sn)
+    for line in re.split(r"[\n|]", text or ""):
+        pos = _norm(line).find(target)
+        if target and pos >= 0 and _marker_verdict(_prefix_before(line, pos)[-30:]):
+            return True
+    return False
+
+
+def _sn_marker_ok(lines: list[str], boxes: list, im: Optional[Image.Image], hit: tuple[int, int]) -> Optional[bool]:
+    """True/False when OCR shows which marker precedes the SN, None when OCR shows no marker at all."""
+    i, offset = hit
+    before = _prefix_before(lines[i], offset)
+    verdict = _marker_verdict(before)
+    if verdict is None and BARE_NO.match(before):
+        verdict = True
+    if verdict is None and not before.strip():
+        above = _line_above(boxes, i)
+        prev = lines[above] if above is not None else ""
+        verdict = True if BARE_NO.match(prev) else _marker_verdict(prev[-40:])
+    if verdict is None and im is not None and i < len(boxes):
+        verdict = _marker_near_box(im, boxes[i])
+    return verdict
+
+
