@@ -88,6 +88,152 @@ def valid_session(token: str) -> bool:
     return expiry > time.time() and hmac.compare_digest(sign(expiry), token)
 
 
+# ---------- background work ----------
+
+def _failure(exc: BaseException) -> Optional[str]:
+    """'down' (unreachable), 'overloaded' (timeout / shedding load), 'transient' (other 5xx, dropped connection) or None."""
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "down"
+    if isinstance(exc, httpx.TimeoutException):
+        return "overloaded"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return "overloaded" if code in (429, 503, 504) else "transient" if code >= 500 or code == 408 else None
+    return "transient" if isinstance(exc, httpx.TransportError) else None
+
+
+class VisionGate:
+    """Caps concurrent vision calls: halves the cap when the server times out or sheds load, grows it back by one
+    after `limit` successes in a row, and holds all calls while the server is unreachable."""
+
+    def __init__(self, size: int):
+        self.size = self.limit = max(1, size)
+        self.active = self.streak = 0
+        self.last_ok = 0.0
+        self.up = True
+        self.cond = asyncio.Condition()
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self.cond:
+            await self.cond.wait_for(lambda: self.up and self.active < self.limit)
+            self.active += 1
+        outcome = None
+        try:
+            yield
+            outcome = "ok"
+        except BaseException as exc:
+            outcome = _failure(exc)
+            raise
+        finally:
+            async with self.cond:
+                self.active -= 1
+                self._record(outcome)
+                self.cond.notify_all()
+
+    def _record(self, outcome: Optional[str]) -> None:
+        if outcome == "ok":
+            self.last_ok = time.monotonic()
+            self.streak += 1
+            if self.limit < self.size and self.streak >= self.limit:
+                self.limit, self.streak = self.limit + 1, 0
+        elif outcome == "overloaded":
+            self.limit, self.streak = max(1, self.limit // 2), 0
+            log.warning("vision server overloaded, concurrency now %d/%d", self.limit, self.size)
+        elif outcome == "down" and self.up:
+            self.up = False
+            log.warning("vision server unreachable, holding vision calls until it answers")
+            asyncio.ensure_future(self._wait_until_up())
+
+    async def _wait_until_up(self) -> None:
+        while not await probe_vision():
+            await asyncio.sleep(5)
+        async with self.cond:
+            self.up = True
+            self.cond.notify_all()
+        log.info("vision server reachable again")
+
+
+gate: Optional[VisionGate] = None
+_probe = {"at": -1e9, "ok": False, "task": None}
+tries: dict = {}
+inflight: dict = {}
+active: set = set()
+finishing: set = set()
+
+
+async def probe_vision() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=config.VISION_HEALTH_TIMEOUT) as client:
+            resp = await client.get(f"{config.VISION_BASE_URL}/models", headers={"Authorization": f"Bearer {config.VISION_API_KEY}"})
+        ok = resp.status_code == 200
+    except httpx.HTTPError:
+        ok = False
+    _probe.update(at=time.monotonic(), ok=ok)
+    return ok
+
+
+async def vision_ready() -> bool:
+    """A vision call succeeded recently, or /models answers within VISION_HEALTH_TIMEOUT (busy servers answer slowly)."""
+    if gate and not gate.up:
+        return False
+    if gate and time.monotonic() - gate.last_ok < 120:
+        return True
+    if time.monotonic() - _probe["at"] > 10:
+        if not _probe["task"] or _probe["task"].done():
+            _probe["task"] = asyncio.ensure_future(probe_vision())
+        await asyncio.shield(_probe["task"])
+    return _probe["ok"]
+
+
+class Discarded(Exception):
+    """The image was deleted or retried while its AI step was running."""
+
+
+async def _cancellable(image_id: str, coro):
+    task = asyncio.ensure_future(coro)
+    inflight[image_id] = task
+    try:
+        await asyncio.wait({task})
+    finally:
+        if inflight.get(image_id) is task:
+            del inflight[image_id]
+        task.cancel()
+    if task.cancelled():
+        raise Discarded()
+    return task.result()
+
+
+def cancel_inflight(ids) -> None:
+    for image_id in ids:
+        task = inflight.get(image_id)
+        if task:
+            task.cancel()
+
+
+def _set_error(image_id: str, attempt, message: str) -> None:
+    db.execute("UPDATE images SET status='error', error=? WHERE id=? AND attempt=?", (message, image_id, attempt))
+    tries.pop((image_id, attempt), None)
+
+
+def _retry_later(image_id: str, attempt: int, exc: Exception, kind: str) -> None:
+    name = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+    if kind == "down":
+        log.warning("vision server unreachable (%s), requeueing %s", name, image_id)
+        db.execute("UPDATE images SET status='pending' WHERE id=? AND attempt=?", (image_id, attempt))
+        queue.put_nowait(image_id)
+        return
+    n = tries[(image_id, attempt)] = tries.get((image_id, attempt), 0) + 1
+    if n > config.VISION_RETRIES:
+        log.warning("vision gave up on %s after %d tries (%s)", image_id, n, name)
+        _set_error(image_id, attempt, f"AI quá tải, chưa đọc được sau {n} lần thử ({name}) – bấm “Cho AI đọc lại” sau ít phút")
+        return
+    delay = config.VISION_RETRY_BASE * 2 ** (n - 1)
+    log.warning("vision %s for %s, retry %d/%d in %.0fs", name, image_id, n, config.VISION_RETRIES, delay)
+    if db.execute("UPDATE images SET status='pending' WHERE id=? AND attempt=?", (image_id, attempt)):
+        asyncio.get_running_loop().call_later(delay, queue.put_nowait, image_id)
+
+
 app = FastAPI(title="GSKT – Chứng thư giám định")
 
 
