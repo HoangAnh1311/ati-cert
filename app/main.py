@@ -234,7 +234,127 @@ def _retry_later(image_id: str, attempt: int, exc: Exception, kind: str) -> None
         asyncio.get_running_loop().call_later(delay, queue.put_nowait, image_id)
 
 
-app = FastAPI(title="GSKT – Chứng thư giám định")
+async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not row or row["purged"] or row["status"] not in ("pending", "analyzing"):
+        return
+    attempt = row["attempt"]
+    cert = db.query_one("SELECT data FROM certificates WHERE id=?", (row["cert_id"],))
+    group = next((g for g in json.loads(cert["data"])["groups"] if g["id"] == row["group_id"]), None) if cert else None
+    if not group:
+        return _set_error(image_id, attempt, "Danh mục đã bị xoá")
+    if not row["key_main"]:
+        return _set_error(image_id, attempt, "Ảnh đã xoá sau khi AI đọc, upload lại để đọc lại")
+    item = group.get("item") or {}
+    owned = None
+    try:
+        async with gate.slot():
+            # re-read inside the slot: the image may have been retried, finished or deleted while this waited
+            row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+            if not row or row["purged"] or row["status"] not in ("pending", "analyzing") or not row["key_main"]:
+                raise Discarded()
+            attempt = row["attempt"]
+            if (image_id, attempt) in active:
+                raise Discarded()
+            owned = (image_id, attempt)
+            active.add(owned)
+            db.execute("UPDATE images SET status='analyzing' WHERE id=? AND attempt=?", (image_id, attempt))
+            jpeg = await asyncio.to_thread(storage.read, row["key_main"])
+            result = await _cancellable(image_id, vision.analyze(jpeg, item, client))
+    except BaseException as exc:
+        active.discard(owned)
+        if not isinstance(exc, Exception):
+            raise
+        if isinstance(exc, Discarded) or not db.query_one("SELECT 1 FROM images WHERE id=? AND attempt=?", (image_id, attempt)):
+            return
+        kind = _failure(exc)
+        if kind:
+            return _retry_later(image_id, attempt, exc, kind)
+        log.exception("vision failed for %s", image_id)
+        return _set_error(image_id, attempt, f"AI chưa đọc được: {type(exc).__name__}")
+    task = asyncio.ensure_future(_finish(image_id, attempt, result, item, jpeg, row["key_main"], client))
+    finishing.add(task)
+    task.add_done_callback(finishing.discard)
+
+
+async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: bytes, key_main: str, client) -> None:
+    """OCR grounding and label matching (incl. throttled web lookups) run outside the vision slots."""
+    try:
+        try:
+            result = await _cancellable(image_id, verify.ground(result, jpeg))
+            result = await _cancellable(image_id, matcher.refine(result, item, client, gate.slot))
+        except Discarded:
+            return
+        except Exception:
+            log.exception("grounding/matching failed for %s, keeping the plain AI result", image_id)
+        drop_main = config.IMAGE_STORE == "none"
+        updated = db.execute(
+            "UPDATE images SET status='done', ai=?, error=NULL" + (", key_main=NULL" if drop_main else "") + " WHERE id=? AND attempt=?",
+            (json.dumps(result, ensure_ascii=False), image_id, attempt),
+        )
+        tries.pop((image_id, attempt), None)
+        if updated and drop_main:
+            await asyncio.to_thread(storage.delete, key_main)
+    finally:
+        active.discard((image_id, attempt))
+
+
+async def vision_worker(client: httpx.AsyncClient) -> None:
+    while True:
+        image_id = await queue.get()
+        try:
+            await analyze_image(image_id, client)
+        except Exception:
+            log.exception("vision worker failed for %s", image_id)
+        finally:
+            queue.task_done()
+
+
+def purge_expired() -> None:
+    cutoff = time.time() - config.RETENTION_DAYS * 86400
+    rows = db.query(
+        """SELECT i.* FROM images i JOIN certificates c ON c.id = i.cert_id
+           WHERE c.status='exported' AND c.exported_at < ? AND i.created_at < c.exported_at AND i.purged=0""",
+        (cutoff,),
+    )
+    for row in rows:
+        for key in (row["key_main"], row["key_thumb"], row["key_original"]):
+            storage.delete(key)
+        db.execute("UPDATE images SET purged=1 WHERE id=?", (row["id"],))
+    if rows:
+        log.info("purged %d expired images", len(rows))
+    db.execute("DELETE FROM deleted_images WHERE deleted_at < ?", (time.time() - TOMBSTONE_DAYS * 86400,))
+
+
+async def retention_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(purge_expired)
+        except Exception:
+            log.exception("retention job failed")
+        await asyncio.sleep(6 * 3600)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global gate, normalize_slots
+    load_catalog()
+    if not images.HEIC:
+        log.error("HEIC/HEIF uploads are DISABLED: pillow-heif is missing (pip install pillow-heif)")
+    gate = VisionGate(config.VISION_CONCURRENCY)
+    normalize_slots = asyncio.Semaphore(config.NORMALIZE_CONCURRENCY)
+    for row in db.query("SELECT id FROM images WHERE status IN ('pending', 'analyzing') AND purged=0"):
+        queue.put_nowait(row["id"])
+    client = httpx.AsyncClient(timeout=config.VISION_TIMEOUT)
+    tasks = [asyncio.create_task(vision_worker(client)) for _ in range(config.VISION_CONCURRENCY)]
+    tasks.append(asyncio.create_task(retention_loop()))
+    yield
+    for task in tasks + list(finishing):
+        task.cancel()
+    await client.aclose()
+
+
+app = FastAPI(title="GSKT – Chứng thư giám định", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -282,6 +402,18 @@ async def me(request: Request):
     if not config.APP_PASSWORD:
         return {"logged_in": True, "auth": False}
     return {"logged_in": valid_session(request.cookies.get(COOKIE, "")), "auth": True}
+
+
+@app.get("/api/health")
+async def health():
+    pending = db.query_one("SELECT COUNT(*) AS n FROM images WHERE status IN ('pending', 'analyzing') AND purged=0")["n"]
+    return {"vision": await vision_ready(), "queue": pending, "retention_days": config.RETENTION_DAYS, "store": config.IMAGE_STORE,
+            "ui": ui_version(), "heic": images.HEIC, "vision_concurrency": gate.limit if gate else None}
+
+
+def ui_version() -> str:
+    match = re.search(r"app\.js\?v=(\w+)", (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+    return match.group(1) if match else ""
 
 
 # ---------- routes: catalog ----------
