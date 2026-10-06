@@ -139,3 +139,62 @@ async def me(request: Request):
 
 
 # ---------- routes: catalog ----------
+
+@app.get("/api/catalog")
+async def get_catalog():
+    return load_catalog()
+
+
+@app.put("/api/catalog")
+async def put_catalog(catalog: list):
+    keys = [item.get("key", "").strip() for item in catalog]
+    if any(not k for k in keys) or len(set(keys)) != len(keys):
+        raise HTTPException(400, "Mỗi model cần có mã (key) riêng, không trùng")
+    for item in catalog:
+        acc_keys = [str(a.get("key") or "").strip() for a in item.get("phu_kien") or []]
+        if any(not k or k == "main" for k in acc_keys) or len(set(acc_keys)) != len(acc_keys):
+            raise HTTPException(400, f"Thiết bị đi kèm của {item['key']} cần mã (key) riêng, không trùng")
+    db.kv_set("catalog", catalog)
+    return catalog
+
+
+# ---------- routes: certificates ----------
+
+@app.get("/api/certs")
+async def list_certs():
+    rows = db.query("SELECT id, data, status, created_at, updated_at, exported_at FROM certificates ORDER BY updated_at DESC")
+    out = []
+    for row in rows:
+        data = json.loads(row["data"])
+        info = data.get("info", {})
+        count = db.query_one("SELECT COUNT(*) AS n FROM images WHERE cert_id=?", (row["id"],))["n"]
+        out.append({
+            "id": row["id"], "so": info.get("so", ""), "don_vi": info.get("don_vi", ""), "ngay": info.get("ngay", ""),
+            "groups": len(data.get("groups", [])), "images": count, "status": row["status"],
+            "updated_at": row["updated_at"], "exported_at": row["exported_at"],
+        })
+    return out
+
+
+@app.post("/api/certs")
+async def create_cert():
+    cert_id = uuid.uuid4().hex[:12]
+    now = db.now()
+    db.execute("INSERT INTO certificates(id, data, status, created_at, updated_at) VALUES(?, ?, 'draft', ?, ?)",
+               (cert_id, json.dumps(new_certificate_data(), ensure_ascii=False), now, now))
+    return get_cert(cert_id)
+
+
+@app.get("/api/certs/{cert_id}")
+async def read_cert(cert_id: str):
+    return get_cert(cert_id)
+
+
+@app.put("/api/certs/{cert_id}")
+async def update_cert(cert_id: str, data: dict):
+    get_cert(cert_id)
+    db.execute("UPDATE certificates SET data=?, updated_at=? WHERE id=?", (json.dumps(data, ensure_ascii=False), db.now(), cert_id))
+    return {"ok": True, "updated_at": db.now()}
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
