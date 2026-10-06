@@ -1,0 +1,62 @@
+[
+  {
+    "key": "RS-5000",
+    "ten_hang": "Sinh Hiển Vi Khám Mắt",
+    "mo_ta": "Sinh hiển vi khám mắt kèm phụ kiện",
+    "model": "RS-5000",
+    "nhan_hieu": "Rexxam",
+    "hang_sx": "Rexxam Co., Ltd",
+    "chu_so_huu": "Rexxam Co., Ltd/ Nhật Bản",
+    "nuoc_sx": "Nhật Bản",
+    "don_vi": "máy",
+    "nhan_dien": "Tem ghi SLIT LAMP RS-5000, SN dạng 95DX####",
+    "phu_kien": [
+      {"key": "a1", "ten": "Máy chính với 5 độ phóng đại 6.4x/10x/16x/25x/40x", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "cái", "co_tem": false},
+      {"key": "a2", "ten": "Nguồn sáng LED tích hợp", "ghi_chu": "Tích hợp theo máy chính", "sl_moi_may": 1, "don_vi": "bộ", "co_tem": false},
+      {"key": "a3", "ten": "Bộ điện nguồn", "ghi_chu": "Đi kèm theo máy chính", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "", "hang": "Rexxam Co.,Ltd.", "nuoc": "Nhật Bản", "truong": ["sn", "year", "maker", "country"], "nhan_dien": "Tem bộ nguồn (power supply) Rexxam, SN dạng 95DY####"},
+      {"key": "a4", "ten": "Dây cáp nguồn", "ghi_chu": "Đi kèm theo máy chính", "sl_moi_may": 1, "don_vi": "cái", "co_tem": false},
+      {"key": "a5", "ten": "Thị kính 12.5x", "ghi_chu": "Tích hợp theo máy chính", "sl_moi_may": 1, "don_vi": "cái", "co_tem": false},
+      {"key": "a6", "ten": "Bao phủ chống bụi", "ghi_chu": "Đi kèm theo máy chính", "sl_moi_may": 1, "don_vi": "cái", "co_tem": false},
+      {"key": "a7", "ten": "Tựa cằm", "ghi_chu": "Đi kèm theo máy chính", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "", "hang": "", "nuoc": "", "truong": ["sn"], "nhan_dien": "Tem nhỏ trên tựa cằm (chin rest), SN 4 chữ số"},
+      {"key": "a8", "ten": "Bàn đặt máy", "ghi_chu": "Mua ngoài tại Việt Nam", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "HD-40", "hang": "Beijing Hongdee Corporation", "nuoc": "Trung Quốc", "truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": "Tem bàn máy Hongdee, model HD-40, SN dạng HD40##########"},
+      {"key": "a9", "ten": "Máy tính để bàn", "ghi_chu": "Mua ngoài tại Việt Nam", "sl_moi_may": 1, "don_vi": "bộ", "co_tem": false, "dong_them": ["Bao gồm:"]},
+      {"key": "a10", "ten": "- Case máy tính", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "P500SV", "hang": "ASUS", "nuoc": "Trung Quốc", "truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": "Tem case máy tính ASUS P500SV, SN dạng W#PFAC00#######"},
+      {"key": "a11", "ten": "- Màn hình", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "VP227HF", "hang": "ASUS", "nuoc": "Trung Quốc", "truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": "Tem màn hình ASUS VP227HF, SN dạng T9LMMU######"}
+    ]
+  },
+  {
+    "key": "Accuref K-900",
+    "ten_hang": "Máy Đo Công Suất Giác Mạc (Gaval)",
+    "mo_ta": "Máy đo khúc xạ kế tự động kèm phụ kiện",
+    "model": "Accuref K-900",
+    "nhan_hieu": "Rexxam",
+    "hang_sx": "Rexxam Co., Ltd",
+    "chu_so_huu": "Rexxam Co., Ltd/ Nhật Bản",
+    "nuoc_sx": "Nhật Bản",
+    "don_vi": "cái",
+    "nhan_dien": "Tem ghi Accuref K-900, SN dạng 16BN####",
+    "phu_kien": [
+      {"key": "a1", "ten": "Bộ phụ kiện kèm theo", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "bộ", "co_tem": false},
+      {"key": "a2", "ten": "Chân bàn đặt máy", "ghi_chu": "Mua ngoài tại Việt Nam", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "HD-18AE", "hang": "Beijing Hongdee Corporation", "nuoc": "Trung Quốc", "truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": "Tem bàn máy Hongdee, model HD-18AE, SN dạng HD18AE#########"}
+    ]
+  },
+  {
+    "key": "NCT-200",
+    "ten_hang": "Máy Đo Nhãn Áp Hơi",
+    "mo_ta": "Máy đo nhãn áp",
+    "model": "NCT-200",
+    "nhan_hieu": "Rexxam",
+    "hang_sx": "Rexxam Co.,Ltd",
+    "chu_so_huu": "Rexxam Co.,Ltd/ Nhật Bản",
+    "nuoc_sx": "Nhật Bản",
+    "don_vi": "máy",
+    "nhan_dien": "Tem ghi NCT-200 (non-contact tonometer), SN dạng 26BP####",
+    "phu_kien": [
+      {"key": "a1", "ten": "Bàn nâng hạ bằng motor điện", "ghi_chu": "Mua ngoài tại Việt Nam", "sl_moi_may": 1, "don_vi": "cái", "co_tem": true, "model": "HD-18AE", "hang": "Beijing Hongdee Corporation", "nuoc": "Trung Quốc", "truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": "Tem bàn máy Hongdee, model HD-18AE, SN dạng HD18AE#########"},
+      {"key": "a2", "ten": "Bao phủ bụi", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "cái", "co_tem": false},
+      {"key": "a3", "ten": "Giấy tỳ cằm", "ghi_chu": "", "sl_moi_may": 1, "don_vi": "tệp", "co_tem": false},
+      {"key": "a4", "ten": "Cầu chì thay thế", "ghi_chu": "", "sl_moi_may": 2, "don_vi": "cái", "co_tem": false},
+      {"key": "a5", "ten": "Giấy in nhiệt", "ghi_chu": "", "sl_moi_may": 2, "don_vi": "cuộn", "co_tem": false}
+    ]
+  }
+]

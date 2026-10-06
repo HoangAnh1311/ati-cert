@@ -304,3 +304,128 @@ async def _lookup(key: str, codes: list, names: list, maker: str, client: httpx.
     return snippets
 
 
+def _describes_itself(result: dict) -> bool:
+    """True when the label has readable words (not just codes/maker), so matching without a lookup is not a guess."""
+    words = re.findall(r"[A-Za-zÀ-ỹ]{4,}", " ".join([result.get("model") or "", result.get("product") or "", result.get("text") or ""]))
+    noise = {"philips", "ref", "made", "china", "lot", "date", "manufacturer", "serial", "rx", "only"} | {_norm(result.get("maker"))}
+    return any(_norm(w) not in noise for w in words)
+
+
+def _needs_refine(result: dict, item: dict) -> bool:
+    kind = result.get("kind")
+    if kind == "none" or not (result.get("model") or result.get("ref") or result.get("text")):
+        return False
+    if kind == "main":
+        model = result.get("model") or ""
+        return bool(model) and not _name_like(model, item.get("model", ""))
+    return kind == "other"
+
+
+# English device words printed on labels -> the Vietnamese word expected in the certificate row name.
+GLOSSARY = [
+    (r"\bwelsh\b|suction|chest electrode|bulb electrode", "điện cực ngực"),
+    (r"limb (clamp )?electrode|limb clamp|clamp electrode", "điện cực chi"),
+    (r"patient cable|lead ?set|trunk cable|ecg cable|lead wire|leadwire", "cáp"),
+    (r"\bbattery\b|li-?ion|lithium|un ?348[01]|\d+ ?mah\b", "pin"),
+    (r"recording paper|thermal paper|chart paper|printer paper", "giấy"),
+    (r"power cord|mains cable", "dây nguồn"),
+    (r"power supply|ac adapter|\badapter\b", "nguồn"),
+    (r"\bprobe\b|transducer", "đầu dò"),
+    (r"\bcuff\b", "băng"),
+    (r"spo2|pulse ?ox", "spo2"),
+    (r"vacuum pump|\bpump\b", "bơm"),
+    (r"loading car|\brack\b|\bshelf\b", "giá"),
+    (r"\bcart\b|trolley|transfer carriage", "xe đẩy"),
+    (r"steam generator|\bboiler\b", "nồi hơi"),
+    (r"\bprinter\b", "máy in"),
+]
+
+
+def _categories(text: str) -> list[str]:
+    return [vi for pattern, vi in GLOSSARY if re.search(pattern, text or "", re.I)]
+
+
+def glossary_kind(result: dict, item: dict) -> Optional[str]:
+    """Row whose name has the device type printed on the label, when the AI's row clearly has another type."""
+    kind = result.get("kind")
+    if kind in ("none", "main"):
+        return None
+    cats = _categories(" ".join([result.get("model") or "", result.get("product") or ""])) or _categories(result.get("text") or "")
+    if not cats:
+        return None
+    rows = _rows(item)
+    lower = lambda t: unicodedata.normalize("NFC", t or "").lower()
+    current = next((r for r in rows if r["key"] == kind), None)
+    if current and any(c in lower(current["ten"]) for c in cats):
+        return None
+    hits = [r["key"] for r in rows if any(c in lower(r["ten"]) for c in cats[:1])]
+    return hits[0] if len(hits) == 1 else None
+
+
+class _NoSlot:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+async def refine(result: dict, item: dict, client: httpx.AsyncClient, slot=None) -> dict:
+    """`slot`: async context manager held only around the LLM call (web lookups run outside the vision slots)."""
+    if not item or result.get("kind") == "none":
+        return result
+    learned = learned_kind(result, item)
+    if learned and not glossary_kind({**result, "kind": learned}, item):
+        return {**result, "kind": learned, "match": "learned", "match_reason": "Đã từng được xếp tay vào dòng này"}
+    fixed = glossary_kind(result, item)
+    if fixed:
+        return {**result, "kind": fixed, "first_kind": result.get("kind"), "match": "glossary",
+                "match_reason": "Tên thiết bị in trên tem khớp loại của dòng này"}
+    if not _needs_refine(result, item):
+        return result
+    rows = _rows(item)
+    if not rows:
+        return result
+    snippets = await web_lookup(result, client)
+    if not snippets and not _describes_itself(result):
+        return {**result, "match_reason": "Tem chỉ có mã, chưa tra cứu được – cần xếp tay"}
+    kinds = [r["key"] for r in rows] + ["main", "other"]
+    prompt = PROMPT.format(
+        model=result.get("model") or "(không có)",
+        ref=result.get("ref") or "(không có)",
+        maker=result.get("maker") or "(không có)",
+        text=(result.get("text") or "")[:600],
+        lookup=f"Kết quả tra cứu (cơ sở dữ liệu thiết bị y tế / internet):\n{snippets}\n" if snippets else "",
+        main=f"{item.get('ten_hang', '')} ({item.get('model', '')})",
+        candidates="\n".join(f"- {r['key']}: {r['ten']}" for r in rows),
+    )
+    schema = {
+        "type": "object",
+        "properties": {"product": {"type": "string"}, "reason": {"type": "string"}, "kind": {"type": "string", "enum": kinds}},
+        "required": ["product", "reason", "kind"],
+    }
+    try:
+        async with slot() if slot else _NoSlot():
+            resp = await client.post(
+                f"{config.VISION_BASE_URL}/chat/completions",
+                json={
+                    "model": config.VISION_MODEL, "temperature": 0, "max_tokens": 700,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "match", "schema": schema}},
+                },
+                headers={"Authorization": f"Bearer {config.VISION_API_KEY}"},
+            )
+            resp.raise_for_status()
+        out = json.loads(resp.json()["choices"][0]["message"]["content"])
+    except Exception as exc:
+        log.warning("label matching failed: %s", exc)
+        return result
+    kind = out.get("kind") if out.get("kind") in kinds else result.get("kind")
+    return {
+        **result,
+        "kind": kind,
+        "product": (out.get("product") or "").strip()[:120] or result.get("product", ""),
+        "match": "lookup" if snippets else "llm",
+        "match_reason": (out.get("reason") or "").strip()[:200],
+        "first_kind": result.get("kind"),
+    }
