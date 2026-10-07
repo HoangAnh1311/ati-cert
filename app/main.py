@@ -475,4 +475,237 @@ async def update_cert(cert_id: str, data: dict):
     return {"ok": True, "updated_at": db.now()}
 
 
+@app.delete("/api/certs/{cert_id}")
+async def delete_cert(cert_id: str):
+    get_cert(cert_id)
+    ids = [r["id"] for r in db.query("SELECT id FROM images WHERE cert_id=?", (cert_id,))]
+    db.execute("DELETE FROM images WHERE cert_id=?", (cert_id,))
+    db.execute("DELETE FROM certificates WHERE id=?", (cert_id,))
+    db.execute("DELETE FROM deleted_images WHERE cert_id=?", (cert_id,))
+    cancel_inflight(ids)
+    await asyncio.to_thread(storage.delete_prefix, f"certificates/{cert_id}")
+    return {"ok": True}
+
+
+@app.get("/api/stats/labels")
+async def label_stats():
+    feedback = db.kv_get(matcher.FEEDBACK_KEY, []) or []
+    fixed = [f for f in feedback if f.get("ai") != f.get("final")]
+    corrections: dict = {}
+    for f in fixed:
+        pair = f"{f.get('ai') or '?'} → {f.get('final')}"
+        corrections[pair] = corrections.get(pair, 0) + 1
+    return {
+        "labels": len(feedback),
+        "certs": len({f.get("cert") for f in feedback}),
+        "ai_correct_pct": round(100 * (len(feedback) - len(fixed)) / len(feedback), 1) if feedback else None,
+        "top_corrections": sorted(corrections.items(), key=lambda kv: -kv[1])[:20],
+        "learned_codes": len(db.kv_get(matcher.LEARNED_KEY, {}) or {}),
+    }
+
+
+# ---------- routes: images ----------
+
+@app.get("/api/certs/{cert_id}/images")
+async def list_images(cert_id: str, since: Optional[float] = None):
+    """Without `since`: the full list (unchanged legacy shape). With `since` (the `now` of the previous reply, 0 at first):
+    only rows changed since then plus ids deleted since then, with ai.text left out (GET /api/images/{id} has it)."""
+    if since is None:
+        return [db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? ORDER BY created_at", (cert_id,))]
+    now = db.db_now()
+    full = since <= 0 or since < now - TOMBSTONE_DAYS * 86400 + 3600
+    rows = db.query("SELECT * FROM images WHERE cert_id=? AND updated_at >= ? ORDER BY created_at", (cert_id, 0 if full else since))
+    deleted = [] if full else [r["id"] for r in db.query("SELECT id FROM deleted_images WHERE cert_id=? AND deleted_at >= ?", (cert_id, since))]
+    return {"images": [db.image_to_dict(r, lite=True) for r in rows], "deleted": deleted, "full": full, "now": now}
+
+
+@app.get("/api/images/{image_id}")
+async def read_image(image_id: str):
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not row:
+        raise HTTPException(404, "Không tìm thấy ảnh")
+    return db.image_to_dict(row)
+
+
+@app.post("/api/certs/{cert_id}/images/check")
+async def check_images(cert_id: str, payload: dict):
+    hashes = [h for h in payload.get("hashes", []) if isinstance(h, str)][:500]
+    if not hashes:
+        return {}
+    marks = ",".join("?" * len(hashes))
+    rows = db.query(f"SELECT * FROM images WHERE cert_id=? AND sha256 IN ({marks})", (cert_id, *hashes))
+    return {r["sha256"]: db.image_to_dict(r) for r in rows}
+
+
+async def _read_limited(upload: UploadFile) -> bytes:
+    data = await upload.read(config.MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    if len(data) > config.MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"Ảnh vượt quá {config.MAX_UPLOAD_MB} MB")
+    return data
+
+
+@app.post("/api/certs/{cert_id}/images")
+async def upload_image(
+    cert_id: str,
+    file: UploadFile = File(...),
+    group_id: str = Form(...),
+    unit: int = Form(...),
+    sha256: str = Form(...),
+    filename: str = Form(""),
+    original_size: int = Form(0),
+    last_modified: float = Form(0),
+    is_original: int = Form(0),
+):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", group_id) or not -1 <= unit < 1000:
+        raise HTTPException(400, "Tham số không hợp lệ")
+    cert = get_cert(cert_id)
+    find_group(cert["data"], group_id)
+    data = await _read_limited(file)
+    # the client's sha256 is of the file it picked (the upload may be a recompressed copy), so it is only a dedup key:
+    # a duplicate needs the same received bytes, or a legacy row (no content_sha) with the same key
+    content_sha = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
+    sha256 = sha256.strip().lower()
+    if is_original or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        sha256 = content_sha
+    rows = db.query("SELECT * FROM images WHERE cert_id=? AND (content_sha=? OR sha256 IN (?, ?))", (cert_id, content_sha, sha256, content_sha))
+    same = next((r for r in rows if r["content_sha"] == content_sha or (r["content_sha"] is None and r["sha256"] in (sha256, content_sha))), None)
+    if same:
+        return {**db.image_to_dict(same), "duplicate": True}
+    if any(r["sha256"] == sha256 for r in rows):
+        log.warning("upload to %s claims the sha256 of a different image; storing it under its own hash", cert_id)
+        sha256 = content_sha
+
+    try:
+        async with normalize_slots:
+            main_jpeg, thumb_jpeg, taken_at = await asyncio.to_thread(images.normalize, data)
+    except images.ImageTooLarge:
+        raise HTTPException(413, f"Ảnh có độ phân giải quá lớn (tối đa {config.MAX_PIXELS // 1_000_000} megapixel) – hãy giảm kích thước ảnh rồi tải lại")
+    except images.HeicUnsupported:
+        raise HTTPException(415, "Máy chủ chưa hỗ trợ ảnh HEIC/HEIF – hãy chuyển ảnh sang JPEG (hoặc chỉnh iPhone chụp ở chế độ “Tương thích nhất”) rồi tải lại")
+    except Exception:
+        raise HTTPException(415, "Không đọc được định dạng ảnh")
+
+    image_id = uuid.uuid4().hex[:16]
+    folder = "chung" if unit < 0 else f"may-{unit + 1}"
+    prefix = f"certificates/{cert_id}/{group_id}/{folder}/{image_id}"
+    await asyncio.to_thread(storage.put, f"{prefix}.jpg", main_jpeg)
+    await asyncio.to_thread(storage.put, f"{prefix}_thumb.jpg", thumb_jpeg)
+    original_key = None
+    if is_original and config.IMAGE_STORE != "none":
+        suffix = (Path(filename or file.filename or "").suffix or ".jpg").lower()
+        original_key = f"{prefix}_original{suffix if suffix in ORIGINAL_SUFFIXES else '.bin'}"
+        await asyncio.to_thread(storage.put, original_key, data)
+    taken_at = taken_at or (last_modified / 1000 if last_modified else None)
+    try:
+        db.execute(
+            """INSERT INTO images(id, cert_id, group_id, unit, sha256, content_sha, filename, key_main, key_thumb, key_original,
+                                  original_size, taken_at, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)""",
+            (image_id, cert_id, group_id, unit, sha256, content_sha, filename or file.filename, f"{prefix}.jpg", f"{prefix}_thumb.jpg",
+             original_key, original_size or len(data), taken_at, db.now()),
+        )
+    except sqlite3.IntegrityError:
+        for key in (f"{prefix}.jpg", f"{prefix}_thumb.jpg", original_key):
+            if key:
+                storage.delete(key)
+        existing = db.query_one("SELECT * FROM images WHERE cert_id=? AND sha256=?", (cert_id, sha256))
+        if not existing:
+            raise HTTPException(404, "Không tìm thấy chứng thư")
+        return {**db.image_to_dict(existing), "duplicate": True}
+    queue.put_nowait(image_id)
+    return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
+
+
+@app.put("/api/images/{image_id}/original")
+async def upload_original(image_id: str, file: UploadFile = File(...)):
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not row or row["purged"]:
+        raise HTTPException(404, "Không tìm thấy ảnh")
+    if config.IMAGE_STORE == "none":
+        return db.image_to_dict(row)
+    suffix = (Path(file.filename or "").suffix or ".jpg").lower()
+    if suffix not in ORIGINAL_SUFFIXES:
+        suffix = ".bin"
+    key = row["key_thumb"].replace("_thumb.jpg", f"_original{suffix}")
+    await asyncio.to_thread(storage.put_file, key, file.file)
+    taken_at = row["taken_at"]
+    exif_time = await asyncio.to_thread(images.capture_time, storage.open_path(key))
+    db.execute("UPDATE images SET key_original=?, taken_at=? WHERE id=?", (key, exif_time or taken_at, image_id))
+    return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
+
+
+@app.post("/api/learn")
+async def learn_label(payload: dict):
+    name = str(payload.get("name") or "").strip()[:200]
+    ids = [i for i in payload.get("image_ids", []) if isinstance(i, str)][:50]
+    learned = 0
+    for image_id in ids:
+        row = db.query_one("SELECT ai FROM images WHERE id=?", (image_id,))
+        if row and row["ai"]:
+            matcher.learn(json.loads(row["ai"]), name)
+            learned += 1
+    return {"learned": learned}
+
+
+@app.post("/api/images/{image_id}/retry")
+async def retry_image(image_id: str):
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not row or row["purged"]:
+        raise HTTPException(404, "Không tìm thấy ảnh")
+    if not row["key_main"]:
+        # no-storage mode dropped the working copy after the AI read it: nothing to re-read, keep the current result
+        return {**db.image_to_dict(row), "skipped": "no_original"}
+    db.execute("UPDATE images SET status='pending', error=NULL, attempt=attempt+1 WHERE id=?", (image_id,))
+    cancel_inflight([image_id])
+    if row["status"] != "pending":
+        queue.put_nowait(image_id)
+    return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
+
+
+@app.post("/api/certs/{cert_id}/images/delete")
+async def delete_images(cert_id: str, payload: dict):
+    ids = [i for i in payload.get("ids", []) if isinstance(i, str)][:2000]
+    if not ids:
+        return {"deleted": 0}
+    marks = ",".join("?" * len(ids))
+    rows = db.query(f"SELECT * FROM images WHERE cert_id=? AND id IN ({marks})", (cert_id, *ids))
+
+    def remove_files():
+        for row in rows:
+            for key in (row["key_main"], row["key_thumb"], row["key_original"]):
+                storage.delete(key)
+
+    db.execute(f"DELETE FROM images WHERE cert_id=? AND id IN ({marks})", (cert_id, *ids))
+    cancel_inflight(ids)
+    await asyncio.to_thread(remove_files)
+    return {"deleted": len(rows)}
+
+
+@app.delete("/api/images/{image_id}")
+async def delete_image(image_id: str):
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    if not row:
+        raise HTTPException(404, "Không tìm thấy ảnh")
+    db.execute("DELETE FROM images WHERE id=?", (image_id,))
+    cancel_inflight([image_id])
+    for key in (row["key_main"], row["key_thumb"], row["key_original"]):
+        storage.delete(key)
+    return {"ok": True}
+
+
+@app.get("/files/{image_id}/{variant}")
+async def image_file(image_id: str, variant: str):
+    row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
+    column = {"main": "key_main", "thumb": "key_thumb", "original": "key_original"}.get(variant)
+    if row and column == "key_main" and not row["key_main"]:
+        column = "key_thumb"
+    if not row or not column or not row[column] or row["purged"]:
+        raise HTTPException(404, "Ảnh không còn")
+    path = storage.open_path(row[column])
+    if not path.exists():
+        raise HTTPException(404, "Ảnh không còn")
+    headers = {"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"}
+    media_type = ORIGINAL_SUFFIXES.get(path.suffix.lower(), "application/octet-stream") if variant == "original" else "image/jpeg"
+    return FileResponse(path, headers=headers, media_type=media_type)
+
+
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
