@@ -312,3 +312,119 @@ def _list_label(levels: dict, counters: list[int], ilvl: int) -> tuple[str, bool
     return label, fmt not in ("decimal", "decimalZero")
 
 
+def docx_lines(data: bytes) -> list[dict]:
+    """Document as numbered lines; for tables, which cell is the offered (E-HSDT) value and whether the row sits in a spec section."""
+    doc = Document(BytesIO(data))
+    lines: list[dict] = []
+    in_spec = False
+    numbering = _numbering(doc)
+    style_props = _style_props(doc)
+    counters: dict[str, list[int]] = {}
+
+    def add(cells: list[str], offer: str, stt: str, rendered: str, qty=None, **extra) -> None:
+        nonlocal in_spec
+        for cell in cells:
+            if len(cell) <= 80 and SPEC_HEADING.search(cell):
+                in_spec = True
+                break
+            if len(cell) <= 80 and OTHER_HEADING.search(cell):
+                in_spec = False
+                break
+        lines.append({"id": len(lines) + 1, "offer": offer, "stt": stt, "spec": in_spec, "text": rendered, "qty": qty,
+                      "kind": "p", "qtys": [], "cols": {}, "mixed": False, "depth": None, **extra})
+
+    def paragraph(block) -> None:
+        text = _para_text(block)
+        if not text:
+            return
+        ppr = block.find(qn("w:pPr"))
+        style = ppr.find(qn("w:pStyle")) if ppr is not None else None
+        own = _ppr_props(ppr)
+        inherited = style_props(style.get(qn("w:val"))) if style is not None else (None, None, None)
+        num_id = own[0] if own[0] is not None else inherited[0]
+        levels = numbering.get(num_id) if num_id not in (None, "0") else None
+        if levels is not None:
+            ilvl = min(8, own[1] if own[1] is not None else (inherited[1] or 0))
+            count = counters.setdefault(num_id, [0] * 9)
+            count[ilvl] += 1
+            count[ilvl + 1:] = [0] * (8 - ilvl)
+            label, bullet = _list_label(levels, count, ilvl)
+            left = own[2] if own[2] is not None else levels.get(ilvl, (None, None, None))[2]
+            left = left if left is not None else (inherited[2] or 0) + 360 * ilvl
+            if bullet:
+                add([text], "- " + text, "", f"{label} {text}", indent=left)
+            else:
+                add([text], text, label, f"{label} {text}", indent=left)
+            return
+        m = PARA_NUMBER.match(text)
+        if m:
+            add([text], text[m.end():], next(g for g in m.groups() if g), text)
+        else:
+            add([text], text, "", text)
+
+    last_cols = None
+    for block in doc.element.body.iterchildren():
+        if block.tag == qn("w:p"):
+            paragraph(block)
+        elif block.tag == qn("w:tbl"):
+            rows = [_row_cells(tr) for tr in block.iter(qn("w:tr"))]
+            rows = [r for r in rows if any(r[0])]
+            header_rows: set[int] = set()
+            cols = None
+            for i, (cells, labels) in enumerate(rows[:3]):
+                if _header_score(labels) >= 2 and not _is_data_stt(labels[0]):
+                    header_rows.add(i)
+                    for j in range(i + 1, min(i + 3, len(rows))):
+                        sub = rows[j][1]
+                        if _header_score(sub) < 1 or _is_data_stt(sub[0]) or any(len(c) > 60 for c in sub):
+                            break
+                        header_rows.add(j)
+                    merged = [" ".join(rows[j][1][k] if k < len(rows[j][1]) else "" for j in sorted(header_rows))
+                              for k in range(max(len(rows[j][1]) for j in header_rows))]
+                    cols = _column_map(merged)
+                    break
+            if cols is None and last_cols is not None and rows and len(rows[0][0]) == last_cols["n"]:
+                cols = last_cols
+            last_cols = cols or last_cols
+            for i, (cells, labels) in enumerate(rows):
+                rendered = "| " + " | ".join(c if len(c) <= MAX_CELL_CHARS else c[:MAX_CELL_CHARS] + "…" for c in cells) + " |"
+                if i in header_rows or (i > max(header_rows, default=-1) and _header_score(labels) >= 2 and not _is_data_stt(labels[0])):
+                    lines.append({"id": len(lines) + 1, "offer": "", "stt": "", "spec": in_spec, "text": rendered, "qty": None,
+                                  "kind": "header", "qtys": [], "cols": {}, "mixed": False, "depth": None})
+                    continue
+                c = cols or {"offer": None, "qty": None, "unit": None, "ref": set(), "model": None, "maker": None, "country": None, "mixed": False}
+                get = lambda k: cells[c[k]] if c.get(k) is not None and c[k] < len(cells) else ""
+                limited = []
+                for k, cell in enumerate(cells):
+                    limit = MAX_REFERENCE_CHARS if k in c["ref"] else MAX_CELL_CHARS
+                    limited.append(cell if len(cell) <= limit else cell[:limit] + "…")
+                stt = cells[0] if len(cells) >= 3 and len(cells[0]) <= 8 else ""
+                offer = get("offer")
+                if not offer.strip() or c["mixed"]:
+                    used = {c.get("qty"), c.get("unit")}
+                    offer = " / ".join(cell for k, cell in enumerate(cells)
+                                       if cell and not (k == 0 and stt) and k not in used and k not in c["ref"])
+                qtys = []
+                unit = get("unit").strip().lower()
+                for seg in _segments(get("qty")):
+                    m = CELL_QTY.fullmatch(seg)
+                    if not m:
+                        qtys = []
+                        break
+                    qtys.append((float(m.group(1).replace(",", ".")), re.sub(r"\s+", " ", (m.group(2) or unit or "cái").lower())))
+                fields = {k: get(k).strip() for k in ("model", "maker", "country") if c.get(k) is not None and c[k] != c.get("offer")}
+                if fields and c.get("maker") is not None and c["maker"] == c.get("country"):
+                    fields["joint"] = "1"
+                add(cells, offer, stt, "| " + " | ".join(limited) + " |", qtys[0] if len(qtys) == 1 else None,
+                    kind="row", qtys=qtys, cols=fields, mixed=c["mixed"], unit=unit)
+    indents = sorted({line["indent"] for line in lines if line.get("indent") is not None})
+    for line in lines:
+        if line.get("indent") is not None:
+            line["depth"] = indents.index(line.pop("indent")) + 1
+    return lines
+
+
+def docx_to_text(data: bytes) -> str:
+    return "\n".join(f"[L{line['id']}] {line['text']}" for line in docx_lines(data))
+
+
