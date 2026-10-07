@@ -228,3 +228,87 @@ def _column_map(labels: list[str]) -> dict:
     return cols
 
 
+def _numbering(doc) -> dict:
+    """numId -> {ilvl: (numFmt, lvlText, left indent)}."""
+    try:
+        root = doc.part.numbering_part.element
+    except Exception:
+        return {}
+    abstract = {}
+    for an in root.findall(qn("w:abstractNum")):
+        levels = {}
+        for lvl in an.findall(qn("w:lvl")):
+            fmt, text = lvl.find(qn("w:numFmt")), lvl.find(qn("w:lvlText"))
+            levels[int(lvl.get(qn("w:ilvl")) or 0)] = (
+                fmt.get(qn("w:val")) if fmt is not None else "decimal",
+                text.get(qn("w:val")) if text is not None else "",
+                _ppr_props(lvl.find(qn("w:pPr")))[2],
+            )
+        abstract[an.get(qn("w:abstractNumId"))] = levels
+    nums = {}
+    for num in root.findall(qn("w:num")):
+        ref = num.find(qn("w:abstractNumId"))
+        nums[num.get(qn("w:numId"))] = abstract.get(ref.get(qn("w:val")) if ref is not None else None, {})
+    return nums
+
+
+def _ppr_props(ppr) -> tuple:
+    """(numId, ilvl, left indent) set directly on a pPr."""
+    if ppr is None:
+        return None, None, None
+    num_id = ilvl = left = None
+    numpr = ppr.find(qn("w:numPr"))
+    if numpr is not None:
+        n, lv = numpr.find(qn("w:numId")), numpr.find(qn("w:ilvl"))
+        num_id = n.get(qn("w:val")) if n is not None else None
+        ilvl = int(lv.get(qn("w:val")) or 0) if lv is not None else None
+    ind = ppr.find(qn("w:ind"))
+    if ind is not None:
+        value = ind.get(qn("w:left")) or ind.get(qn("w:start"))
+        left = int(value) if value and value.lstrip("-").isdigit() else None
+    return num_id, ilvl, left
+
+
+def _style_props(doc):
+    styles = {s.get(qn("w:styleId")): s for s in doc.styles.element.findall(qn("w:style"))}
+
+    def props(style_id, depth=0) -> tuple:
+        style = styles.get(style_id)
+        if style is None or depth > 8:
+            return None, None, None
+        base = style.find(qn("w:basedOn"))
+        inherited = props(base.get(qn("w:val")), depth + 1) if base is not None else (None, None, None)
+        own = _ppr_props(style.find(qn("w:pPr")))
+        return tuple(o if o is not None else i for o, i in zip(own, inherited))
+    return props
+
+
+def _roman(n: int) -> str:
+    out = ""
+    for value, sym in ((10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+        while n >= value:
+            out, n = out + sym, n - value
+    return out
+
+
+def _list_label(levels: dict, counters: list[int], ilvl: int) -> tuple[str, bool]:
+    """Rendered auto-number ("1.", "1.2.", "a)") and whether it is a bullet."""
+    fmt, text, _ = levels.get(ilvl, ("decimal", "", None))
+    if fmt in ("bullet", "none"):
+        return "-", True
+
+    def render(m):
+        k = int(m.group(1)) - 1
+        n = counters[k] if 0 <= k < len(counters) else 1
+        f = levels.get(k, ("decimal",))[0]
+        if f == "lowerLetter":
+            return chr(96 + (n - 1) % 26 + 1)
+        if f == "upperLetter":
+            return chr(64 + (n - 1) % 26 + 1)
+        if f in ("lowerRoman", "upperRoman"):
+            return _roman(n) if f == "lowerRoman" else _roman(n).upper()
+        return f"{n:02d}" if f == "decimalZero" else str(n)
+    label = re.sub(r"%(\d)", render, text or "%1.").strip()
+    return label, fmt not in ("decimal", "decimalZero")
+
+
