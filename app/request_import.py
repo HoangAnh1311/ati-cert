@@ -635,3 +635,139 @@ def _group_children(positions: list[dict]) -> dict[int, int]:
     return parent_of
 
 
+def _label_kind(label: str) -> str:
+    label = label.lower()
+    if "sở hữu" in label or label.startswith(("nhãn", "tên", "năm", "số lượng")):
+        return ""
+    if re.search(r"model|ký mã hiệu|mã hiệu", label):
+        return "model"
+    if re.match(r"xuất xứ|nước", label):
+        return "nuoc"
+    if re.match(r"hãng|nhà|thương", label) and re.search(r"nước|xuất xứ", label):
+        return "both"
+    return "hang"
+
+
+def _split_country(value: str) -> tuple[str, str]:
+    """"Mizuho, Japan" -> ("Mizuho", "Japan")."""
+    m = re.match(r"^(.*?)\s*[/,;]\s*([^/,;]+)$", value)
+    if m and m.group(1) and docgen._is_country(m.group(2)):
+        return m.group(1).strip(), m.group(2).strip()
+    if docgen._is_country(value):
+        return "", value
+    return value, ""
+
+
+def _labels(text: str) -> list[tuple[str, str, str]]:
+    """Explicitly labelled "Model:", "Manufacturer:", "Origin:" values in the source text as (kind, value, qualifier),
+    where qualifier is the component named in the label ("Model (recorder): ...")."""
+    out = []
+    matches = list(LABEL.finditer(text or ""))
+    for i, m in enumerate(matches):
+        kind = _label_kind(m.group(1) + m.group(2))
+        if not kind:
+            continue
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        value = re.split(r"\s+/\s+|;|\n", text[m.end():end])[0]
+        if m.start() and text[m.start() - 1] == "(":
+            value = value.split(")")[0]
+        if kind == "model":
+            qty = QTY_LOOSE.search(value)
+            value = value[:qty.start()] if qty and qty.start() else value
+        if kind == "nuoc":
+            value = value.split("(")[0]
+        value = value.strip(" ,.–-")
+        if not value:
+            continue
+        qualifier = (m.group(3) or "").strip().lower()
+        if kind in ("hang", "both"):
+            maker, country = _split_country(value)
+            if maker:
+                out.append(("hang", maker, qualifier))
+            if country:
+                out.append(("nuoc", country, qualifier))
+        else:
+            out.append((kind, value, qualifier))
+    return out
+
+
+def _col_fields(line: dict, seg: Optional[int] = None) -> list[tuple[str, str, str]]:
+    """Model / maker / country taken from the table's own columns."""
+    cols = line.get("cols") or {}
+    out = []
+    for key in ("model", "maker", "country"):
+        parts = _segments(cols.get(key, ""))
+        if len(parts) > 1:
+            parts = [parts[seg]] if seg is not None and seg < len(parts) else []
+        value = parts[0] if parts else ""
+        if not value:
+            continue
+        if key == "model":
+            out.append(("model", value, ""))
+        elif key == "maker" and cols.get("joint"):
+            maker, country = _split_country(value)
+            out += [(k, v, "") for k, v in (("hang", maker), ("nuoc", country)) if v]
+        elif key == "maker":
+            out.append(("hang", _split_country(value)[0] or value, ""))
+        elif not cols.get("joint"):
+            out.append(("nuoc", value, ""))
+    return out
+
+
+def _check_fields(target: dict, keys: dict, found: list[tuple[str, str, str]], doc_key: str, warnings: list[str], who: str) -> None:
+    """Document values replace the AI's; an AI value the document never mentions is dropped."""
+    doc = {}
+    for kind, value, _ in found:
+        doc.setdefault(kind, value)
+    for kind, key in keys.items():
+        value = (target.get(key) or "").strip()
+        if doc.get(kind):
+            if _norm_key(value) != _norm_key(doc[kind]):
+                target[key] = doc[kind]
+        elif value and _norm_key(value) not in doc_key:
+            warnings.append(f"{who}: “{value}” không có trong file – đã bỏ, kiểm tra lại.")
+            target[key] = ""
+
+
+def _field_lines(group: dict, lines: list[dict]) -> list[dict]:
+    """The group's own row plus the unnumbered lines right after it that still describe the device (model, maker, quantity)."""
+    anchor = group.get("_anchor")
+    if anchor is None:
+        return []
+    out = [anchor]
+    for line in lines[anchor["id"]:anchor["id"] + 4]:
+        if line["kind"] == "header" or _norm_stt(line["stt"]) or line["spec"] or OTHER_HEADING.search(line["offer"][:80]):
+            break
+        if not (_labels(line["offer"]) or GROUP_QTY.search(line["offer"])):
+            break
+        out.append(line)
+    return out
+
+
+def _ground_main(group: dict, lines: list[dict], doc_key: str, warnings: list[str]) -> None:
+    """Model, maker, country and quantity of the main device from its own row in the document."""
+    found = []
+    qty = None
+    for line in _field_lines(group, lines):
+        labels = _labels(line["offer"])
+        found += sorted(labels, key=lambda f: bool(f[2]) and not vision.MAIN_BODY.match(f[2]))
+        found += _col_fields(line, group.get("_seg"))
+        if qty is None and not line["mixed"]:
+            m = GROUP_QTY.search(line["offer"])
+            if m:
+                qty = (float(m.group(1)), _unit(m.group(2)) if m.group(2) and re.fullmatch(UNITS, _unit(m.group(2))) else "")
+            elif group.get("_seg") is not None and group["_seg"] < len(line["qtys"]):
+                qty = line["qtys"][group["_seg"]]
+            elif line.get("qty"):
+                qty = line["qty"]
+    if qty is None and not group.get("so_luong") and group.get("_anchor") is not None:
+        m = GROUP_QTY.search(group["_anchor"]["text"])
+        qty = (float(m.group(1)), _unit(m.group(2)) if m.group(2) and re.fullmatch(UNITS, _unit(m.group(2))) else "") if m else None
+    if qty:
+        group["so_luong"] = qty[0]
+        group["don_vi"] = qty[1] or group.get("don_vi")
+    _check_fields(group, {"model": "model", "hang": "hang_sx", "nuoc": "nuoc_sx"}, found, doc_key, warnings,
+                  f"Danh mục “{group.get('ten_hang')}”")
+    group["_components"] = [f for f in found if f[2] and not vision.MAIN_BODY.match(f[2])]
+
+
