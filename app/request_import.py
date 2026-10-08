@@ -771,3 +771,121 @@ def _ground_main(group: dict, lines: list[dict], doc_key: str, warnings: list[st
     group["_components"] = [f for f in found if f[2] and not vision.MAIN_BODY.match(f[2])]
 
 
+def _acc_text(positions: list[dict], p: dict) -> str:
+    """The item's segment plus the following segments of the same cell that still describe it."""
+    segs = [p["seg"]]
+    for nxt in positions[p["pos"] + 1:]:
+        if nxt["line"] is not p["line"] or BULLET.match(nxt["seg"]) or (_read_qty(nxt["seg"]) and not QTY_ONLY.match(nxt["seg"])):
+            break
+        segs.append(nxt["seg"])
+    return " / ".join(segs)
+
+
+def _ground_accessories(group: dict, positions: list[dict], warnings: list[str], doc_key: str = "") -> None:
+    """Re-derive quantity, nesting and model/maker/country of each accessory from the source text, and drop rows taken
+    from spec sections or that are the main device itself."""
+    if not positions:
+        return
+    parent_of = _group_children(positions)
+    region = group.get("_region")
+    anchor = group.get("_anchor")
+    kept = []
+    for acc in group.get("phu_kien") or []:
+        name = BULLET.sub("", acc.get("ten") or "")
+        found = _locate(acc, positions, region)
+        if found and found["line"]["spec"]:
+            found = _locate(acc, positions, region, config_only=True)
+            if not found:
+                warnings.append(f"Bỏ “{acc.get('ten')}”: dòng này thuộc phần thông số kỹ thuật, không phải cấu hình cung cấp.")
+                continue
+        if (found and anchor is not None and found["line"] is anchor and (found["idx"] == 0 or group.get("_seg") is not None)
+                and _at_head(name, found["seg"])):
+            warnings.append(f"Bỏ “{name}” khỏi thiết bị đi kèm: đó chính là thiết bị chính của danh mục.")
+            continue
+        acc["_pos"] = found["pos"] if found else None
+        if found:
+            group.setdefault("_acc_lines", set()).add(found["line"]["id"])
+            qty = _qty_at(positions, found, name)
+            if qty:
+                acc["sl"], unit = qty
+                acc["don_vi"] = unit if 0 < len(unit) <= 12 else acc.get("don_vi")
+            elif found["idx"] == 0 and found["line"].get("unit") and _at_head(name, found["seg"]):
+                acc["don_vi"] = found["line"]["unit"]
+            if not found["line"].get("mixed"):
+                at_head = _at_head(name, found["seg"])
+                fields = (_labels(_acc_text(positions, found)) if at_head else []) + (_col_fields(found["line"]) if found["idx"] == 0 and at_head else [])
+                _check_fields(acc, {"model": "model", "hang": "hang", "nuoc": "nuoc"}, fields, doc_key, warnings, f"“{name}”")
+                if any(f[0] == "model" for f in fields) and not is_main_body(acc, group):
+                    acc["co_tem"] = True
+        kept.append(acc)
+    by_pos = {a["_pos"]: a for a in kept if a["_pos"] is not None}
+    for header_pos in sorted(set(parent_of.values())):
+        if header_pos in by_pos or not any(parent_of.get(a["_pos"]) == header_pos for a in kept):
+            continue
+        if positions[header_pos]["line"]["id"] in group.get("_anchor_ids", ()):
+            continue
+        seg = positions[header_pos]["seg"]
+        qty = _qty_at(positions, positions[header_pos])
+        if not (qty or LIST_HEADER.search(seg)) or len(_tokens(seg) & _tokens(group.get("ten_hang"))) >= 0.6 * max(1, len(_tokens(group.get("ten_hang")))):
+            continue
+        header = {
+            "ten": re.sub(r"(?i)\s*(?:bao\s+)?gồm$", "", re.split(r"[:：(,]", BULLET.sub("", seg), 1)[0].strip()), "ghi_chu": "", "sl": qty[0] if qty else 1,
+            "don_vi": qty[1] if qty and len(qty[1]) <= 12 else "bộ", "co_tem": False, "ky_ma_hieu": "",
+            "model": "", "hang": "", "nuoc": "", "_pos": header_pos,
+        }
+        first = next(i for i, a in enumerate(kept) if parent_of.get(a["_pos"]) == header_pos)
+        kept.insert(first, header)
+        by_pos[header_pos] = header
+    for acc in kept:
+        acc["_parent"] = by_pos.get(parent_of.get(acc["_pos"]))
+    for parent in {id(a["_parent"]): a["_parent"] for a in kept if a["_parent"] is not None}.values():
+        if (parent.get("sl") or 1) <= 1 or GROUP_HEADER.search(positions[parent["_pos"]]["seg"]):
+            continue
+        children = [a for a in kept if a["_parent"] is parent]
+        if len(children) > 1 and sum(a.get("sl") or 0 for a in children) == parent.get("sl"):
+            parent["_breakdown"] = True
+            continue
+        for acc in children:
+            warnings.append(
+                f"“{BULLET.sub('', acc.get('ten') or '')}” là thành phần của “{parent.get('ten')}” ({_fmt(parent.get('sl'))} {parent.get('don_vi')}) – "
+                "đã hiểu số lượng ghi là cho mỗi một bộ, kiểm tra lại nếu đó là tổng."
+            )
+    group["phu_kien"] = kept
+
+
+def _label_components(group: dict) -> None:
+    """A main-device label naming a component ("Model (recorder): EP830-12") means that component carries the label."""
+    for qualifier in dict.fromkeys(f[2] for f in group.get("_components") or []):
+        want = _tokens(qualifier)
+        acc = next((a for a in group.get("phu_kien") or [] if want and want <= _tokens(BULLET.sub("", a.get("ten") or ""))
+                    and not is_main_body(a, group)), None)
+        if acc is None:
+            continue
+        acc["co_tem"] = True
+        for kind, value, q in group["_components"]:
+            if q == qualifier and not acc.get(kind):
+                acc[kind] = value
+
+
+def _nest_quantities(group: dict) -> None:
+    """Turn per-line quantities into per-unit totals by multiplying through each "each machine includes" parent;
+    a parent whose children add up to its own count ("Probe: 03 units, including" + three probes) only groups them."""
+    for acc in group.get("phu_kien") or []:
+        parents, node, seen = [], acc.get("_parent"), {id(acc)}
+        while node is not None and id(node) not in seen:
+            parents.insert(0, node)
+            seen.add(id(node))
+            node = node.get("_parent")
+        factors = [p for p in parents if not p.get("_breakdown")]
+        total = acc.get("sl") or 0
+        for parent in factors:
+            total *= parent.get("sl") or 1
+        acc["sl_moi_may"] = total
+        acc["cong_thuc"] = " × ".join(f"{_fmt(p.get('sl') or 1)} {p.get('don_vi') or 'cái'}" for p in factors + [acc]) if factors else ""
+        name = BULLET.sub("", (acc.get("ten") or "").strip())
+        acc["ten"] = ("- " + name) if parents else name
+    for acc in group.get("phu_kien") or []:
+        for key in ("_parent", "_pos", "_breakdown"):
+            acc.pop(key, None)
+
+
