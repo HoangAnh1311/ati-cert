@@ -557,3 +557,81 @@ def _locate(acc: dict, positions: list[dict], region: Optional[set] = None, conf
     return best
 
 
+def _read_qty(seg: str) -> Optional[tuple[float, str]]:
+    """First quantity with a known unit, skipping numbers that belong to a model, warranty or measurement."""
+    for pattern in (QTY, QTY_WORD, QTY_LOOSE):
+        for m in pattern.finditer(seg):
+            clause = re.split(r"[,;]", seg[:m.start()])[-1]
+            if NOT_QTY.search(clause):
+                continue
+            num = m.group(1).lower()
+            return float(NUM_WORDS.get(num) or num), _unit(m.group(2))
+    return None
+
+
+def _at_head(name: str, seg: str) -> bool:
+    tokens = _tokens(BULLET.sub("", name or ""))
+    return not tokens or len(tokens & _head(seg)) >= 0.6 * len(tokens)
+
+
+def _qty_at(positions: list[dict], p: dict, name: str = "") -> Optional[tuple[float, str]]:
+    """Quantity written with the item, or in the next cell when the table has a separate quantity column."""
+    line = p["line"]
+    if line.get("mixed"):
+        return None
+    if line.get("qty") and p["idx"] == 0 and _at_head(name, p["seg"]):
+        return line["qty"]
+    seg = p["seg"]
+    key = BULLET.sub("", name or "").strip().lower()
+    at = seg.lower().find(key) if key else -1
+    qty = _read_qty(seg[at:] if at > 0 else seg)
+    if qty:
+        return qty
+    nxt = positions[p["pos"] + 1] if p["pos"] + 1 < len(positions) else None
+    if nxt and nxt["line"] is line and QTY_ONLY.match(nxt["seg"]):
+        bare = re.sub(r"(?i)^\s*(?:sl|số lượng)?\s*[:：]?\s*", "", nxt["seg"])
+        return _read_qty(": " + bare) or _read_qty(": " + bare + " cái")
+    return None
+
+
+def _depth(stt: str) -> int:
+    stt = (stt or "").strip().rstrip(".")
+    return len(stt.split(".")) if re.fullmatch(r"\d+[A-Za-z]?(?:\.\d+[A-Za-z]?)*", stt) else 0
+
+
+def _group_children(positions: list[dict]) -> dict[int, int]:
+    """Map segment position -> parent position from the document outline.
+
+    A row numbered 7.1 (or a list paragraph indented deeper) belongs to the nearest row above it with a shorter
+    number or an unnumbered row; a bulleted segment (- + • a) i.) belongs to the nearest non-bulleted segment above it.
+    Spec sections and configuration headings end the outline."""
+    parent_of: dict[int, int] = {}
+    stack: list[tuple[int, int]] = []
+    last_plain: Optional[int] = None
+    line_first: dict[int, int] = {}
+    for p in positions:
+        line = p["line"]
+        seg = p["seg"]
+        if line["spec"] or (p["idx"] == 0 and len(seg) <= 80 and OTHER_HEADING.search(seg)):
+            stack, last_plain = [], None
+            continue
+        if seg.startswith("("):
+            continue
+        if BULLET.match(seg):
+            if last_plain is not None:
+                parent_of[p["pos"]] = last_plain
+            continue
+        if p["idx"] == 0:
+            depth = line.get("depth") or _depth(line["stt"])
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            if depth and stack:
+                parent_of[p["pos"]] = stack[-1][1]
+            stack.append((depth, p["pos"]))
+            line_first[line["id"]] = p["pos"]
+        elif line_first.get(line["id"]) in parent_of:
+            parent_of[p["pos"]] = parent_of[line_first[line["id"]]]
+        last_plain = p["pos"]
+    return parent_of
+
+
