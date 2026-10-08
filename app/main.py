@@ -487,6 +487,11 @@ async def delete_cert(cert_id: str):
     return {"ok": True}
 
 
+@app.get("/api/certs/{cert_id}/preview")
+async def preview(cert_id: str):
+    return docgen.build_preview(get_cert(cert_id)["data"])
+
+
 @app.get("/api/stats/labels")
 async def label_stats():
     feedback = db.kv_get(matcher.FEEDBACK_KEY, []) or []

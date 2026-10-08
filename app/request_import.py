@@ -428,3 +428,54 @@ def docx_to_text(data: bytes) -> str:
     return "\n".join(f"[L{line['id']}] {line['text']}" for line in docx_lines(data))
 
 
+def _title(text: str) -> str:
+    """ALL-CAPS names in Vietnamese sentence case; codes with digits keep their case."""
+    text = (text or "").strip()
+    letters = [c for c in text if c.isalpha()]
+    if letters and all(c.isupper() for c in letters):
+        text = " ".join(w if re.search(r"\d", w) else w.lower() for w in text.split(" "))
+        return text[:1].upper() + text[1:]
+    return text
+
+
+def _unit(text) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def to_item(group: dict) -> dict:
+    """Map one extracted group onto the catalog item shape used by the certificate."""
+    phu_kien = []
+    for i, acc in enumerate(group.get("phu_kien", []), start=1):
+        entry = {
+            "key": f"a{i}",
+            "ten": acc.get("ten", "").strip(),
+            "ghi_chu": acc.get("ghi_chu", ""),
+            "sl_moi_may": acc.get("sl_moi_may", 1),
+            "don_vi": _unit(acc.get("don_vi")) or "cái",
+            "co_tem": bool(acc.get("co_tem")),
+            "cong_thuc": acc.get("cong_thuc", ""),
+            "ky_ma_hieu": (acc.get("ky_ma_hieu") or "").strip(),
+        }
+        doc = {k: (acc.get(k) or "").strip() for k in ("model", "hang", "nuoc")}
+        if entry["co_tem"]:
+            entry.update(doc)
+            entry.update({"truong": ["model", "sn", "year", "maker", "country"], "nhan_dien": ""})
+        elif any(doc.values()):
+            entry["_doc"] = doc
+        phu_kien.append(entry)
+    return {
+        "key": group.get("model") or group.get("ten_hang", ""),
+        "ten_hang": _title(group.get("ten_hang", "")),
+        "mo_ta": group.get("mo_ta", "").strip().strip("()"),
+        "model": group.get("model", ""),
+        "ky_ma_hieu": (group.get("ky_ma_hieu") or "").strip(),
+        "nhan_hieu": group.get("nhan_hieu", ""),
+        "hang_sx": group.get("hang_sx", ""),
+        "chu_so_huu": group.get("chu_so_huu", ""),
+        "nuoc_sx": group.get("nuoc_sx", ""),
+        "don_vi": _unit(group.get("don_vi")) or "cái",
+        "nhan_dien": "",
+        "phu_kien": phu_kien,
+    }
+
+

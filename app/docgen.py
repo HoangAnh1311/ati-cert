@@ -317,3 +317,156 @@ def _count(n):
     return int(n) if float(n).is_integer() else n
 
 
+def build_preview(cert: dict) -> dict:
+    info = {**DEFAULT_INFO, **(cert.get("info") or {})}
+    chips = cert.get("chips") or {}
+    groups = cert.get("groups") or []
+    rows, warnings, general = [], [], []
+
+    for index, group in enumerate(groups, start=1):
+        item = group.get("item") or {}
+        units = _units(group)
+        overrides = group.get("overrides") or {}
+        name = item.get("ten_hang") or item.get("model") or f"Danh mục {index}"
+        if units <= 0:
+            general.append(f"Danh mục {index:02d} ({name}): chưa nhập số máy.")
+
+        main_ov = overrides.get("main") or {}
+        main_chips = _row_chips(group, chips, "main")
+        sns = _uniq(c.get("sn") for c in main_chips)
+        if len(sns) != units:
+            warnings.append(_count_warning(f"Danh mục {index:02d} ({name}) – máy chính", len(sns), units))
+        model, c_model = _resolve("model", item.get("model"), main_chips, main_ov)
+        maker, c_maker = _resolve("maker", item.get("hang_sx"), main_chips, main_ov)
+        country, c_country = _resolve("country", item.get("nuoc_sx"), main_chips, main_ov)
+        year, c_year = _year(main_chips, main_ov)
+        checks = [c_model, c_maker, c_country, c_year, {"field": "SN", "status": "ok" if len(sns) == units else "count", "value": f"{len(sns)}/{units}"}]
+        warnings.extend(_conflict_warnings(f"Danh mục {index:02d} ({name}) – máy chính", checks))
+
+        lines = [(name, True)]
+        main_spec = item.get("muc") or MAIN_MUC
+        mo_ta = _strip_brand(item.get("mo_ta"))
+        if any(m.get("f") == "model" for m in main_spec):
+            mo_ta = _without_model(mo_ta, model)
+        if mo_ta:
+            lines.append((f"({mo_ta})", False))
+        main_values = {
+            "model": model,
+            "ky_ma_hieu": _ky_ma_hieu(main_ov, item.get("ky_ma_hieu"), main_chips, model or _model_in(item.get("mo_ta"))),
+            "sn": "; ".join(sns),
+            "year": year,
+            "maker": maker,
+            "chu_so_huu": _owner(item.get("chu_so_huu")),
+            "country": country,
+        }
+        lines.extend(_field_lines(main_spec, main_values))
+        if item.get("phu_kien"):
+            lines.append(((item.get("tieu_de_pk") or "").strip() or "Cung cấp bao gồm:", "italic"))
+        rows.append({
+            "kind": "main", "group_id": group.get("id"), "key": "main", "stt": f"{index:02d}", "lines": lines,
+            "qty": _qty(units, item.get("don_vi") or "máy"), "formula": "", "checks": checks,
+            "issues": _row_issues(checks, len(sns), units),
+        })
+
+        for acc_index, acc in enumerate(item.get("phu_kien") or [], start=1):
+            acc = {**acc, "key": acc.get("key") or f"a{acc_index}"}
+            ov = overrides.get(acc["key"]) or {}
+            title = acc.get("ten", "")
+            ghi_chu = _strip_brand(acc.get("ghi_chu"))
+            if ghi_chu:
+                title += f" ({ghi_chu})"
+            acc_lines = [(title, False)] + [(t, False) for t in map(_strip_brand, acc.get("dong_them") or []) if t]
+            per_unit = _count(float(acc.get("sl_moi_may") or 0))
+            needed = _count(round(units * float(acc.get("sl_moi_may") or 0), 6))
+            formula = f"{units} {item.get('don_vi') or 'máy'} × {per_unit}"
+            if acc.get("cong_thuc"):
+                formula += f" ({acc['cong_thuc']})"
+            formula += f" = {needed}"
+            checks, issues = [], []
+            acc_chips = _row_chips(group, chips, acc["key"]) if acc.get("co_tem") else []
+            values = {"ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_chips, acc.get("model"))}
+            if acc.get("co_tem"):
+                where = f"Danh mục {index:02d} ({name}) – {acc.get('ten', '').lstrip('- ')}"
+                acc_model, c_model = _resolve("model", acc.get("model"), acc_chips, ov)
+                acc_maker, c_maker = _resolve("maker", acc.get("hang"), acc_chips, ov)
+                acc_country, c_country = _resolve("country", acc.get("nuoc"), acc_chips, ov)
+                acc_year, c_year = _year(acc_chips, ov)
+                count = len(_uniq(c.get("sn") for c in acc_chips))
+                checks = [c_model, c_maker, c_country, c_year, {"field": "SN", "status": "ok" if count == needed else "count", "value": f"{count}/{needed}"}]
+                warnings.extend(_conflict_warnings(where, checks))
+                issues = _row_issues(checks, count, needed)
+                values.update({
+                    "ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_chips, acc_model),
+                    "model": acc_model,
+                    "sn": "; ".join(_uniq(c.get("sn") for c in acc_chips)),
+                    "year": acc_year,
+                    "maker": acc_maker,
+                    "country": acc_country,
+                })
+                if count != needed:
+                    warnings.append(_count_warning(where, count, needed))
+            fields = set(acc.get("truong") or FIELD_ORDER) | {"ky_ma_hieu"}
+            acc_lines.extend(_field_lines(acc.get("muc") or [m for m in ACC_MUC if m["f"] in fields], values))
+            rows.append({
+                "kind": "acc", "group_id": group.get("id"), "key": acc["key"], "stt": "", "lines": acc_lines,
+                "qty": _qty(needed, acc.get("don_vi") or "cái"), "formula": formula, "checks": checks, "issues": issues,
+            })
+
+        tray = [chips[c] for c in group.get("tray") or [] if c in chips and (chips[c].get("sn") or "").strip()]
+        if tray:
+            general.append(f"Danh mục {index:02d} ({name}): còn {len(tray)} tem chưa phân loại, sẽ không đưa vào chứng thư.")
+
+    general.extend(_duplicate_warnings(groups))
+    general.extend(_duplicate_sn_warnings(groups, chips))
+    warnings.extend(general)
+    count_label = (info.get("so_luong") or "").strip() or _qty(len(groups), "danh mục")
+    return {"info": info, "count_label": count_label, "rows": rows, "warnings": warnings, "general": general}
+
+
+def _duplicate_sn_warnings(groups, chips):
+    places = {}
+    for index, group in enumerate(groups, start=1):
+        item = group.get("item") or {}
+        names = {"main": "máy chính"}
+        names.update({a.get("key"): (a.get("ten") or "").lstrip("- ") for a in item.get("phu_kien") or []})
+        for row_key in (group.get("cells") or {}):
+            for unit, column in enumerate(((group.get("cells") or {}).get(row_key) or [])[: _units(group)], start=1):
+                for chip_id in column:
+                    sn = (chips.get(chip_id) or {}).get("sn") or ""
+                    norm = re.sub(r"[^0-9A-Z]", "", sn.upper())
+                    if norm:
+                        places.setdefault(norm, []).append((sn, f"danh mục {index:02d} · {names.get(row_key, row_key)} · máy {unit}"))
+    return [
+        f"SN {spots[0][0]} xuất hiện {len(spots)} lần ({'; '.join(p for _, p in spots)}) – có thể là ảnh chụp trùng, giữ lại một chỗ đúng."
+        for spots in places.values() if len(spots) > 1
+    ]
+
+
+def _duplicate_warnings(groups):
+    out = []
+    seen = {}
+    for index, group in enumerate(groups, start=1):
+        item = group.get("item") or {}
+        ident = _key(item.get("model")) or _key(item.get("ten_hang"))
+        if not ident:
+            continue
+        if ident in seen:
+            out.append(
+                f"Danh mục {seen[ident]:02d} và {index:02d} cùng máy chính “{item.get('model') or item.get('ten_hang')}” – "
+                "có thể bị lặp, bấm “Xoá danh mục” ở dòng thừa nếu đúng là trùng."
+            )
+        else:
+            seen[ident] = index
+        main_name = _key(item.get("ten_hang"))
+        names = {}
+        for acc in item.get("phu_kien") or []:
+            name = _key((acc.get("ten") or "").lstrip("- ")) + "|" + _key(acc.get("ghi_chu"))
+            label = (acc.get("ten") or "").lstrip("- ")
+            if main_name and _key(label) in (main_name, _key(item.get("model"))):
+                out.append(f"Danh mục {index:02d}: thiết bị đi kèm “{label}” trùng tên máy chính – kiểm tra và xoá dòng nếu bị lặp.")
+            if name in names:
+                out.append(f"Danh mục {index:02d}: “{label}” xuất hiện 2 lần trong cấu hình – kiểm tra và xoá dòng thừa.")
+            names[name] = True
+    return out
+
+
