@@ -479,3 +479,81 @@ def to_item(group: dict) -> dict:
     }
 
 
+def _ident(group: dict) -> str:
+    return _norm_key(group.get("model")) or _norm_key(group.get("ten_hang"))
+
+
+def _norm_key(text) -> str:
+    return re.sub(r"[^0-9a-zà-ỹđ]", "", unicodedata.normalize("NFC", text or "").lower())
+
+
+def is_main_body(acc: dict, group: dict) -> bool:
+    name = (acc.get("ten") or "").strip().lstrip("- ").lower()
+    if vision.MAIN_BODY.match(name):
+        return True
+    key = _norm_key(name)
+    return bool(key) and key in (_norm_key(group.get("ten_hang")), _norm_key(group.get("model")))
+
+
+def _fmt(qty) -> str:
+    return str(int(qty)) if float(qty).is_integer() else str(qty)
+
+
+def _tokens(text: str) -> set[str]:
+    text = re.sub(r"\([^)]*\)", " ", unicodedata.normalize("NFC", text or "").lower())
+    return {t for t in re.findall(r"[0-9a-zà-ỹđ.]+", text) if len(t) > 1 or t.isdigit()}
+
+
+def _segments(offer: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"\s+/\s+|;\s*", offer or "") if seg.strip()]
+
+
+def _norm_stt(stt) -> str:
+    """Row number as printed in the certificate: "013" -> "13", "a)" -> "a"; "" for anything that is not a row number."""
+    stt = (stt or "").strip().rstrip(".)").strip()
+    if re.fullmatch(r"\d+[A-Za-z]?(?:\.\d+[A-Za-z]?)*", stt):
+        return re.sub(r"(?<!\d)0+(?=\d)", "", stt)
+    return stt.lower() if re.fullmatch(r"[a-zA-Z]", stt) else ""
+
+
+QTY_ONLY = re.compile(rf"(?i)^\s*(?:sl|số lượng)?\s*[:：]?\s*0*\d+(?:[.,]\d+)?\s*(?:\([^)]*\)\s*)?(?:{UNITS})?\s*$")
+
+
+def _positions(lines: list[dict]) -> list[dict]:
+    """Every cell segment in document order: the unit the nesting rules work on."""
+    out = []
+    for line in lines:
+        for i, seg in enumerate(_segments(line["offer"])):
+            out.append({"line": line, "seg": seg, "idx": i, "pos": len(out)})
+    return out
+
+
+def _head(seg: str) -> set[str]:
+    return _tokens(re.split(r"[:：]", BULLET.sub("", seg), 1)[0])
+
+
+def _locate(acc: dict, positions: list[dict], region: Optional[set] = None, config_only: bool = False) -> Optional[dict]:
+    """Find the cell segment an extracted item came from; segments inside the item's own group region score higher."""
+    name = _tokens(BULLET.sub("", acc.get("ten") or ""))
+    if not name:
+        return None
+    best, best_score = None, 0.0
+    hint = acc.get("dong")
+    key = _norm_key(BULLET.sub("", acc.get("ten") or ""))
+    for p in positions:
+        if config_only and p["line"]["spec"]:
+            continue
+        head = _head(p["seg"])
+        overlap = len(name & head) / len(name)
+        ordered = key in _norm_key(p["seg"])
+        if overlap < 0.6:
+            if not (ordered and len(key) >= 4):
+                continue
+            overlap = 0.6
+        score = (overlap + 0.2 * len(name & head) / max(1, len(head)) + (0.15 if ordered else 0) + (0.3 if not p["line"]["spec"] else 0)
+                 + (0.2 if p["line"]["id"] == hint else 0) + (0.1 if _qty_at(positions, p) else 0) + (0.4 if region and p["pos"] in region else 0))
+        if score > best_score:
+            best, best_score = p, score
+    return best
+
+
