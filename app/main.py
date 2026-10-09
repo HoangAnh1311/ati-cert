@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, docgen, images, matcher, vision, verify
+from . import config, db, docgen, images, matcher, request_import, vision, verify
 from .storage import storage
 
 log = logging.getLogger("gskt")
@@ -506,6 +506,85 @@ async def label_stats():
         "ai_correct_pct": round(100 * (len(feedback) - len(fixed)) / len(feedback), 1) if feedback else None,
         "top_corrections": sorted(corrections.items(), key=lambda kv: -kv[1])[:20],
         "learned_codes": len(db.kv_get(matcher.LEARNED_KEY, {}) or {}),
+    }
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^0-9a-zà-ỹđ]", "", docgen.nfc(text).lower())
+
+
+def enrich_from_catalog(item: dict, warnings=None) -> tuple[dict, str]:
+    """Copy label-recognition hints from a matching catalog model; the request document stays the source of truth:
+    the catalog only fills model/maker/country the document leaves blank, and says so in a warning."""
+    model = _norm(item.get("model"))
+    match = next((c for c in load_catalog() if model and model in (_norm(c.get("key")), _norm(c.get("model")))), None)
+    known = {_norm(a.get("ten", "").lstrip("- ")): a for a in (match or {}).get("phu_kien", [])}
+    for acc in item["phu_kien"]:
+        doc = acc.pop("_doc", {})
+        ref = known.get(_norm(acc["ten"].lstrip("- ")))
+        if not ref:
+            continue
+        if ref.get("co_tem"):
+            acc["co_tem"] = True
+            acc["truong"] = ref.get("truong") or acc.get("truong") or ["model", "sn", "year", "maker", "country"]
+            acc["nhan_dien"] = ref.get("nhan_dien", "")
+            filled = []
+            for field in ("model", "hang", "nuoc"):
+                acc[field] = acc.get(field) or doc.get(field) or ""
+                if not acc[field] and ref.get(field):
+                    acc[field] = ref[field]
+                    filled.append(field)
+            if filled and warnings is not None:
+                names = {"model": "model", "hang": "hãng", "nuoc": "nước"}
+                warnings.append(f"“{acc['ten'].lstrip('- ')}”: file không ghi {', '.join(names[f] for f in filled)} – tạm lấy từ danh mục sản phẩm, kiểm tra lại.")
+        elif "co_tem" in ref and not (acc.get("model") or doc.get("model")):
+            acc["co_tem"] = False
+    if not match:
+        return item, ""
+    item["nhan_dien"] = item.get("nhan_dien") or match.get("nhan_dien", "")
+    if _norm(item.get("ten_hang")) == _norm(match.get("ten_hang")):
+        item["ten_hang"] = match["ten_hang"]
+    return item, match["key"]
+
+
+@app.post("/api/certs/{cert_id}/import")
+async def import_request(cert_id: str, file: UploadFile = File(...)):
+    get_cert(cert_id)
+    name = (file.filename or "").lower()
+    if not name.endswith((".docx", ".doc")):
+        raise HTTPException(415, "Chỉ hỗ trợ file Word .docx hoặc .doc")
+    data = await _read_limited(file)
+    if not data.startswith(b"PK"):
+        try:
+            data = await asyncio.to_thread(request_import.doc_to_docx, data)
+        except Exception:
+            log.exception("doc conversion failed for %s", file.filename)
+            raise HTTPException(422, "Không đọc được file .doc này – thử mở bằng Word và lưu lại thành .docx")
+    try:
+        result = await request_import.extract(data)
+    except httpx.HTTPError:
+        raise HTTPException(503, "AI đang khởi động, thử lại sau ít phút")
+    except Exception:
+        log.exception("import failed")
+        raise HTTPException(422, "Không trích xuất được nội dung file này")
+    groups = []
+    warnings = result.setdefault("canh_bao", [])
+    for group in result.get("danh_muc", []):
+        item, catalog_key = enrich_from_catalog(request_import.to_item(group), warnings)
+        for acc in item["phu_kien"]:
+            if request_import.is_main_body(acc, group):
+                acc["co_tem"] = False
+        groups.append({
+            "stt": group.get("stt", ""),
+            "units": max(1, group.get("so_luong") or 1),
+            "item": item,
+            "catalog_key": catalog_key,
+        })
+    return {
+        "filename": file.filename,
+        "info": {"so": result.get("so_chung_thu", ""), "don_vi": result.get("don_vi_yeu_cau", ""), "ngay": result.get("ngay", "")},
+        "groups": groups,
+        "warnings": warnings,
     }
 
 

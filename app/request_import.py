@@ -1006,3 +1006,109 @@ def _assign_regions(groups: list[dict], positions: list[dict], lines: list[dict]
             group["_region"].add(p["pos"])
 
 
+def _clean(result: dict, lines: Optional[list[dict]] = None) -> dict:
+    warnings = result["canh_bao"] = []
+    lines = lines or []
+    positions = _positions(lines)
+    doc_key = _norm_key(" ".join(line["text"] for line in lines))
+    grounded, taken = [], set()
+    for group in result.get("danh_muc", []):
+        anchor = _anchor(group, positions, taken) if positions else None
+        if anchor is not None and anchor["spec"]:
+            warnings.append(f"Bỏ danh mục “{group.get('ten_hang')}”: lấy từ phần thông số kỹ thuật, không phải thiết bị được chào.")
+            continue
+        group["_anchor"] = anchor
+        if anchor is not None:
+            taken.add(anchor["id"])
+            if _norm_stt(anchor["stt"]):
+                group["stt"] = _norm_stt(anchor["stt"])
+        grounded.append(group)
+    merged = []
+    for group in _split_groups(grounded, positions, lines, warnings):
+        same = next((g for g in merged if _ident(g) and _ident(g) == _ident(group) and _norm_stt(g.get("stt")) == _norm_stt(group.get("stt"))
+                     and g.get("_seg") == group.get("_seg")), None)
+        if same:
+            if len(group.get("phu_kien") or []) > len(same.get("phu_kien") or []):
+                same["phu_kien"] = group.get("phu_kien") or []
+            warnings.append(f"Tài liệu nhắc lại thiết bị chính “{group.get('ten_hang')}” nhiều lần – đã gộp thành một danh mục.")
+            continue
+        merged.append(group)
+    result["danh_muc"] = merged
+    _assign_regions(merged, positions, lines)
+    for group in merged:
+        _ground_main(group, lines, doc_key, warnings)
+        group["so_luong"] = max(0, int(round(group.get("so_luong") or 0)))
+        group["don_vi"] = _unit(group.get("don_vi"))
+        if docgen.short_brand(group.get("hang_sx")) == "" and (group.get("hang_sx") or "").strip():
+            group["nuoc_sx"] = group.get("nuoc_sx") or group["hang_sx"]
+            brand = group.get("nhan_hieu") or ""
+            group["hang_sx"] = brand if docgen.short_brand(brand) else ""
+        if " / " in (group.get("ten_hang") or "") and group.get("_seg") is None:
+            warnings.append(f"Danh mục “{group.get('ten_hang')}” có thể gồm nhiều thiết bị – kiểm tra lại.")
+        _ground_accessories(group, positions, warnings, doc_key)
+        _label_components(group)
+        _nest_quantities(group)
+        for acc in group.get("phu_kien", []):
+            if is_main_body(acc, group):
+                acc["co_tem"] = False
+            qty = acc.get("sl_moi_may") or 0
+            if qty <= 0:
+                warnings.append(
+                    f"{(acc.get('ten') or '').strip().lstrip('- ')}: file không ghi rõ số lượng, tạm để 1 – kiểm tra lại ở bước 2."
+                )
+                qty = 1
+            acc["sl_moi_may"] = int(qty) if float(qty).is_integer() else qty
+            acc["ghi_chu"] = (acc.get("ghi_chu") or "").strip().strip("()")
+            acc["don_vi"] = _unit(acc.get("don_vi"))
+    used = set()
+    for group in merged:
+        used |= group["_anchor_ids"] | group.get("_acc_lines", set())
+    for line in lines:
+        if line["id"] not in used and _device_row(line):
+            name = re.split(r"[,:(]", _segments(line["offer"])[0])[0].strip() if _segments(line["offer"]) else ""
+            warnings.append(f"Dòng STT {_norm_stt(line['stt'])} “{name}” có model và số lượng riêng nhưng không có trong kết quả – kiểm tra lại.")
+    for group in merged:
+        for key in ("_anchor", "_anchor_ids", "_region", "_seg", "_acc_lines", "_components"):
+            group.pop(key, None)
+    return result
+
+
+async def extract(data: bytes, client: Optional[httpx.AsyncClient] = None) -> dict:
+    lines = await asyncio.to_thread(docx_lines, data)
+    for line in lines:
+        for key in ("offer", "stt", "text"):
+            line[key] = unicodedata.normalize("NFC", line[key])
+    text = "\n".join(f"[L{line['id']}] {line['text']}" for line in lines)
+    payload = {
+        "model": config.VISION_MODEL,
+        "temperature": 0,
+        "max_tokens": 6000,
+        "messages": [{"role": "user", "content": PROMPT.format(document=text)}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "request", "schema": SCHEMA}},
+    }
+    own_client = client is None
+    client = client or httpx.AsyncClient(timeout=300)
+    try:
+        error = None
+        for attempt in range(3):
+            resp = await client.post(
+                f"{config.VISION_BASE_URL}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {config.VISION_API_KEY}"},
+            )
+            resp.raise_for_status()
+            choice = resp.json()["choices"][0]
+            content = re.sub(r"^```(?:json)?|```$", "", (choice["message"]["content"] or "").strip()).strip()
+            content = re.sub(r'("\s*:\s*-?)0+(\d)', r"\1\2", content)
+            try:
+                return {**_clean(json.loads(content), lines), "chars": len(text)}
+            except json.JSONDecodeError as exc:
+                error = exc
+                log.warning("import JSON invalid (attempt %d, finish=%s): %s", attempt + 1, choice.get("finish_reason"), exc)
+                if choice.get("finish_reason") == "length":
+                    payload["max_tokens"] = 14000
+                payload["frequency_penalty"] = 0.3
+        raise ValueError(f"AI trả kết quả không hợp lệ sau 3 lần đọc: {error}")
+    finally:
+        if own_client:
+            await client.aclose()
