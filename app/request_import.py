@@ -889,3 +889,120 @@ def _nest_quantities(group: dict) -> None:
             acc.pop(key, None)
 
 
+def _anchor(group: dict, positions: list[dict], taken: set) -> Optional[dict]:
+    """The document row a group came from: its name (or model) matches, preferring the AI's STT and rows no other group took."""
+    name = _tokens(BULLET.sub("", group.get("ten_hang") or ""))
+    model = _norm_key(group.get("model"))
+    want = _norm_stt(group.get("stt"))
+    best, best_score = None, float("-inf")
+    for p in positions:
+        line = p["line"]
+        head = _head(p["seg"])
+        overlap = len(name & head) / len(name) if name else 0
+        has_model = len(model) >= 3 and (model in _norm_key(line["offer"]) or model in _norm_key(line["cols"].get("model")))
+        if overlap < 0.6 and not has_model:
+            continue
+        stt = _norm_stt(line["stt"])
+        score = (max(overlap, 0.6) + 0.2 * len(name & head) / max(1, len(head)) + (0.5 if want and stt == want else 0)
+                 + (0.3 if not line["spec"] else 0) + (0.2 if p["idx"] == 0 else 0) + (0.3 if has_model else 0)
+                 + (0.1 if stt else 0) - (2 if line["id"] in taken else 0))
+        if score > best_score:
+            best, best_score = p, score
+    return best["line"] if best else None
+
+
+def _device_row(line: dict) -> bool:
+    """A numbered table row with its own model and quantity: a device of its own, not a configuration line."""
+    return (line["kind"] == "row" and not line["spec"] and bool(_norm_stt(line["stt"]))
+            and bool(line["qty"] or _read_qty(line["offer"]))
+            and bool(line["cols"].get("model") or any(f[0] == "model" for f in _labels(line["offer"]))))
+
+
+def _sibling(a: dict, b: dict, lines: list[dict]) -> bool:
+    """Whether row b is numbered at the same outline level as row a (or above it), so it cannot be a part of a."""
+    def level(stt):
+        s = _norm_stt(stt)
+        return None if not s else ("letter" if s.isalpha() else len(s.split(".")))
+    la, lb = level(a["stt"]), level(b["stt"])
+    if la is None or lb is None:
+        return False
+    between = lines[a["id"]:b["id"] - 1]
+    if any(OTHER_HEADING.search(l["offer"][:80]) for l in between):
+        return False
+    section = any(re.fullmatch(r"[IVX]+\.?", l["stt"].strip()) for l in between)
+    if lb == "letter":
+        return la == "letter" or section
+    return lb <= (1 if la == "letter" else la)
+
+
+def _split_groups(groups: list[dict], positions: list[dict], lines: list[dict], warnings: list[str]) -> list[dict]:
+    """Undo the AI folding several devices into one group: a row listing N names/models/quantities is N devices,
+    and a numbered sibling row with its own model and quantity is a device of its own."""
+    out = []
+    anchors = {id(g["_anchor"]) for g in groups if g.get("_anchor") is not None}
+    for group in groups:
+        anchor = group.get("_anchor")
+        if anchor is not None and len(anchor["qtys"]) > 1:
+            names = [s for s in _segments(anchor["offer"]) if not s.startswith("(")]
+            models = _segments(anchor["cols"].get("model", ""))
+            if len(names) == len(models) == len(anchor["qtys"]):
+                mine = [i for i, m in enumerate(models) if _norm_key(m) == _norm_key(group.get("model"))]
+                if len(mine) == 1:
+                    group["_seg"] = mine[0]
+                    out.append(group)
+                    continue
+                for i, (name, model) in enumerate(zip(names, models)):
+                    out.append(dict(group, ten_hang=name, model=model, so_luong=0, _seg=i,
+                                    phu_kien=list(group.get("phu_kien") or []) if i == 0 else []))
+                warnings.append(f"STT {_norm_stt(anchor['stt'])} ghi {len(names)} thiết bị trên cùng một dòng – đã tách thành {len(names)} danh mục, kiểm tra lại.")
+                continue
+            warnings.append(f"STT {_norm_stt(anchor['stt'])} có thể ghi nhiều thiết bị trên cùng một dòng – kiểm tra lại số danh mục.")
+        out.append(group)
+        if anchor is None:
+            continue
+        current, accs = group, list(group.get("phu_kien") or [])
+        group["phu_kien"] = []
+        for acc in accs:
+            p = _locate(acc, positions)
+            row = p["line"] if p and p["idx"] == 0 else None
+            if row is not None and row is not current["_anchor"] and _device_row(row) and _sibling(current["_anchor"], row, lines):
+                if id(row) in anchors:
+                    continue
+                current = {"stt": _norm_stt(row["stt"]), "ten_hang": BULLET.sub("", acc.get("ten") or ""), "mo_ta": "",
+                           "model": acc.get("model", ""), "ky_ma_hieu": acc.get("ky_ma_hieu", ""), "nhan_hieu": "",
+                           "hang_sx": acc.get("hang", ""), "nuoc_sx": acc.get("nuoc", ""), "chu_so_huu": "",
+                           "so_luong": acc.get("sl") or 0, "don_vi": acc.get("don_vi", ""), "phu_kien": [], "_anchor": row}
+                anchors.add(id(row))
+                warnings.append(f"“{current['ten_hang']}” (STT {current['stt']}) có model và số lượng riêng – đã tách khỏi “{group.get('ten_hang')}” thành danh mục riêng.")
+                out.append(current)
+                continue
+            current["phu_kien"].append(acc)
+    return out
+
+
+def _assign_regions(groups: list[dict], positions: list[dict], lines: list[dict]) -> None:
+    """Each segment belongs to the group whose row (or repeated heading with the same STT) is the nearest one above it."""
+    for group in groups:
+        ids = set()
+        anchor = group.get("_anchor")
+        if anchor is not None:
+            ids.add(anchor["id"])
+            stt = _norm_stt(group.get("stt"))
+            own = _segments(anchor["offer"])
+            names = [n for n in (_tokens(group.get("ten_hang")), _head(own[0]) if own else set()) if n]
+            for line in lines:
+                segs = _segments(line["offer"])
+                if (stt and not line["spec"] and segs and _norm_stt(line["stt"]) == stt
+                        and any(len(n & _head(segs[0])) >= 0.6 * len(n) for n in names)):
+                    ids.add(line["id"])
+        group["_anchor_ids"] = ids
+        group["_region"] = set()
+    owners: list[dict] = []
+    for p in positions:
+        hits = [g for g in groups if p["line"]["id"] in g["_anchor_ids"]]
+        if hits:
+            owners = hits
+        for group in owners:
+            group["_region"].add(p["pos"])
+
+
