@@ -557,3 +557,112 @@ def _build_row(template_tr, row):
     return tr
 
 
+def _set_paragraph(paragraph, text):
+    text = _xml_text(text)
+    runs = paragraph.runs
+    if not runs:
+        paragraph.add_run(text)
+        return
+    runs[0].text = text
+    for run in runs[1:]:
+        run._r.getparent().remove(run._r)
+
+
+def _set_after_label(paragraph, label, value):
+    """Keep the runs that make up `label` (and their formatting), replace the rest with `value`."""
+    value = _xml_text(value)
+    runs = paragraph.runs
+    consumed, cut = 0, None
+    for i, run in enumerate(runs):
+        consumed += len(run.text)
+        if consumed >= len(label):
+            cut = i
+            break
+    if cut is None:
+        _set_paragraph(paragraph, label + value)
+        return
+    overflow = consumed - len(label)
+    head = runs[cut]
+    value_props = runs[cut + 1]._r.find(qn("w:rPr")) if cut + 1 < len(runs) else head._r.find(qn("w:rPr"))
+    if overflow:
+        head.text = head.text[: len(head.text) - overflow]
+        value_props = head._r.find(qn("w:rPr"))
+    for run in runs[cut + 1 :]:
+        run._r.getparent().remove(run._r)
+    new_run = paragraph.add_run(value)
+    if value_props is not None:
+        new_run._r.insert(0, copy.deepcopy(value_props))
+
+
+def _set_cell(cell, text):
+    paragraphs = [p for p in cell.paragraphs if p.text.strip()] or cell.paragraphs
+    _set_paragraph(paragraphs[0], text)
+    for p in paragraphs[1:]:
+        p._p.getparent().remove(p._p)
+
+
+def _drop_comment_parts(doc):
+    for rel_id, rel in list(doc.part.rels.items()):
+        if "comments" in rel.reltype or rel.reltype.endswith("/people"):
+            del doc.part.rels[rel_id]
+    _strip_comments(doc.element.body)
+
+
+def build_docx(cert: dict) -> bytes:
+    preview = build_preview(cert)
+    info = preview["info"]
+    doc = Document(str(config.TEMPLATE_PATH))
+    _drop_comment_parts(doc)
+
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if text.startswith("Số:") and info["so"]:
+            _set_after_label(p, p.text[: p.text.index(":") + 1] + " ", info["so"])
+        elif text.startswith("Ngày:") and info["ngay"]:
+            _set_after_label(p, p.text[: p.text.index(":") + 1] + " ", info["ngay"])
+        elif text.startswith("Theo yêu cầu của"):
+            company = info["cong_ty_yc"] or info["don_vi"]
+            if company:
+                rest = p.text[p.text.index(","):]
+                _set_after_label(p, p.text[: p.text.index("Theo yêu cầu của") + len("Theo yêu cầu của ")], company + rest)
+        elif text.startswith("Số lượng, chủng loại") and (info.get("de_muc_kq") or "").strip() not in ("", text):
+            _set_paragraph(p, info["de_muc_kq"].strip())
+        elif text.startswith("Bao bì:"):
+            _set_after_label(p, p.text[: p.text.index(":") + 1] + " ", info["bao_bi"])
+        elif "Tình trạng:" in text and len(text) > 20:
+            _set_after_label(p, p.text[: p.text.index("Tình trạng:") + len("Tình trạng:")] + " ", info["tinh_trang"])
+
+    tables = doc.tables
+    general = {
+        "Đơn vị yêu cầu": info["don_vi"],
+        "Tên hàng": info["ten_hang"],
+        "Số lượng": preview["count_label"],
+        "Nội dung yêu cầu": info["noi_dung"],
+        "Địa điểm giám định": info["dia_diem"],
+        "Thời gian giám định": info["thoi_gian"],
+    }
+    for table in (tables[0], tables[2]):
+        for row in table.rows:
+            label = " ".join(c.text.strip() for c in row.cells[:-1]).strip()
+            for key, value in general.items():
+                if label.startswith(key) and value:
+                    _set_cell(row.cells[-1], value)
+
+    signature = tables[3].rows[0].cells
+    for cell, name in ((signature[0], info["gdv"]), (signature[-1], info["giam_doc"])):
+        if name:
+            filled = [p for p in cell.paragraphs if p.text.strip()]
+            if len(filled) >= 2:
+                _set_paragraph(filled[-1], name)
+
+    result = tables[1]
+    trs = result._tbl.findall(qn("w:tr"))
+    main_tpl, acc_tpl = copy.deepcopy(trs[1]), copy.deepcopy(trs[2])
+    for tr in trs[1:]:
+        result._tbl.remove(tr)
+    for row in preview["rows"]:
+        result._tbl.append(_build_row(main_tpl if row["kind"] == "main" else acc_tpl, row))
+
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()

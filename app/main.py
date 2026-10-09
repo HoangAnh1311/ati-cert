@@ -509,6 +509,25 @@ async def label_stats():
     }
 
 
+@app.post("/api/certs/{cert_id}/export")
+async def export(cert_id: str):
+    cert = get_cert(cert_id)
+    content = await asyncio.to_thread(docgen.build_docx, cert["data"])
+    now = db.now()
+    db.execute("UPDATE certificates SET status='exported', exported_at=? WHERE id=?", (now, cert_id))
+    try:
+        matcher.learn_from_cert(cert_id, cert["data"])
+    except Exception:
+        log.exception("learning from exported certificate failed")
+    so = cert["data"].get("info", {}).get("so") or cert_id
+    filename = f"Chung thu {re.sub(r'[^0-9A-Za-zÀ-ỹ._-]+', '_', so)}.docx"
+    return Response(
+        content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
 def _norm(text: str) -> str:
     return re.sub(r"[^0-9a-zà-ỹđ]", "", docgen.nfc(text).lower())
 
