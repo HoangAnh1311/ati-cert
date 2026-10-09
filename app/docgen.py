@@ -470,3 +470,90 @@ def _duplicate_warnings(groups):
     return out
 
 
+# ---------- DOCX ----------
+
+def _strip_ids(el):
+    for node in el.iter():
+        for attr in list(node.attrib):
+            if attr.endswith("}paraId") or attr.endswith("}textId"):
+                del node.attrib[attr]
+
+
+def _strip_comments(el):
+    for tag in ("w:commentRangeStart", "w:commentRangeEnd"):
+        for node in el.iter(qn(tag)):
+            node.getparent().remove(node)
+    for ref in list(el.iter(qn("w:commentReference"))):
+        run = ref.getparent()
+        run.getparent().remove(run)
+
+
+def _run_props(p):
+    run = p.find(qn("w:r"))
+    if run is not None and run.find(qn("w:rPr")) is not None:
+        return copy.deepcopy(run.find(qn("w:rPr")))
+    ppr = p.find(qn("w:pPr"))
+    if ppr is not None and ppr.find(qn("w:rPr")) is not None:
+        return copy.deepcopy(ppr.find(qn("w:rPr")))
+    return None
+
+
+def _set_bold(rpr, bold):
+    for tag in ("w:b", "w:bCs"):
+        for node in rpr.findall(qn(tag)):
+            rpr.remove(node)
+    if bold:
+        anchor = rpr.find(qn("w:rFonts"))
+        index = list(rpr).index(anchor) + 1 if anchor is not None else 0
+        rpr.insert(index, rpr.makeelement(qn("w:bCs"), {}))
+        rpr.insert(index, rpr.makeelement(qn("w:b"), {}))
+
+
+def _make_paragraph(proto, text, style=None):
+    """style: True = bold, False = regular, "italic", None = keep the prototype's formatting."""
+    p = copy.deepcopy(proto)
+    rpr = _run_props(proto)
+    for child in list(p):
+        if child.tag != qn("w:pPr"):
+            p.remove(child)
+    run = p.makeelement(qn("w:r"), {})
+    if rpr is not None:
+        if style is not None:
+            _set_bold(rpr, style is True)
+        if style == "italic":
+            anchor = rpr.find(qn("w:rFonts"))
+            index = list(rpr).index(anchor) + 1 if anchor is not None else 0
+            rpr.insert(index, rpr.makeelement(qn("w:iCs"), {}))
+            rpr.insert(index, rpr.makeelement(qn("w:i"), {}))
+        run.append(rpr)
+    t = run.makeelement(qn("w:t"), {})
+    t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t.text = _xml_text(text)
+    run.append(t)
+    p.append(run)
+    return p
+
+
+def _fill_cell(tc, lines):
+    paragraphs = tc.findall(qn("w:p"))
+    proto_first = paragraphs[0]
+    proto_rest = paragraphs[1] if len(paragraphs) > 1 else paragraphs[0]
+    for p in paragraphs:
+        tc.remove(p)
+    if not lines:
+        lines = [("", None)]
+    for i, (text, bold) in enumerate(lines):
+        tc.append(_make_paragraph(proto_first if i == 0 else proto_rest, text, bold))
+
+
+def _build_row(template_tr, row):
+    tr = copy.deepcopy(template_tr)
+    _strip_comments(tr)
+    _strip_ids(tr)
+    cells = tr.findall(qn("w:tc"))
+    _fill_cell(cells[0], [(row["stt"], True if row["stt"] else None)])
+    _fill_cell(cells[1], [(text, bold) for text, bold in row["lines"]])
+    _fill_cell(cells[2], [(row["qty"], None)])
+    return tr
+
+
