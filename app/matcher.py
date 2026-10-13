@@ -97,7 +97,7 @@ def learn_from_cert(cert_id: str, data: dict) -> int:
     count = 0
     for group in data.get("groups") or []:
         item = group.get("item") or {}
-        names = {a.get("key"): (a.get("ten") or "").lstrip("- ").strip() for a in item.get("phu_kien") or []}
+        names = {a.get("key"): (a.get("ten") or "").lstrip("-+ ").strip() for a in item.get("phu_kien") or []}
         names["main"] = "__main__"
         for row_key, cols in (group.get("cells") or {}).items():
             for chip_id in (cid for col in cols for cid in col):

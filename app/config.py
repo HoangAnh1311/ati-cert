@@ -46,10 +46,15 @@ VISION_BASE_URL = os.getenv("VISION_BASE_URL", "http://127.0.0.1:8811/v1")
 VISION_API_KEY = os.getenv("VISION_API_KEY", "EMPTY")
 VISION_MODEL = os.getenv("VISION_MODEL", "gskt-vl")
 VISION_CONCURRENCY = int(os.getenv("VISION_CONCURRENCY", "8"))
+# must match vllm --max-model-len in scripts/start.sh (prompt + answer of one request)
+VISION_MAX_LEN = int(os.getenv("VISION_MAX_LEN", "65536"))
 # "none": keep only the thumbnail and the AI result (the 2000px copy is deleted once read); "full": keep everything
 IMAGE_STORE = os.getenv("GSKT_IMAGE_STORE", "none")
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "")
 OPENFDA_API_KEY = os.getenv("OPENFDA_API_KEY", "")
+# ask the model for label / SN boxes (two short int arrays after the transcript) so the browser can crop training data;
+# off: the browser keeps the whole photo as the training image
+VISION_BOXES = os.getenv("GSKT_VISION_BOXES", "0") == "1"
 VISION_TIMEOUT = float(os.getenv("VISION_TIMEOUT", "120"))
 
 RETENTION_DAYS = int(os.getenv("GSKT_RETENTION_DAYS", "90"))

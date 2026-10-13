@@ -51,6 +51,8 @@ _conn.executescript(
 _columns = {r["name"] for r in _conn.execute("PRAGMA table_info(images)")}
 if "attempt" not in _columns:
     _conn.execute("ALTER TABLE images ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+if "taken_src" not in _columns:
+    _conn.execute("ALTER TABLE images ADD COLUMN taken_src TEXT")
 if "updated_at" not in _columns:
     _conn.execute("ALTER TABLE images ADD COLUMN updated_at REAL")
     _conn.execute("UPDATE images SET updated_at=created_at")
@@ -136,6 +138,7 @@ def image_to_dict(row: sqlite3.Row, lite: bool = False) -> dict:
         "has_main": bool(row["key_main"]),
         "original_size": row["original_size"],
         "taken_at": row["taken_at"],
+        "taken_src": row["taken_src"],
         "status": row["status"],
         "attempt": row["attempt"],
         "ai": ai,

@@ -1,18 +1,18 @@
-"""Ground the vision model's answer in what is actually printed on the photo.
+"""Check the vision model's answer against itself and the request before it counts as a label.
 
-A vision LLM will happily invent a plausible label for a wide shot of a crate, and treats any
-long number as a serial. An independent OCR pass (RapidOCR, CPU) is used as evidence:
-  * the label text the model returns must largely appear in the OCR text, otherwise it is invented;
-  * the serial number must appear in the OCR text and sit after a serial-number marker
-    (SN, S/N, Serial, SER, (21), N°, a bare "No."), never after LOT / REF / P/N / PO / package markers;
-  * shipping / logistics labels are not equipment labels;
+The model is the only reader. The checks use its own transcript ("text") and fields:
+  * the serial must sit after a serial-number marker in the transcript (SN, S/N, Serial, SER, (21), N°, a bare "No."),
+    never after LOT / REF / P/N / PO / package markers; a serial the transcript omits needs the model's sn_marker;
+  * filler serials (1234567890, 000000) and shipping / logistics labels are rejected;
+  * a model / REF the transcript never shows (and the request does not list) was inferred, not read;
   * a label needs a serial number plus a model (or a product code / REF when no model is printed).
+The RapidOCR helpers below are kept for the benchmarks in bench/; production grounding does not call them.
 """
 import asyncio
 import io
 import logging
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 from PIL import Image
 
@@ -22,14 +22,14 @@ _engine = None
 _gate = asyncio.Semaphore(4)
 
 SN_MARKER = re.compile(
-    r"(?i)(?:\bS\s*/\s*N\b|\bSN\b|\bS\.N\.?|\bSERIAL|\bSER\b|\bSERIE\b|\bSÉRIE\b|\bSERIEN|\bSERIENNUMMER\b|\bNUMERO DE SERIE\b|"
-    r"\bSERIAL\s*#|\bSERVICE\s*TAG\b|\(21\)|N°|Nº|№|\bN[UÚ]MERO DE S[EÉ]RIE\b|\bSNO\b|\bS\.\s*NO\b|"
+    r"(?i)(?:\bS\s*/\s*N[O0]?\b|\bSN\b|\bS\.N\.?|\bSERIAL|\bSER\b|\bSERIE\b|\bSÉRIE\b|\bSERIEN|\bSERIENNUMMER\b|\bNUMERO DE SERIE\b|"
+    r"\bSERIAL\s*#|\bSERVICE\s*TAG\b|\bST\s*[:：#]|\(21\)|N°|Nº|№|\bN[UÚ]MERO DE S[EÉ]RIE\b|\bSNO\b|\bS\.\s*NO\b|"
     r"製造番号|製造號碼|製造NO|序列号|序列號|出厂编号|出廠編號|机号|機番|シリアル|제조번호|일련번호|시리얼)"
 )
 BARE_NO = re.compile(r"(?i)^\s*(?:NO|N0)\s*[.:#]?\s*$")
 NOT_SN_MARKER = re.compile(
     r"(?i)(\bLOT\b|\bBATCH\b|\bREF\b|\bCAT\b|\bP\s*/\s*N\b|\bP\s*/\s*T\b|\bPART\b|\bPO\b|\bP\.O\.|\bORDER\b|\bMODEL\b|\bTYPE\b|\bBOARD\b|"
-    r"\bPKG\b|\bCONT\b|\bPRO\b|\bAWB\b|\bHAWB\b|\bMAWB\b|\bINVOICE\b|\bTRACKING\b|\bUDI\b|\(01\)|\(10\)|\(11\)|\(17\)|\bQTY\b|\bGTIN\b|\bCASE\b)"
+    r"\bPKG\b|\bCONT\b|\bPRO\b|\bAWB\b|\bHAWB\b|\bMAWB\b|\bINVOICE\b|\bTRACKING\b|\bUDI\b|\(01\)|\(10\)|\(11\)|\(17\)|\bQTY\b|\bGTIN\b|\bCASE\b|\bEX\s*[:：]|\bEXPRESS\b)"
 )
 SHIPPING_WORDS = re.compile(
     r"(?i)\b(HAWB|MAWB|AWB|CONSIGNEE|SHIPPER|SHIP TO|SHIP FROM|DESTINATION|DEST|PALLET|PKG|CONT|BULTOS|CAJAS|CARGA|"
@@ -37,7 +37,6 @@ SHIPPING_WORDS = re.compile(
     r"PO#|PO NO|PACKING LIST|INVOICE|\d+\s*(?:OF|DE|/)\s*\d+\s*(?:CAJAS|BOXES|PKGS|CTNS))\b"
 )
 
-MIN_LABEL_CHARS = 12
 GS1 = re.compile(r"\((\d{2,4})\)\s*([0-9A-Za-z][^()\s]*)")
 LOOKALIKE = str.maketrans({"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "G": "6"})
 
@@ -177,13 +176,39 @@ def _prefix_before(line: str, norm_offset: int) -> str:
     return line
 
 
+def _marker_letters(text: str) -> str:
+    """OCR digits inside a marker word are letters ("Seria1 No." -> "Serial No.", "5N" -> "SN")."""
+    return re.sub(r"(?<=[A-Za-z])[015]|[015](?=[A-Za-z])", lambda m: {"0": "O", "1": "l", "5": "S"}[m.group(0)], text or "")
+
+
 def _marker_verdict(text: str) -> Optional[bool]:
     """True if the nearest marker in text (reading right to left) is a serial marker, False if it is another code's marker."""
+    text = _marker_letters(text)
     good = [m.end() for m in SN_MARKER.finditer(text)]
     bad = [m.end() for m in NOT_SN_MARKER.finditer(text)]
     if not good and not bad:
         return None
     return max(good, default=-1) > max(bad, default=-1)
+
+
+def _box_left(boxes: list, i: int) -> Optional[int]:
+    """The OCR box printed just left of box i on the same row ("SN:" read apart from its value)."""
+    if i >= len(boxes):
+        return None
+    xs, ys = [p[0] for p in boxes[i]], [p[1] for p in boxes[i]]
+    x0, top, bottom = min(xs), min(ys), max(ys)
+    h = max(8.0, bottom - top)
+    best, best_gap = None, None
+    for j, box in enumerate(boxes):
+        if j == i:
+            continue
+        bx, by = [p[0] for p in box], [p[1] for p in box]
+        gap = x0 - max(bx)
+        shared = min(bottom, max(by)) - max(top, min(by))
+        if min(bx) < x0 and -0.6 * h <= gap <= 4 * h and shared > 0.5 * min(h, max(by) - min(by)):
+            if best_gap is None or gap < best_gap:
+                best, best_gap = j, gap
+    return best
 
 
 def _line_above(boxes: list, i: int) -> Optional[int]:
@@ -225,6 +250,10 @@ def _sn_marker_ok(lines: list[str], boxes: list, im: Optional[Image.Image], hit:
     verdict = _marker_verdict(before)
     if verdict is None and BARE_NO.match(before):
         verdict = True
+    if verdict is None and not before.strip():
+        left = _box_left(boxes, i)
+        if left is not None:
+            verdict = True if BARE_NO.match(lines[left]) else _marker_verdict(lines[left][-40:])
     if verdict is None and not before.strip():
         above = _line_above(boxes, i)
         prev = lines[above] if above is not None else ""
@@ -312,40 +341,74 @@ def _lookalike(sn: str, view, hit) -> tuple[str, str, Optional[float]]:
     return sn, f"OCR đọc SN là {printed} (ký tự dễ nhầm O/0, I/1…) – kiểm tra lại ảnh", 0.55
 
 
-async def _locate(value: str, jpeg: bytes, cache: dict):
-    """The OCR view where value is printed and its position: upright, then 2× bands, then rotated 90/270."""
-    for key in (0, "bands", 90, 270):
-        if key not in cache:
-            async with _gate:
-                cache[key] = await asyncio.to_thread(_bands, jpeg) if key == "bands" else [await asyncio.to_thread(_ocr, jpeg, key)]
-        for view in cache[key]:
-            hit = _find(value, view[0])
-            if hit:
-                return view, hit
-    return cache[0][0], None
+def placeholder(sn: str) -> bool:
+    """Filler the model writes when it cannot read a serial: 1234567890, 987654, 000000, XXXXXX."""
+    s = _norm(sn)
+    if len(s) >= 5 and len(set(s)) == 1:
+        return True
+    steps = {(ord(b) - ord(a)) % 10 for a, b in zip(s, s[1:])} if s.isdigit() else set()
+    return len(s) >= 6 and steps in ({1}, {9})
 
 
-async def _ground_sn(sn: str, result: dict, jpeg: bytes, cache: dict) -> tuple[str, str, str, Optional[float], Optional[bool]]:
-    """(value, note, dropped value, confidence cap, verdict): verdict True kept, False rejected,
-    None printed but no marker seen (rejected alone, kept as a sibling of a marked serial)."""
-    view, hit = await _locate(sn, jpeg, cache)
-    if not hit:
-        base = cache[0][0]
-        part = _printed_prefix(sn, base[0])
-        if part and await _marker_check(base, part[:2]):
-            return part[2], f"SN AI đọc thừa “{_norm(sn)[len(_norm(part[2])):]}” (mã in gần đó) – đã lấy đúng theo tem: {part[2]}", "", 0.7, True
-        return "", f"Bỏ SN {sn}: không thấy số này trên ảnh", "", None, False
-    verdict = await _marker_check(view, hit)
+def _transcript_marker(lines: list[str], hit: tuple[int, int]) -> Optional[bool]:
+    """Marker the model wrote before the serial in its own transcript: same line, else a marker-only line above."""
+    i, pos = hit
+    before = _prefix_before(lines[i], pos)
+    verdict = True if BARE_NO.match(before) else _marker_verdict(before[-30:])
+    if verdict is not None or i == 0:
+        return verdict
+    values = re.findall(r"\S+", lines[i])
+    column = len(re.findall(r"\S+", before))
+    for j in range(i - 1, max(-1, i - 6), -1):
+        header = _header_columns(lines[j])
+        if any(h is not None for h in header):
+            if len(header) == len(values) and len(values) > 1:
+                return header[column]
+            break
+        if len(re.findall(r"\S+", lines[j])) != len(values):
+            break
+    if not before.strip():
+        prev = lines[i - 1]
+        return True if BARE_NO.match(prev) else _marker_verdict(prev[-40:])
+    return None
+
+
+def _header_columns(line: str) -> list[Optional[bool]]:
+    """A table header split into columns: True serial marker, False other code's marker, None plain heading ("Unit")."""
+    text = _marker_letters(line)
+    spans = sorted([(m.start(), m.end(), True) for m in SN_MARKER.finditer(text)] +
+                   [(m.start(), m.end(), False) for m in NOT_SN_MARKER.finditer(text)])
+    out, last = [], 0
+    for start, end, good in spans:
+        if start < last:
+            continue
+        out += [None] * len(re.findall(r"\S+", text[last:start]))
+        out.append(good)
+        tail = re.match(r"\s*(?:No\.?|N°|Number|#|[:：])", text[end:])
+        last = end + (tail.end() if tail else 0)
+    return out + [None] * len(re.findall(r"\S+", text[last:]))
+
+
+def _check_sn(sn: str, lines: list[str], marker: Optional[bool]) -> tuple[str, str, str, Optional[float], Optional[bool]]:
+    """(value, note, dropped value, confidence cap, verdict): verdict True kept, False rejected, None no serial marker
+    (rejected alone, kept as a sibling of a marked serial). Evidence is the model's own transcript and sn_marker."""
     no_marker = f"Bỏ SN {sn}: không có ký hiệu số series (SN, S/N, Serial, (21)…) đứng trước"
-    if verdict is False:
-        return "", no_marker, sn, None, False
-    value, note, cap = _lookalike(sn, view, hit)
-    if verdict is None:
-        if not _ai_marker(result.get("text", ""), sn):
-            return value, no_marker, sn, cap, None
-        note = "; ".join(filter(None, [note, "Ảnh mờ/nhỏ: OCR không đọc rõ ký hiệu S/N, AI đọc thấy – kiểm tra lại ảnh"]))
-        cap = min(cap or 1.0, 0.55)
-    return value, note, "", cap, True
+    if placeholder(sn):
+        return "", f"Bỏ SN {sn}: dãy số mẫu, không phải số series thật", "", None, False
+    hit = _find(sn, lines)
+    if hit:
+        verdict = _transcript_marker(lines, hit)
+        if verdict:
+            return sn, "", "", None, True
+        if verdict is False:
+            return "", no_marker, sn, None, False
+        return sn, no_marker, sn, None, None
+    part = _printed_prefix(sn, lines)
+    if part and _transcript_marker(lines, part[:2]):
+        return part[2], f"SN AI đọc thừa “{_norm(sn)[len(_norm(part[2])):]}” (mã in gần đó) – đã lấy đúng theo tem: {part[2]}", "", 0.7, True
+    if marker:
+        return sn, "AI đọc SN nhưng không chép dòng SN trong chữ trên tem – kiểm tra ảnh", "", 0.55, True
+    return "", no_marker, sn, None, False
 
 
 def _drop(result: dict, photo: str, note: str) -> dict:
@@ -353,34 +416,36 @@ def _drop(result: dict, photo: str, note: str) -> dict:
             "mfg_date": "", "maker": "", "country": "", "confidence": 0.0, "check": note}
 
 
-async def ground(result: dict, jpeg: bytes) -> dict:
-    """Return the vision result corrected by OCR evidence (adds a short 'check' note when something was removed)."""
+def known_codes(item: Optional[dict]) -> set:
+    """Models, references and product codes the request lists for this item (main and accessories), look-alike folded."""
+    codes = set()
+    for part in [item or {}] + list((item or {}).get("phu_kien") or []):
+        for field in ("model", "ref", "ky_ma_hieu"):
+            for code in re.split(r"[;,/\n]+", str(part.get(field) or "")):
+                if len(_norm(code)) >= 4:
+                    codes.add(_norm(code).translate(LOOKALIKE))
+    return codes
+
+
+async def ground(result: dict, jpeg: bytes = b"", known: Iterable[str] = ()) -> dict:
+    """Check the vision answer against itself and the request; the model is the only reader (a second OCR reader
+    reads small, boxed or curved print far worse than the model, so it can only veto correct values).
+    known: request codes – a model/REF the request lists is kept even when the transcript does not show it."""
     sn = result.get("sn") or ""
     if result.get("photo", "tem") != "tem" or (result.get("kind") == "none" and not sn):
         return result
     if result.get("kind") == "none":
         result = {**result, "kind": "other"}
-    async with _gate:
-        try:
-            base = await asyncio.to_thread(_ocr, jpeg)
-        except Exception:
-            log.exception("OCR failed, keeping vision result unverified")
-            return result
-    lines = base[0]
-    ocr_text = "\n".join(lines)
-    if len(_norm(ocr_text)) < MIN_LABEL_CHARS:
-        return _drop(result, "thiet_bi", "Không đọc được chữ nào trên ảnh – không phải ảnh tem")
-    if _is_shipping(ocr_text) or _is_shipping(result.get("text", "")):
+    text = result.get("text") or ""
+    if _is_shipping(text):
         return _drop(result, "van_chuyen", "Tem vận chuyển / kiện hàng – không phải tem thiết bị")
-    support = _text_support(result.get("text", ""), ocr_text)
-    if support < 0.3:
-        return _drop(result, "khac", f"Chữ AI đọc không khớp chữ thật trên ảnh ({support:.0%}) – bỏ để tránh tem bịa")
-
-    result = gs1_fix(result, ocr_text)
+    known = set(known)
+    lines = [line for line in re.split(r"[\n|]", text) if line.strip()]
+    result = gs1_fix(result, text)
     sn = result.get("sn") or ""
     sns = [s for s in result.get("sn_list") or [] if s] or _split_by_ocr(sn, lines) or ([sn] if sn else [])
-    cache = {0: [base]}
-    checks = [await _ground_sn(s, result, jpeg, cache) for s in sns]
+    marker = _marker_verdict(result.get("sn_marker") or "")
+    checks = [_check_sn(s, lines, marker) for s in sns]
     marked = any(c[4] for c in checks)
     notes, kept, dropped = [], [], ""
     for value, note, drop, cap, verdict in checks:
@@ -393,18 +458,23 @@ async def ground(result: dict, jpeg: bytes) -> dict:
         else:
             dropped = dropped or drop
             notes.append(note)
-    if not kept:
-        notes.append("Tem không có ký hiệu số series – không tính là tem")
-        return {**result, "kind": "none", "photo": "khong_sn", "sn": "", "sn_list": [], "dropped_sn": dropped, "check": "; ".join(notes)}
-    seen = [line for views in cache.values() for view in views for line in view[0]]
+    inferred = False
     for field in ("model", "ref"):
         value = result.get(field) or ""
-        if value and _norm(value) and not _find(value, seen) and _text_support(value, "\n".join(seen)) < 0.5:
-            notes.append(f"Bỏ {field} {value}: không thấy trên ảnh")
+        if not _norm(value) or not lines or _norm(value).translate(LOOKALIKE) in known:
+            continue
+        if not _find(value, lines) and _text_support(value, text) < 0.5:
+            notes.append(f"Bỏ {field} {value}: AI không chép mã này trong chữ đọc được trên tem (tự suy ra)")
             result = {**result, field: ""}
-    if not (result.get("model") or "").strip() and not (result.get("ref") or "").strip():
+            inferred = True
+    # kind_ai: the AI's row pick, kept for the shooting-order pass (app.sequence) on labels that do not count as a tem
+    if not kept:
+        notes.append("Tem không có ký hiệu số series – không tính là tem")
+        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_sn", "sn": "", "sn_list": [], "dropped_sn": dropped,
+                "check": "; ".join(notes)}
+    if not (result.get("model") or "").strip() and not (result.get("ref") or "").strip() and not inferred:
         notes.append("Tem không có model hay ký mã hiệu – không tính là tem")
-        return {**result, "kind": "none", "photo": "khong_model", "sn": "", "sn_list": [], "check": "; ".join(notes)}
+        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_model", "sn": "", "sn_list": [], "check": "; ".join(notes)}
     out = {**result, "sn": kept[0], "sn_list": kept if len(kept) > 1 else []}
     if notes:
         out["check"] = "; ".join(notes)

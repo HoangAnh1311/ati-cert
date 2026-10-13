@@ -87,7 +87,8 @@ Bước 1 – photo: ảnh này là gì?
 - tem: ảnh chụp cận một tem nhãn / nameplate của nhà sản xuất dán hoặc in trên thiết bị, phụ kiện hay hộp sản phẩm, đọc được chữ trên tem.
   Một tem hợp lệ phải có số series (có ký hiệu số series) VÀ model (hoặc ký mã hiệu / REF nếu tem không in model)
 - van_chuyen: tem vận chuyển / logistics: tem kiện hàng, vận đơn (AWB, HAWB, PRO #), tem kho, shipping mark, phiếu đóng gói, tem ghi Consignee / Ship to / Pkg / Cont / "1 of 6"
-- giay_to: giấy tờ, văn bản, bảng kê, danh mục, hoá đơn, màn hình máy tính / điện thoại
+- giay_to: giấy tờ, văn bản, bảng kê, danh mục, hoá đơn, màn hình máy tính / điện thoại. Tờ giấy in danh mục hàng hoá (dòng có STT, số lượng như
+  "01 cái", "0,25 hộp", dấu tick viết tay, thường có bút chỉ vào một dòng) là giay_to, kể cả khi trên giấy in tên / model thiết bị
 - bao_bi: thùng carton, kiện hàng chụp từ xa (tem quá nhỏ, không đọc được)
 - thiet_bi: toàn cảnh thiết bị hoặc phụ kiện, không thấy rõ tem
 - khac: ảnh khác
@@ -110,13 +111,14 @@ Quy tắc:
   Với phụ kiện, model là tên/mã của chính phụ kiện đó (ví dụ "12-Lead Patient Cable"), không lấy tên máy mà phụ kiện cắm vào hay dùng kèm (ví dụ chữ "PageWriter Cardiograph" in trên đầu nối cáp).
 - Chỉ chọn một loại trong danh sách khi tên thiết bị hoặc model trên tem khớp với loại đó. Nếu tem ghi model khác hẳn mọi model trong danh sách thì chọn other, không đoán là máy chính.
 - sn: số series viết liền, bỏ khoảng trắng. CHỈ lấy giá trị đứng ngay sau (cùng hàng, bên phải) hoặc ngay bên dưới (cùng cột) một ký hiệu số series:
-  SN, S/N, Serial No., SER, Service Tag, ký hiệu SN trong ô vuông, (21) trong mã GS1, N°, hoặc "No." đứng riêng,
+  SN, S/N, Serial No., SER, Service Tag (Dell ghi tắt "ST:"; "EX:" / Express Service Code KHÔNG phải SN), ký hiệu SN trong ô vuông, (21) trong mã GS1, N°, hoặc "No." đứng riêng,
   Serien-Nr., N° de série, Número de serie, 製造番号, シリアル番号, 序列号, 出厂编号, 제조번호, 일련번호. Không ghép ký hiệu ở cột/hàng này với con số ở cột/hàng khác.
   KHÔNG lấy số sau LOT, REF, Cat. No., P/N, Part No., Model No., PO, Order, Board No., AWB, số kiện, số container, mã vạch không có ký hiệu. Không có ký hiệu số series thì để trống, dù trên tem có nhiều con số.
   Mã GS1: (01) là GTIN, (10) là LOT, (17) là hạn dùng – không phải SN; chỉ (21) là SN.
 - sn_list: tem in nhiều số series (hộp nhiều cái, bảng S/N) thì liệt kê từng số, sn là số đầu tiên. Tem một số series thì sn_list = [].
 - sn_marker: chép đúng ký hiệu in ngay trước số series (ví dụ "SN", "S/N", "Serial No.", "(21)"). Để trống nếu sn trống.
 - ref: ký mã hiệu in trên tem (sau REF, Cat. No., P/N, Part No.), viết liền. Để trống nếu không có, không lấy SN hay model vào đây.
+- lot: số lô in trên tem (sau LOT, Lot No., Batch, ký hiệu LOT trong ô vuông, (10) trong mã GS1), viết liền. Để trống nếu không có, không lấy SN hay REF vào đây.
 - mfg_date: ngày sản xuất đúng như in trên tem, hoặc giá trị sau (11) dạng YYMMDD. Để trống nếu không có.
 - year: năm sản xuất 4 chữ số, suy từ mfg_date nếu có.
 - maker: tên hãng / thương hiệu sản xuất in trên tem (ví dụ "LG", "Dell", "Philips"), viết bằng chữ Latin như in trên tem (tem in "フクダ電子株式会社 FUKUDA DENSHI" -> "Fukuda Denshi"),
@@ -127,8 +129,36 @@ Quy tắc:
 - confidence: 0..1, mức chắc chắn về loại và số series.
 - text: chép lại các dòng chữ chính trên tem."""
 
+BOX_PROMPT = """
+- label_box: khung bao cả tem [x1, y1, x2, y2] theo thang 0–1000 của ảnh (góc trên trái là 0, 0). sn_box: khung bao dòng chữ in giá trị sn
+  (chỉ các ký tự của sn, không gồm ký hiệu SN, KHÔNG phải mã vạch hay mã khác cùng tem). Không có thì để []."""
+
 
 PHOTO_TYPES = ["tem", "van_chuyen", "giay_to", "bao_bi", "thiet_bi", "khac"]
+
+
+BOX = {"type": "array", "items": {"type": "integer"}, "maxItems": 4}
+
+
+def _box(value) -> Optional[list[float]]:
+    """A model box on the 0–1000 grid -> [x0, y0, x1, y1] fractions of the photo (any scaled copy can be cropped with it)."""
+    if not isinstance(value, list) or len(value) != 4 or not all(isinstance(v, (int, float)) for v in value):
+        return None
+    x0, y0, x1, y1 = (max(0.0, min(1000.0, float(v))) for v in value)
+    if x1 - x0 < 5 or y1 - y0 < 3:
+        return None
+    return [round(x0 / 1000, 4), round(y0 / 1000, 4), round(x1 / 1000, 4), round(y1 / 1000, 4)]
+
+
+def _boxes(result: dict, sn: str) -> dict:
+    """{label, sn, sn_text}: sn_text is the serial the sn box was given for, so a later change of sn (grounding, the user) is visible."""
+    out = {}
+    label, sn_box = _box(result.get("label_box")), _box(result.get("sn_box")) if sn else None
+    if label:
+        out["label"] = label
+    if sn_box and (not label or (sn_box[0] >= label[0] - 0.02 and sn_box[1] >= label[1] - 0.02 and sn_box[2] <= label[2] + 0.02 and sn_box[3] <= label[3] + 0.02)):
+        out.update(sn=sn_box, sn_text=sn)
+    return {"boxes": out} if out else {}
 
 
 def _schema(kinds: list[str]) -> dict:
@@ -142,6 +172,7 @@ def _schema(kinds: list[str]) -> dict:
             "sn_list": {"type": "array", "items": {"type": "string"}},
             "sn_marker": {"type": "string"},
             "ref": {"type": "string"},
+            "lot": {"type": "string"},
             "product": {"type": "string"},
             "mfg_date": {"type": "string"},
             "year": {"type": "string"},
@@ -149,8 +180,10 @@ def _schema(kinds: list[str]) -> dict:
             "country": {"type": "string"},
             "confidence": {"type": "number"},
             "text": {"type": "string"},
+            **({"label_box": BOX, "sn_box": BOX} if config.VISION_BOXES else {}),
         },
-        "required": ["photo", "kind", "product", "model", "sn", "sn_list", "sn_marker", "ref", "mfg_date", "year", "maker", "country", "confidence", "text"],
+        "required": ["photo", "kind", "product", "model", "sn", "sn_list", "sn_marker", "ref", "lot", "mfg_date", "year", "maker", "country", "confidence", "text"]
+                    + (["label_box", "sn_box"] if config.VISION_BOXES else []),
     }
 
 
@@ -159,7 +192,7 @@ def labeled_rows(item: dict) -> list[dict]:
         return [{"key": "main", "ten": "Tem của máy chính (thiết bị lớn nhất, có tên máy và model)", "model": "", "nhan_dien": ""}]
     rows = [{"key": "main", "ten": f"Máy chính {item.get('ten_hang', '')}", "model": item.get("model", ""), "nhan_dien": item.get("nhan_dien", "")}]
     for i, acc in enumerate(item.get("phu_kien", []), start=1):
-        name = acc.get("ten", "").lstrip("- ").strip()
+        name = acc.get("ten", "").lstrip("-+ ").strip()
         if MAIN_BODY.match(name):
             continue
         rows.append({"key": acc.get("key") or f"a{i}", "ten": name, "model": acc.get("model", "") if acc.get("co_tem") else "", "nhan_dien": acc.get("nhan_dien", "")})
@@ -193,7 +226,7 @@ def _normalize_country(value: str) -> str:
 def normalize_result(result: dict, kinds: list[str]) -> dict:
     photo = result.get("photo") if result.get("photo") in PHOTO_TYPES else "tem"
     if photo != "tem":
-        return {"kind": "none", "photo": photo, "model": "", "sn": "", "sn_list": [], "product": "", "ref": "", "mfg_date": "",
+        return {"kind": "none", "photo": photo, "model": "", "sn": "", "sn_list": [], "product": "", "ref": "", "lot": "", "mfg_date": "",
                 "year": "", "maker": "", "country": "", "confidence": 0.0, "text": ""}
     kind = result.get("kind") if result.get("kind") in kinds else "other"
     listed = [s for s in result.get("sn_list") or [] if isinstance(s, str) and s.strip()]
@@ -204,9 +237,18 @@ def normalize_result(result: dict, kinds: list[str]) -> dict:
     fixed = verify.gs1_fix({"sn": sn, "sn_list": sns, "sn_marker": result.get("sn_marker") or "", "ref": ref,
                             "mfg_date": result.get("mfg_date") or "", "year": result.get("year") or ""}, result.get("text") or "")
     sn, sns, ref = fixed["sn"], fixed["sn_list"], fixed["ref"]
+    tag = re.search(r"(?i)(?:\bST|service\s*tag(?:\s*\(S/N\))?)\s*[:：#]\s*([A-Z0-9]{5,8})\b", result.get("text") or "")
+    if tag and verify._norm(sn) != verify._norm(tag.group(1)):
+        # Dell: the Service Tag is the serial, the Express Service Code (EX) and the label's other numbers are not
+        sn, sns, fixed["sn_marker"] = tag.group(1).upper(), [], "Service Tag"
+        if verify._norm(ref) == verify._norm(sn):
+            ref = ""
     if sn and verify._marker_verdict(fixed["sn_marker"]) is False:
         sn, sns = "", []
+    lot = re.sub(r"\s+", "", result.get("lot") or "").strip(" ;,.") or verify.gs1(result.get("text") or "").get("10", "")
     if sn and ref and verify._norm(sn) == verify._norm(ref):
+        sn, sns = "", []
+    if sn and lot and verify._norm(sn) == verify._norm(lot):
         sn, sns = "", []
     try:
         confidence = max(0.0, min(1.0, float(result.get("confidence") or 0)))
@@ -221,16 +263,20 @@ def normalize_result(result: dict, kinds: list[str]) -> dict:
         "sn_marker": fixed["sn_marker"].strip()[:30] if sn else "",
         "product": (result.get("product") or "").strip()[:120],
         "ref": ref,
+        "lot": lot,
         "mfg_date": fixed["mfg_date"].strip(),
         "year": _normalize_year(fixed),
         "maker": (result.get("maker") or "").strip(),
         "country": _normalize_country(result.get("country") or ""),
         "confidence": confidence,
         "text": (result.get("text") or "").strip()[:1000],
+        **_boxes(result, sn),
     }
 
 
 async def _complete(client: httpx.AsyncClient, payload: dict) -> str:
+    # thinking models (Qwen3.5) answer directly with thinking off; templates without the switch ignore it
+    payload = {**payload, "chat_template_kwargs": {"enable_thinking": False}}
     resp = await client.post(
         f"{config.VISION_BASE_URL}/chat/completions",
         json=payload,
@@ -238,6 +284,7 @@ async def _complete(client: httpx.AsyncClient, payload: dict) -> str:
     )
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"] or ""
+    content = re.sub(r"^\s*<think>.*?</think>", "", content, flags=re.S)
     return re.sub(r"^```(?:json)?|```$", "", content.strip()).strip()
 
 
@@ -253,13 +300,85 @@ def _parse(content: str) -> Optional[dict]:
     return fields if fields.get("photo") and fields.get("photo") != "tem" or fields.get("kind") and "sn" in fields else None
 
 
-async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] = None) -> dict:
-    rows = labeled_rows(item)
-    kinds = [r["key"] for r in rows] + ["other", "none"]
-    candidates = "\n".join(
+# quantities, notes and form fields as printed on a request sheet, not on a maker's label (an importer sticker's
+# "Quantity: 1 unit" / "Pack: 1 box of 4 vials" is a label)
+PAPER_QTY = re.compile(r"(?i)(?<!lượng)(?<!lượng )(?<!cách)(?<!cách )[:：]\s*\d{1,3}(?:[.,]\d{1,3})?\s*"
+                       r"(?:hộp|cái|bộ|chiếc|lọ|chai|cuộn|túi|thùng|tuýp|kit|bình|can)(?![\wà-ỹđ])(?!\s*[x×*]\s*\d)"
+                       r"|[:：]\s*0[.,]\d{1,3}\s*(?:[x×]\s*\d|(?:hộp|lọ|chai|bộ|cái|kit|bình|can)(?![\wà-ỹđ]))"
+                       r"|\(\s*mua tại\b|\bsố lot\s*[:：]|máy chính\s*[:：]|\btên thiết bị\W{0,5}đơn vị\b|\bmới 100\s*%")
+
+POINTER_PROMPT = """Ảnh chụp tờ giấy danh mục hàng hoá. Giám định viên thường đặt đầu bút (hoặc ngón tay) chỉ vào đúng một dòng / ô
+để đánh dấu mục sắp chụp tem.
+- pointed: có đầu bút / ngón tay / mũi tên chỉ vào một dòng chữ trên giấy không (true/false). Chỉ cầm bút ở mép giấy, không chạm dòng nào thì false.
+- line: chép nguyên văn dòng chữ ngay tại đầu bút (dòng đầu bút chạm hoặc nằm sát ngay bên trái / bên dưới). Không có thì để trống.
+- stt: số thứ tự (STT) của dòng / mục đó nếu thấy, ví dụ "2.3". Không có thì để trống.
+- key: dòng đó thuộc mục nào trong danh sách sau (chọn theo tên / model trùng với dòng chữ tại đầu bút):
+{candidates}
+  - none: không chỉ vào dòng nào, hoặc dòng đó không thuộc danh sách."""
+
+
+def _pointer_schema(kinds: list[str]) -> dict:
+    return {"type": "object", "properties": {"pointed": {"type": "boolean"}, "line": {"type": "string"}, "stt": {"type": "string"},
+                                             "key": {"type": "string", "enum": kinds}},
+            "required": ["pointed", "line", "stt", "key"]}
+
+
+GENERIC = {"máy", "bộ", "thiết", "bị", "hệ", "thống", "dùng", "cho", "kèm", "và", "có", "các", "loại", "tích", "hợp", "mua", "tại",
+           "việt", "nam", "hãng", "gửi", "cái", "chiếc", "của", "với", "the", "of", "and", "for", "with", "unit"}
+QTY_TAIL = re.compile(r"(?i)[:：]?\s*\d{1,3}(?:[.,]\d{1,3})?\s*(?:hộp|cái|bộ|chiếc|lọ|chai|cuộn|túi|thùng|tuýp|kit)(?![\wà-ỹđ]).*$")
+
+
+def name_words(text: str) -> set:
+    """Distinctive words of a row name / label product: no sheet quantity ("…: 0,25 box"), no generic words."""
+    text = QTY_TAIL.sub("", unicodedata.normalize("NFC", (text or "").lower()))
+    return {w for w in re.findall(r"[0-9a-zà-ỹđ]+", text) if (len(w) > 1 or w.isdigit()) and w not in GENERIC}
+
+
+def pointer_key(found: dict, rows: list[dict]) -> str:
+    """Row the pen points at. The model's pick stands unless the copied line clearly names a different row."""
+    if not found.get("pointed"):
+        return ""
+    line = name_words(found.get("line"))
+    keys = {r["key"] for r in rows}
+
+    def overlap(row):
+        name = name_words(row["ten"]) | name_words(row.get("model"))
+        return len(line & name) / len(name) if name else 0.0
+
+    best = max(rows, key=overlap) if line else None
+    pick = found.get("key") if found.get("key") in keys else ""
+    if best and overlap(best) >= 0.6 and (not pick or overlap(next(r for r in rows if r["key"] == pick)) < 0.3):
+        return best["key"]
+    return pick
+
+
+def _candidates(rows: list[dict]) -> str:
+    return "\n".join(
         f"- {r['key']}: {r['ten']}" + (f" (model {r['model']})" if r["model"] else "") + (f". Gợi ý: {r['nhan_dien']}" if r["nhan_dien"] else "")
         for r in rows
     )
+
+
+async def pointer(jpeg: bytes, item: dict, client: httpx.AsyncClient) -> dict:
+    rows = labeled_rows(item)
+    kinds = [r["key"] for r in rows] + ["none"]
+    payload = {
+        "model": config.VISION_MODEL,
+        "temperature": 0,
+        "max_tokens": 300,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
+            {"type": "text", "text": POINTER_PROMPT.format(candidates=_candidates(rows))}]}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "pointer", "schema": _pointer_schema(kinds)}},
+    }
+    found = _parse(await _complete(client, payload)) or {}
+    return {"pointer": pointer_key(found, rows), "pointer_line": (found.get("line") or "").strip()[:200], "pointer_stt": (found.get("stt") or "").strip()[:20]}
+
+
+async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] = None) -> dict:
+    rows = labeled_rows(item)
+    kinds = [r["key"] for r in rows] + ["other", "none"]
+    candidates = _candidates(rows)
     prompt = PROMPT.format(
         group_name=item.get("ten_hang") or "chưa xác định",
         group_model=item.get("model") or "chưa biết, hãy đọc từ tem",
@@ -274,7 +393,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
-                    {"type": "text", "text": prompt},
+                    {"type": "text", "text": prompt + (BOX_PROMPT if config.VISION_BOXES else "")},
                 ],
             }
         ],
@@ -290,10 +409,44 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
             result = _parse(await _complete(client, payload))
         if result is None:
             raise ValueError("AI trả kết quả không hợp lệ")
-        return normalize_result(result, kinds)
+        out = normalize_result(result, kinds)
+        if out["photo"] == "tem" and not out["sn"] and PAPER_QTY.search(f"{out['product']}\n{out['text']}"):
+            out = {**normalize_result({"photo": "giay_to"}, kinds), "text": out["text"]}
+        if out["photo"] == "giay_to" and item:
+            out.update(await pointer(jpeg, item, client))
+        return out
     finally:
         if own_client:
             await client.aclose()
+
+
+REREAD_PROMPT = """Ảnh chụp tem nhãn. Lần đọc trước thấy số series (S/N) là "{sn}"{marker}, nhưng có ký tự dễ nhầm: {doubt}.
+Hãy nhìn kỹ lại đúng dòng số series đó trên ảnh và đọc lại từng ký tự, không đoán theo lần đọc trước:
+- chữ O tròn / số 0 hẹp hơn hoặc có gạch chéo, chữ I / số 1 có chân, chữ S / số 5 có nét ngang trên, chữ B / số 8, chữ Z / số 2,
+  chữ G / số 6. Chữ in hoa hay số phải theo hình dạng nét trên tem, không theo thói quen.
+- marker: ký hiệu in ngay trước số (SN, S/N, Serial No., (21), ký hiệu SN trong ô...), để trống nếu không có.
+- spelled: số series, các ký tự cách nhau bởi một dấu cách (ví dụ "C O E 2 6 0 0 7 1"). Để trống nếu không thấy rõ dòng này.
+- where: device = tem gắn trên chính thiết bị; packaging = tem / nhãn trên hộp, thùng, kiện, bao bì; document = giấy tờ,
+  phiếu, hoá đơn, danh mục; unknown = không rõ."""
+
+
+async def reread(jpeg: bytes, sn: str, marker: str, doubt: str, client: httpx.AsyncClient) -> dict:
+    """Second look at one serial a first read left ambiguous: {"sn", "marker", "where"} ("sn" empty when not readable)."""
+    payload = {
+        "model": config.VISION_MODEL,
+        "temperature": 0,
+        "max_tokens": 200,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
+            {"type": "text", "text": REREAD_PROMPT.format(sn=sn, marker=f" (sau ký hiệu {marker})" if marker else "", doubt=doubt)}]}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "reread", "schema": {
+            "type": "object", "required": ["marker", "spelled", "where"], "properties": {
+                "marker": {"type": "string"}, "spelled": {"type": "string"},
+                "where": {"type": "string", "enum": ["device", "packaging", "document", "unknown"]}}}}},
+    }
+    found = _parse(await _complete(client, payload)) or {}
+    spelled = re.sub(r"\s+", "", str(found.get("spelled") or "")).upper()[:40]
+    return {"sn": spelled, "marker": str(found.get("marker") or "").strip()[:30], "where": found.get("where") or "unknown"}
 
 
 async def health() -> bool:
