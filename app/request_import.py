@@ -13,7 +13,7 @@ import tempfile
 import unicodedata
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 from docx import Document
@@ -24,6 +24,8 @@ from . import config, docgen, vision
 log = logging.getLogger("gskt")
 
 MAX_CELL_CHARS = 600
+# configuration cells list every sub-component inline, so the offer column is never cut short
+MAX_OFFER_CHARS = 4000
 MAX_REFERENCE_CHARS = 80
 
 PROMPT = """Bạn là giám định viên. Dưới đây là nội dung file Word yêu cầu giám định / bảng chào đáp ứng kỹ thuật của một công ty.
@@ -32,6 +34,7 @@ Mỗi công ty trình bày khác nhau. Hãy trích xuất thông tin cần cho C
 Quy tắc:
 - Nếu tài liệu có 2 cột "yêu cầu" (E-HSMT) và "chào/đáp ứng" (E-HSDT), LUÔN lấy giá trị ở cột chào/đáp ứng (hàng thực tế được cung cấp).
 - Mỗi danh mục là một thiết bị chính có STT riêng (ví dụ STT 12, 41).
+- KHÔNG lấy bảng giá phụ tùng / linh kiện thay thế / vật tư tiêu hao / phụ kiện mua thêm (hàng báo giá để mua sau, không phải thiết bị được giám định).
 - ten_hang: tên thiết bị chính (dòng đầu). mo_ta: dòng mô tả trong ngoặc ngay sau tên (bỏ dấu ngoặc), ví dụ "Máy siêu âm kèm phụ kiện" hoặc "Tên thương mại: ...".
 - so_luong: số lượng của danh mục (ví dụ "Số lượng: 03 cái" -> 3, "Số lượng: 02 Hệ thống" -> 2). don_vi: đơn vị tính đó (cái, máy, Hệ thống...).
 - phu_kien: lấy ĐẦY ĐỦ, THEO ĐÚNG THỨ TỰ mọi mục trong phần CẤU HÌNH / "trong đó đã bao gồm", kể cả dòng "Máy chính ..." và các dòng có thông số trong tên.
@@ -42,6 +45,9 @@ Quy tắc:
 - sl: con số ghi ngay sau tên mục đó ("Đầu đo: 02 cái" -> 2). KHÔNG tự nhân các cấp.
 - thuoc: nếu mục nằm trong một mục "..., mỗi máy bao gồm:" / "mỗi bộ gồm:", ghi nguyên văn tên mục cha đó; không thì để trống.
 - CHỈ lấy các mục trong phần CẤU HÌNH có ghi số lượng. Dòng ở phần thông số / tiêu chí / chi tiết kỹ thuật KHÔNG phải phụ kiện.
+- Thành phần có thể có thành phần con: các dòng gạch đầu dòng (-, +, •, a)…) liệt kê ngay dưới một mục cấu hình là thành phần con của mục đó,
+  lấy cả khi không ghi số lượng (sl=1). Giữ đúng thứ tự cha trước, con ngay sau. Dòng "Model:", "Hãng:", "Nước sản xuất:"… dưới một mục là thông tin của mục đó, không phải thành phần.
+  Ngoại lệ: các dòng "+ …" viết liền trong cùng ô với mục cha thì bỏ qua (hệ thống tự đọc), chỉ ghi mục cha.
 - co_tem: true nếu là thiết bị thường có tem nhãn riêng (máy, bộ nguồn, bộ ghi, bàn máy, máy tính, màn hình, máy in, hoặc có ghi model/hãng); false với vật tư, cáp, bao, giấy, phụ kiện tích hợp.
   Dòng "Máy chính ..." / "Thân máy ..." / "Thiết bị chính ..." trong cấu hình chính là thiết bị chính (tem đã ở dòng máy chính) -> co_tem=false.
 - Mỗi thiết bị chính chỉ là MỘT danh mục: nếu tài liệu nhắc lại cùng thiết bị ở nhiều bảng (bảng tổng hợp, bảng cấu hình, bảng thông số), gộp lại, không tạo danh mục trùng.
@@ -144,10 +150,21 @@ def doc_to_docx(data: bytes) -> bytes:
 
 SPEC_HEADING = re.compile(r"(?i)^\W*(?:[IVX]+|\d+)?[.)]?\s*(?:các\s+)?(?:tiêu chí|thông số|yêu cầu|chi tiết|đặc tính|chỉ tiêu)\s+(?:về\s+)?kỹ\s*thuật")
 OTHER_HEADING = re.compile(r"(?i)^\W*(?:[IVX]+|\d+)?[.)]?\s*(?:yêu cầu|thông tin|cấu hình|điều kiện|tiêu chí)\s*(?:chung|khác|cung cấp|bảo hành)?\s*:?\s*$|^\W*(?:[IVX]+|\d+)?[.)]?\s*(?:yêu cầu\s+|phần\s+)?cấu hình|trong đó (?:đã )?bao gồm")
+# a heading that opens a list of replacement parts / consumables / optional extras: priced for later, not delivered now
+SPARE_HEADING = re.compile(r"(?i)^\W*(?:phụ\s+lục\b[^:]{0,12}:?\s*|(?:[IVX]+|\d+|[A-Z])[.)]\s*)?(?:bảng\s+(?:báo\s+)?giá\s+|danh\s+(?:mục|sách)\s+|bảng\s+kê\s+)?(?:các\s+)?"
+                           r"(?:phụ\s+tùng|linh\s+kiện|vật\s+tư|phụ\s+kiện)[^.;]{0,30}?(?:thay\s+thế|tiêu\s+hao|mua\s+thêm|tùy\s+chọn|lựa\s+chọn)")
+APPENDIX_HEADING = re.compile(r"(?i)^\W*phụ\s+lục\b")
+CONFIG_INTRO = re.compile(r"(?i)(?:kèm|cùng)\s+(?:theo\s+)?(?:thiết bị phụ trợ|phụ kiện)[^/]{0,60}trong\s+đó\s+(?:đã\s+)?bao\s+gồm|/\s*trong\s+đó\s+(?:đã\s+)?bao\s+gồm\s*:?\s*$")
 GROUP_HEADER = re.compile(r"(?i)\bmỗi\s+(?:[^\s,:;]+\s+){1,3}?(?:bao\s+gồm|gồm|có)\b")
 SUB_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)+\.?\s*$")
 BULLET = re.compile(r"^\s*(?:[-–+•*]|(?:[a-zđ]|[ivx]{1,4})\))\s*|^\s*(?:[a-zđ]|[ivx]{1,4})\.\s+")
 LIST_HEADER = re.compile(r"(?i)(?:\b(?:bao\s+gồm|gồm)|:)\s*$")
+# a segment that only describes the item before it ("Lot number: 3168", "Expiry date: …", "Product code: …"), never a component
+_ATTR = (r"(?:số\s*lot|lot|hạn\s*(?:sử\s*)?dụng|hsd|ký\s*mã\s*hiệu|mã\s*hiệu|model|mã\s*ref|ref|hãng|nhà\s*sản\s*xuất|xuất\s*xứ"
+         r"|nước(?:\s*sản\s*xuất)?|năm\s*sản\s*xuất|nhãn\s*hiệu|số\s*s/?n|s\s*/\s*n|serial|số\s*seri|cat\.?\s*no|lot\s*no|ref\s*no|chủ\s*sở\s*hữu|số\s*lượng)(?![^\W\d_])[^:：]{0,40}[:：]")
+ATTR_SEG = re.compile(rf"(?i)^\s*{_ATTR}")
+ATTR_SPLIT = re.compile(rf"(?i)\s*/\s*(?={_ATTR})")
+INLINE_QTY = re.compile(r"(?i)(?:số\s*lượng\s*)?[:：]\s*0*(\d+(?:[.,]\d+)?)\s*([^\W\d_]{1,8})\b")
 NUM_WORDS = {"một": 1, "hai": 2, "ba": 3, "bốn": 4, "năm": 5, "sáu": 6, "bảy": 7, "tám": 8, "chín": 9, "mười": 10}
 UNITS = (r"(?:hệ\s+thống|cái|chiếc|bộ|hộp|ống|bình|viên|cuộn|tấm|lọ|túi|gói|sợi|dây|đôi|cặp|quyển|cuốn|tờ|thùng|kiện|máy|con|chai"
          r"|lít|mét|m|trạm|set|pcs|pc|cây|thanh|bao|khay|vỉ|tuýp|miếng|bản|tập|quả|ổ|license)")
@@ -211,7 +228,7 @@ def _column_map(labels: list[str]) -> dict:
 
     cols = {
         "n": len(labels),
-        "offer": find(r"hsdt|đáp ứng|chào|cung cấp|thực tế", exclude=r"tham chiếu"),
+        "offer": find(r"hsdt|đáp ứng|chào|cung cấp|thực tế|cấu hình|đặc tính", exclude=r"tham chiếu|thông số"),
         "qty": find(r"\W*(số lượng|sl|s\.l|khối lượng)(\s*\(.*\))?\W*", full=True),
         "unit": find(r"\W*(đvt|đơn vị( tính)?|đ\.v\.t)\W*", full=True),
         "name": find(r"tên|danh mục|nội dung|mô tả|hàng hóa"),
@@ -220,6 +237,7 @@ def _column_map(labels: list[str]) -> dict:
     cols["model"] = find(r"model|ký mã hiệu|mã hiệu|ký hiệu", exclude=r"tên|danh mục|nội dung|mô tả")
     cols["maker"] = find(r"hãng|nhà sản xuất", exclude=r"tên|danh mục|nội dung|mô tả|sở hữu")
     cols["country"] = find(r"nước|xuất xứ", exclude=r"tên|danh mục|nội dung|mô tả|sở hữu")
+    cols["sn"] = find(r"seri|serial|s\s*/\s*n\b", exclude=r"tên|danh mục|nội dung|mô tả")
     if cols["offer"] is None and cols["qty"] is not None:
         cols["offer"] = cols["name"]
     request = any(re.search(r"yêu cầu|hsmt", h) for h in labels)
@@ -317,20 +335,26 @@ def docx_lines(data: bytes) -> list[dict]:
     doc = Document(BytesIO(data))
     lines: list[dict] = []
     in_spec = False
+    in_aside = False
     numbering = _numbering(doc)
     style_props = _style_props(doc)
     counters: dict[str, list[int]] = {}
 
     def add(cells: list[str], offer: str, stt: str, rendered: str, qty=None, **extra) -> None:
-        nonlocal in_spec
+        nonlocal in_spec, in_aside
         for cell in cells:
+            if len(cell) <= 120 and SPARE_HEADING.search(cell):
+                in_aside, in_spec = True, False
+                break
+            if len(cell) <= 120 and APPENDIX_HEADING.search(cell):
+                in_aside = False
             if len(cell) <= 80 and SPEC_HEADING.search(cell):
-                in_spec = True
+                in_spec, in_aside = True, False
                 break
             if len(cell) <= 80 and OTHER_HEADING.search(cell):
-                in_spec = False
+                in_spec = in_aside = False
                 break
-        lines.append({"id": len(lines) + 1, "offer": offer, "stt": stt, "spec": in_spec, "text": rendered, "qty": qty,
+        lines.append({"id": len(lines) + 1, "offer": offer, "stt": stt, "spec": in_spec, "aside": in_aside, "text": rendered, "qty": qty,
                       "kind": "p", "qtys": [], "cols": {}, "mixed": False, "depth": None, **extra})
 
     def paragraph(block) -> None:
@@ -389,19 +413,19 @@ def docx_lines(data: bytes) -> list[dict]:
             for i, (cells, labels) in enumerate(rows):
                 rendered = "| " + " | ".join(c if len(c) <= MAX_CELL_CHARS else c[:MAX_CELL_CHARS] + "…" for c in cells) + " |"
                 if i in header_rows or (i > max(header_rows, default=-1) and _header_score(labels) >= 2 and not _is_data_stt(labels[0])):
-                    lines.append({"id": len(lines) + 1, "offer": "", "stt": "", "spec": in_spec, "text": rendered, "qty": None,
+                    lines.append({"id": len(lines) + 1, "offer": "", "stt": "", "spec": in_spec, "aside": in_aside, "text": rendered, "qty": None,
                                   "kind": "header", "qtys": [], "cols": {}, "mixed": False, "depth": None})
                     continue
                 c = cols or {"offer": None, "qty": None, "unit": None, "ref": set(), "model": None, "maker": None, "country": None, "mixed": False}
                 get = lambda k: cells[c[k]] if c.get(k) is not None and c[k] < len(cells) else ""
                 limited = []
                 for k, cell in enumerate(cells):
-                    limit = MAX_REFERENCE_CHARS if k in c["ref"] else MAX_CELL_CHARS
+                    limit = MAX_REFERENCE_CHARS if k in c["ref"] else MAX_OFFER_CHARS if k == c.get("offer") else MAX_CELL_CHARS
                     limited.append(cell if len(cell) <= limit else cell[:limit] + "…")
                 stt = cells[0] if len(cells) >= 3 and len(cells[0]) <= 8 else ""
                 offer = get("offer")
                 if not offer.strip() or c["mixed"]:
-                    used = {c.get("qty"), c.get("unit")}
+                    used = {c.get("qty"), c.get("unit"), c.get("sn")}
                     offer = " / ".join(cell for k, cell in enumerate(cells)
                                        if cell and not (k == 0 and stt) and k not in used and k not in c["ref"])
                 qtys = []
@@ -412,7 +436,7 @@ def docx_lines(data: bytes) -> list[dict]:
                         qtys = []
                         break
                     qtys.append((float(m.group(1).replace(",", ".")), re.sub(r"\s+", " ", (m.group(2) or unit or "cái").lower())))
-                fields = {k: get(k).strip() for k in ("model", "maker", "country") if c.get(k) is not None and c[k] != c.get("offer")}
+                fields = {k: get(k).strip() for k in ("model", "maker", "country", "sn") if c.get(k) is not None and c[k] != c.get("offer")}
                 if fields and c.get("maker") is not None and c["maker"] == c.get("country"):
                     fields["joint"] = "1"
                 add(cells, offer, stt, "| " + " | ".join(limited) + " |", qtys[0] if len(qtys) == 1 else None,
@@ -455,7 +479,13 @@ def to_item(group: dict) -> dict:
             "co_tem": bool(acc.get("co_tem")),
             "cong_thuc": acc.get("cong_thuc", ""),
             "ky_ma_hieu": (acc.get("ky_ma_hieu") or "").strip(),
+            "ref": (acc.get("ref") or "").strip(),
+            "lot": (acc.get("lot") or "").strip(),
+            "sn_doc": list(acc.get("sn_doc") or []),
+            "tem_src": "ai",
         }
+        if acc.get("dong_them"):
+            entry["dong_them"] = [d for d in acc["dong_them"] if (d or "").strip()]
         doc = {k: (acc.get(k) or "").strip() for k in ("model", "hang", "nuoc")}
         if entry["co_tem"]:
             entry.update(doc)
@@ -469,6 +499,9 @@ def to_item(group: dict) -> dict:
         "mo_ta": group.get("mo_ta", "").strip().strip("()"),
         "model": group.get("model", ""),
         "ky_ma_hieu": (group.get("ky_ma_hieu") or "").strip(),
+        "ref": (group.get("ref") or "").strip(),
+        "lot": (group.get("lot") or "").strip(),
+        "sn_doc": list(group.get("sn_doc") or []),
         "nhan_hieu": group.get("nhan_hieu", ""),
         "hang_sx": group.get("hang_sx", ""),
         "chu_so_huu": group.get("chu_so_huu", ""),
@@ -488,7 +521,7 @@ def _norm_key(text) -> str:
 
 
 def is_main_body(acc: dict, group: dict) -> bool:
-    name = (acc.get("ten") or "").strip().lstrip("- ").lower()
+    name = (acc.get("ten") or "").strip().lstrip("-+ ").lower()
     if vision.MAIN_BODY.match(name):
         return True
     key = _norm_key(name)
@@ -550,7 +583,7 @@ def _locate(acc: dict, positions: list[dict], region: Optional[set] = None, conf
             if not (ordered and len(key) >= 4):
                 continue
             overlap = 0.6
-        score = (overlap + 0.2 * len(name & head) / max(1, len(head)) + (0.15 if ordered else 0) + (0.3 if not p["line"]["spec"] else 0)
+        score = (overlap + 0.2 * len(name & head) / max(1, len(head)) + (0.3 if ordered else 0) + (0.3 if not p["line"]["spec"] else 0)
                  + (0.2 if p["line"]["id"] == hint else 0) + (0.1 if _qty_at(positions, p) else 0) + (0.4 if region and p["pos"] in region else 0))
         if score > best_score:
             best, best_score = p, score
@@ -599,6 +632,37 @@ def _depth(stt: str) -> int:
     return len(stt.split(".")) if re.fullmatch(r"\d+[A-Za-z]?(?:\.\d+[A-Za-z]?)*", stt) else 0
 
 
+def _bullet_kind(mark: str) -> str:
+    """"– " and "- " are one kind of marker, "a)" and "b." another, "ii)" another…"""
+    mark = mark.strip().lower()
+    if mark[:1] in "-–":
+        return "-"
+    if mark[:1] in "•*":
+        return "•"
+    if re.fullmatch(r"[ivx]{2,4}[.)]", mark):
+        return "i"
+    return mark[:1] if mark[:1] == "+" else "a"
+
+
+def _is_attr(seg: str) -> bool:
+    """A segment describing the item before it: a labelled field, or a bare continuation like "2646" / "01/07/2027 (lot 2646)"."""
+    seg = BULLET.sub("", seg)
+    return bool(ATTR_SEG.match(seg)) or not re.search(r"[^\W\d_]{3,}", re.sub(r"\([^)]*\)", "", seg))
+
+
+def _inline_part(positions: list[dict], p: dict, first: Optional[int]) -> bool:
+    """"Computer | Set | 01" written as "Computer / Case / Product code: … / Monitor / Model: …": a later segment of a row whose
+    count sits in its own column is a part of that row's item when it has its own count or its own model/maker."""
+    if first is None or not p["line"].get("qty") or _read_qty(positions[first]["seg"]):
+        return False
+    seg = p["seg"]
+    if len(seg) > 80 or LIST_HEADER.search(seg) or OTHER_HEADING.search(seg):
+        return False
+    nxt = positions[p["pos"] + 1] if p["pos"] + 1 < len(positions) else None
+    described = nxt is not None and nxt["line"] is p["line"] and bool(re.match(r"(?i)\s*(?:model|ký\s*mã\s*hiệu|mã\s*hiệu|hãng)", nxt["seg"]))
+    return bool(INLINE_QTY.search(seg)) or described
+
+
 def _group_children(positions: list[dict]) -> dict[int, int]:
     """Map segment position -> parent position from the document outline.
 
@@ -609,18 +673,32 @@ def _group_children(positions: list[dict]) -> dict[int, int]:
     stack: list[tuple[int, int]] = []
     last_plain: Optional[int] = None
     line_first: dict[int, int] = {}
+    # bullets under one plain segment: each new marker ("-" then "+") opens a level, a marker seen before closes back to it
+    bullets: list[tuple[str, int]] = []
     for p in positions:
         line = p["line"]
         seg = p["seg"]
         if line["spec"] or (p["idx"] == 0 and len(seg) <= 80 and OTHER_HEADING.search(seg)):
-            stack, last_plain = [], None
+            stack, last_plain, bullets = [], None, []
             continue
-        if seg.startswith("("):
+        if seg.startswith("(") or _is_attr(seg):
             continue
-        if BULLET.match(seg):
-            if last_plain is not None:
-                parent_of[p["pos"]] = last_plain
+        mark = BULLET.match(seg)
+        if mark:
+            kind = _bullet_kind(mark.group(0))
+            while bullets and bullets[-1][0] != kind and kind in (k for k, _ in bullets):
+                bullets.pop()
+            if bullets and bullets[-1][0] == kind:
+                bullets.pop()
+            elif bullets and not LIST_HEADER.search(positions[bullets[-1][1]]["seg"]) and not (kind == "+" and bullets[-1][0] == "-"):
+                # a new marker only opens a level under an item that announces a list ("…, includes:"), or "+" under "-"
+                bullets.pop()
+            parent = bullets[-1][1] if bullets else last_plain
+            if parent is not None:
+                parent_of[p["pos"]] = parent
+            bullets.append((kind, p["pos"]))
             continue
+        bullets = []
         if p["idx"] == 0:
             depth = line.get("depth") or _depth(line["stt"])
             while stack and stack[-1][0] >= depth:
@@ -629,6 +707,8 @@ def _group_children(positions: list[dict]) -> dict[int, int]:
                 parent_of[p["pos"]] = stack[-1][1]
             stack.append((depth, p["pos"]))
             line_first[line["id"]] = p["pos"]
+        elif _inline_part(positions, p, line_first.get(line["id"])):
+            parent_of[p["pos"]] = line_first[line["id"]]
         elif line_first.get(line["id"]) in parent_of:
             parent_of[p["pos"]] = parent_of[line_first[line["id"]]]
         last_plain = p["pos"]
@@ -658,16 +738,46 @@ def _split_country(value: str) -> tuple[str, str]:
     return value, ""
 
 
+CODE_LABEL = re.compile(r"(?i)(?<![^\s,;(/–-])(mã\s*ref|ref(?:\s*no\.?)?|cat\.?\s*no\.?|số\s*lot|lot(?:\s*no\.?)?|số\s*s\s*/\s*n|s\s*/\s*n"
+                        r"|serial(?:\s*(?:no\.?|number))?|số\s*seri(?:al)?(?:\s*number)?)\s*[:：]\s*")
+
+
+CODE_ROW = re.compile(r"(?i)^\s*(?:số\s*)?(?:serial|seri|s\s*/\s*n|sn|lot|ref|mã\s*ref)\b(?!\s*[a-zà-ỹ]{4,}\s+[a-zà-ỹ]{4,})")
+
+# a code value ends at the next "Label:" (", SL: 01 unit", ". Quantity: 02"), a dash aside or a sentence break
+CODE_END = re.compile(r"\s+/\s+|\s*/\s*(?=[^/:：]{1,40}[:：])|\n|\s+[–—]\s+|[,.;]?\s+(?=[^\W\d_][^:：,;/\d]{0,25}[:：])|\.\s+(?=[^\W\d_])")
+
+
+def _codes(text: str) -> dict:
+    """REF / LOT / serial numbers written in the request ("Reference: A71456", "Lot number: 2643; 2646", "Serial number: A1; A2")."""
+    out: dict = {}
+    matches = list(CODE_LABEL.finditer(text or ""))
+    for i, m in enumerate(matches):
+        label = re.sub(r"\s+", "", m.group(1).lower())
+        kind = "lot" if "lot" in label else "ref" if "ref" in label or label.startswith("cat") else "sn"
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        value = CODE_END.split(text[m.end():end], 1)[0].strip(" ,.;")
+        if not value or kind in out:
+            continue
+        out[kind] = sn_list(value) if kind == "sn" else re.sub(r"\s*;\s*", "; ", value)
+    return out
+
+
+def sn_list(text: str) -> list[str]:
+    return [s for s in (t.strip(" .") for t in re.split(r"[;,\n]|\s+/\s+|\s{2,}", text or "")) if re.search(r"\d", s) and len(s) >= 3]
+
+
 def _labels(text: str) -> list[tuple[str, str, str]]:
     """Explicitly labelled "Model:", "Manufacturer:", "Origin:" values in the source text as (kind, value, qualifier),
     where qualifier is the component named in the label ("Model (recorder): ...")."""
     out = []
     matches = list(LABEL.finditer(text or ""))
+    codes = [c.start() for c in CODE_LABEL.finditer(text or "")]
     for i, m in enumerate(matches):
         kind = _label_kind(m.group(1) + m.group(2))
         if not kind:
             continue
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        end = min([matches[i + 1].start() if i + 1 < len(matches) else len(text)] + [c for c in codes if c >= m.end()])
         value = re.split(r"\s+/\s+|;|\n", text[m.end():end])[0]
         if m.start() and text[m.start() - 1] == "(":
             value = value.split(")")[0]
@@ -724,7 +834,7 @@ def _check_fields(target: dict, keys: dict, found: list[tuple[str, str, str]], d
         if doc.get(kind):
             if _norm_key(value) != _norm_key(doc[kind]):
                 target[key] = doc[kind]
-        elif value and _norm_key(value) not in doc_key:
+        elif value and doc_key and _norm_key(value) not in doc_key:
             warnings.append(f"{who}: “{value}” không có trong file – đã bỏ, kiểm tra lại.")
             target[key] = ""
 
@@ -738,7 +848,7 @@ def _field_lines(group: dict, lines: list[dict]) -> list[dict]:
     for line in lines[anchor["id"]:anchor["id"] + 4]:
         if line["kind"] == "header" or _norm_stt(line["stt"]) or line["spec"] or OTHER_HEADING.search(line["offer"][:80]):
             break
-        if not (_labels(line["offer"]) or GROUP_QTY.search(line["offer"])):
+        if not (_labels(line["offer"]) or GROUP_QTY.search(line["offer"]) or ATTR_SEG.match(line["offer"])):
             break
         out.append(line)
     return out
@@ -749,6 +859,7 @@ def _ground_main(group: dict, lines: list[dict], doc_key: str, warnings: list[st
     found = []
     qty = None
     for line in _field_lines(group, lines):
+        _set_codes(group, _codes(line["offer"]), line["cols"].get("sn"))
         labels = _labels(line["offer"])
         found += sorted(labels, key=lambda f: bool(f[2]) and not vision.MAIN_BODY.match(f[2]))
         found += _col_fields(line, group.get("_seg"))
@@ -771,11 +882,24 @@ def _ground_main(group: dict, lines: list[dict], doc_key: str, warnings: list[st
     group["_components"] = [f for f in found if f[2] and not vision.MAIN_BODY.match(f[2])]
 
 
+def _set_codes(target: dict, codes: dict, sn_cell: Optional[str] = None) -> None:
+    """REF / LOT go into the certificate; serials from the request only become a reviewer note (sn_doc)
+    to check against the labels later – the certificate prints the serials read from the photos."""
+    for key in ("ref", "lot"):
+        if codes.get(key) and not target.get(key):
+            target[key] = codes[key]
+    sns = codes.get("sn") or sn_list(sn_cell or "")
+    if sns and not target.get("sn_doc"):
+        target["sn_doc"] = sns
+
+
 def _acc_text(positions: list[dict], p: dict) -> str:
     """The item's segment plus the following segments of the same cell that still describe it."""
     segs = [p["seg"]]
+    first = next((q["pos"] for q in positions if q["line"] is p["line"]), None)
     for nxt in positions[p["pos"] + 1:]:
-        if nxt["line"] is not p["line"] or BULLET.match(nxt["seg"]) or (_read_qty(nxt["seg"]) and not QTY_ONLY.match(nxt["seg"])):
+        if (nxt["line"] is not p["line"] or BULLET.match(nxt["seg"]) or (_read_qty(nxt["seg"]) and not QTY_ONLY.match(nxt["seg"]))
+                or (not _is_attr(nxt["seg"]) and _inline_part(positions, nxt, first))):
             break
         segs.append(nxt["seg"])
     return " / ".join(segs)
@@ -798,6 +922,17 @@ def _ground_accessories(group: dict, positions: list[dict], warnings: list[str],
             if not found:
                 warnings.append(f"Bỏ “{acc.get('ten')}”: dòng này thuộc phần thông số kỹ thuật, không phải cấu hình cung cấp.")
                 continue
+        if not found:
+            # a name spanning several ";"-separated segments is never located; judge it by the whole lines that contain it
+            key = _norm_key(name)
+            sources = {id(p["line"]): p["line"] for p in positions if len(key) >= 8 and key in _norm_key(p["line"]["offer"])}
+            if sources and all(line["spec"] for line in sources.values()):
+                warnings.append(f"Bỏ “{acc.get('ten')}”: dòng này thuộc phần thông số kỹ thuật, không phải cấu hình cung cấp.")
+                continue
+        if (found and found["idx"] == 0 and not found["line"].get("qty") and _at_head(name, found["seg"])
+                and CONFIG_INTRO.search(found["line"]["offer"])):
+            warnings.append(f"Bỏ “{name}” khỏi thiết bị đi kèm: đó là dòng mô tả cấu hình của thiết bị chính.")
+            continue
         if (found and anchor is not None and found["line"] is anchor and (found["idx"] == 0 or group.get("_seg") is not None)
                 and _at_head(name, found["seg"])):
             warnings.append(f"Bỏ “{name}” khỏi thiết bị đi kèm: đó chính là thiết bị chính của danh mục.")
@@ -805,7 +940,7 @@ def _ground_accessories(group: dict, positions: list[dict], warnings: list[str],
         acc["_pos"] = found["pos"] if found else None
         if found:
             group.setdefault("_acc_lines", set()).add(found["line"]["id"])
-            qty = _qty_at(positions, found, name)
+            qty = _qty_at(positions, found, name) or _inline_qty(found)
             if qty:
                 acc["sl"], unit = qty
                 acc["don_vi"] = unit if 0 < len(unit) <= 12 else acc.get("don_vi")
@@ -815,9 +950,12 @@ def _ground_accessories(group: dict, positions: list[dict], warnings: list[str],
                 at_head = _at_head(name, found["seg"])
                 fields = (_labels(_acc_text(positions, found)) if at_head else []) + (_col_fields(found["line"]) if found["idx"] == 0 and at_head else [])
                 _check_fields(acc, {"model": "model", "hang": "hang", "nuoc": "nuoc"}, fields, doc_key, warnings, f"“{name}”")
+                if at_head:
+                    _set_codes(acc, _codes(_acc_text(positions, found)), found["line"]["cols"].get("sn") if found["idx"] == 0 else None)
                 if any(f[0] == "model" for f in fields) and not is_main_body(acc, group):
                     acc["co_tem"] = True
         kept.append(acc)
+    _add_listed_parts(group, positions, parent_of, kept, warnings)
     by_pos = {a["_pos"]: a for a in kept if a["_pos"] is not None}
     for header_pos in sorted(set(parent_of.values())):
         if header_pos in by_pos or not any(parent_of.get(a["_pos"]) == header_pos for a in kept):
@@ -829,7 +967,7 @@ def _ground_accessories(group: dict, positions: list[dict], warnings: list[str],
         if not (qty or LIST_HEADER.search(seg)) or len(_tokens(seg) & _tokens(group.get("ten_hang"))) >= 0.6 * max(1, len(_tokens(group.get("ten_hang")))):
             continue
         header = {
-            "ten": re.sub(r"(?i)\s*(?:bao\s+)?gồm$", "", re.split(r"[:：(,]", BULLET.sub("", seg), 1)[0].strip()), "ghi_chu": "", "sl": qty[0] if qty else 1,
+            "ten": re.sub(r"(?i)\s*(?:bao\s+)?gồm$", "", re.split(r"[:：(,]|\s+(?:bao\s+)?gồm\b", re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", BULLET.sub("", seg)), 1)[0].strip()), "ghi_chu": "", "sl": qty[0] if qty else 1,
             "don_vi": qty[1] if qty and len(qty[1]) <= 12 else "bộ", "co_tem": False, "ky_ma_hieu": "",
             "model": "", "hang": "", "nuoc": "", "_pos": header_pos,
         }
@@ -851,6 +989,98 @@ def _ground_accessories(group: dict, positions: list[dict], warnings: list[str],
                 "đã hiểu số lượng ghi là cho mỗi một bộ, kiểm tra lại nếu đó là tổng."
             )
     group["phu_kien"] = kept
+
+
+def _inline_qty(p: dict) -> Optional[tuple[float, str]]:
+    """"+ ALT: 0,25 box" inside a cell: fractional counts and any short unit word are allowed there."""
+    if not (p["idx"] > 0 or BULLET.match(p["seg"])):
+        return None
+    m = INLINE_QTY.search(re.sub(r"(?i)^\s*(?:[-–+•*]\s*)?chủng\s*loại\s*[:：]", "", p["seg"]))
+    return (float(m.group(1).replace(",", ".")), m.group(2).lower()) if m else None
+
+
+def _attrs_after(positions: list[dict], p: dict) -> list[str]:
+    out = []
+    for q in positions[p["pos"] + 1:]:
+        if q["line"] is not p["line"] or not _is_attr(q["seg"]):
+            break
+        out.append(BULLET.sub("", q["seg"]))
+    return out
+
+
+def _lot(attrs: list[str]) -> str:
+    lots, open_lot = [], False
+    for a in attrs:
+        m = re.match(r"(?i)\s*(?:số\s*)?lot\s*[:：]\s*(.+)", a)
+        if m:
+            lots.append(m.group(1).strip())
+        elif open_lot and not ATTR_SEG.match(a):
+            lots.append(a.strip())
+            continue
+        open_lot = bool(m)
+    return "; ".join(lots)
+
+
+def _add_listed_parts(group: dict, positions: list[dict], parent_of: dict[int, int], kept: list[dict], warnings: list[str]) -> None:
+    """Every part listed under an extracted item in the source ("+ LabStrip U11 Plus GL: 01 box / Lot number: 3168") becomes a row,
+    also the ones the model skipped, and each row gets the LOT written under it."""
+    by_pos = {}
+    for acc in list(kept):
+        if acc.get("_pos") is None:
+            continue
+        twin = by_pos.get(acc["_pos"])
+        if twin is not None and _norm_key(BULLET.sub("", twin.get("ten") or "")) == _norm_key(BULLET.sub("", acc.get("ten") or "")):
+            kept.remove(acc)
+            continue
+        by_pos.setdefault(acc["_pos"], acc)
+
+    def root(pos):
+        seen = set()
+        while pos in parent_of and pos not in seen:
+            seen.add(pos)
+            pos = parent_of[pos]
+            if pos in by_pos:
+                return pos
+        return None
+
+    added = 0
+    for p in positions:
+        pos = p["pos"]
+        # only parts written inside the extracted item's own cell; separate rows are the model's job
+        if pos in by_pos or p["idx"] == 0 or root(pos) is None or positions[root(pos)]["line"] is not p["line"]:
+            continue
+        text = BULLET.sub("", p["seg"])
+        attrs = _attrs_after(positions, p)
+        body = re.sub(r"(?i)^\s*chủng\s*loại\s*[:：]\s*", "", text)
+        name = re.split(r"[:：]", ATTR_SPLIT.split(body, 1)[0], 1)[0].strip(" ,.;")
+        if len(_tokens(name)) == 0 or GROUP_HEADER.search(text):
+            continue
+        qty = INLINE_QTY.search(" / ".join([body] + attrs).replace(name, "", 1))
+        fields = {k: v.strip(" /") for k, v, _ in reversed(_labels(" / ".join([body] + attrs)))}
+        consumable = any(re.match(r"(?i)\s*(?:số\s*)?lot|hạn\s*(?:sử\s*)?dụng|hsd", a) for a in attrs)
+        acc = {
+            "ten": name, "ghi_chu": "", "sl": float(qty.group(1).replace(",", ".")) if qty else 1,
+            "don_vi": qty.group(2).lower() if qty else "cái", "co_tem": bool(fields.get("model")) and not consumable,
+            "ky_ma_hieu": "", "model": fields.get("model", ""), "hang": fields.get("hang", ""), "nuoc": fields.get("nuoc", ""),
+            "_pos": pos,
+        }
+        _set_codes(acc, _codes(" / ".join([body] + attrs)))
+        parent = by_pos[parent_of[pos]] if parent_of.get(pos) in by_pos else None
+        anchor = parent if parent is not None else by_pos[root(pos)]
+        at = kept.index(anchor) + 1
+        while at < len(kept) and kept[at].get("_pos") is not None and kept[at]["_pos"] < pos and root(kept[at]["_pos"]) is not None:
+            at += 1
+        kept.insert(at, acc)
+        by_pos[pos] = acc
+        added += 1
+    for acc in kept:
+        if acc.get("_pos") is None:
+            continue
+        lot = _lot(_attrs_after(positions, positions[acc["_pos"]]))
+        if lot and len(lot) > len(acc.get("lot") or ""):
+            acc["lot"] = lot
+    if added:
+        warnings.append(f"Đã thêm {added} thành phần con có trong file nhưng AI bỏ sót – kiểm tra lại phân cấp và số lượng.")
 
 
 def _label_components(group: dict) -> None:
@@ -883,7 +1113,7 @@ def _nest_quantities(group: dict) -> None:
         acc["sl_moi_may"] = total
         acc["cong_thuc"] = " × ".join(f"{_fmt(p.get('sl') or 1)} {p.get('don_vi') or 'cái'}" for p in factors + [acc]) if factors else ""
         name = BULLET.sub("", (acc.get("ten") or "").strip())
-        acc["ten"] = ("- " + name) if parents else name
+        acc["ten"] = ("", "- ", "+ ")[min(2, len(parents))] + name
     for acc in group.get("phu_kien") or []:
         for key in ("_parent", "_pos", "_breakdown"):
             acc.pop(key, None)
@@ -894,6 +1124,10 @@ def _anchor(group: dict, positions: list[dict], taken: set) -> Optional[dict]:
     name = _tokens(BULLET.sub("", group.get("ten_hang") or ""))
     model = _norm_key(group.get("model"))
     want = _norm_stt(group.get("stt"))
+    # a device listed both in a summary table and in the configuration table: the row its "CONFIGURATION" follows is the one
+    lines = list({id(p["line"]): p["line"] for p in positions}.values())
+    configured = {lines[i]["id"] for i in range(len(lines))
+                  if any(re.search(r"(?i)^\W*cấu\s*hình\b", l["offer"]) for l in lines[i + 1:i + 3])}
     best, best_score = None, float("-inf")
     for p in positions:
         line = p["line"]
@@ -905,7 +1139,7 @@ def _anchor(group: dict, positions: list[dict], taken: set) -> Optional[dict]:
         stt = _norm_stt(line["stt"])
         score = (max(overlap, 0.6) + 0.2 * len(name & head) / max(1, len(head)) + (0.5 if want and stt == want else 0)
                  + (0.3 if not line["spec"] else 0) + (0.2 if p["idx"] == 0 else 0) + (0.3 if has_model else 0)
-                 + (0.1 if stt else 0) - (2 if line["id"] in taken else 0))
+                 + (0.1 if stt else 0) + (0.3 if line["id"] in configured else 0) - (2 if line["id"] in taken else 0))
         if score > best_score:
             best, best_score = p, score
     return best["line"] if best else None
@@ -1006,16 +1240,42 @@ def _assign_regions(groups: list[dict], positions: list[dict], lines: list[dict]
             group["_region"].add(p["pos"])
 
 
+def _listed_in(group: dict, earlier: list[dict]) -> Optional[dict]:
+    """The AI sometimes also turns the numbered configuration rows of a device (1.1, 1.2 …) into devices of their own:
+    a "device" that is already an accessory of an earlier device, with no model of its own, is that accessory."""
+    key = _norm_key(BULLET.sub("", group.get("ten_hang") or ""))
+    model = _norm_key(group.get("model"))
+    if len(key) < 4:
+        return None
+    for owner in earlier:
+        for acc in owner.get("phu_kien") or []:
+            name = _norm_key(BULLET.sub("", acc.get("ten") or ""))
+            same = name == key or (min(len(name), len(key)) >= 8 and (name.startswith(key) or key.startswith(name)))
+            if same and model in ("", _norm_key(owner.get("model")), _norm_key(acc.get("model"))):
+                return owner
+    return None
+
+
 def _clean(result: dict, lines: Optional[list[dict]] = None) -> dict:
     warnings = result["canh_bao"] = []
     lines = lines or []
     positions = _positions(lines)
     doc_key = _norm_key(" ".join(line["text"] for line in lines))
     grounded, taken = [], set()
+    kept_groups: list[dict] = []
     for group in result.get("danh_muc", []):
+        owner = _listed_in(group, kept_groups)
+        if owner is not None:
+            warnings.append(f"Bỏ danh mục “{group.get('ten_hang')}”: đã là phụ kiện của “{owner.get('ten_hang')}”.")
+            continue
+        kept_groups.append(group)
+    for group in kept_groups:
         anchor = _anchor(group, positions, taken) if positions else None
         if anchor is not None and anchor["spec"]:
             warnings.append(f"Bỏ danh mục “{group.get('ten_hang')}”: lấy từ phần thông số kỹ thuật, không phải thiết bị được chào.")
+            continue
+        if anchor is not None and anchor.get("aside"):
+            warnings.append(f"Bỏ danh mục “{group.get('ten_hang')}”: nằm trong bảng phụ tùng/linh kiện thay thế, không phải thiết bị được giám định.")
             continue
         group["_anchor"] = anchor
         if anchor is not None:
@@ -1048,13 +1308,19 @@ def _clean(result: dict, lines: Optional[list[dict]] = None) -> dict:
         _ground_accessories(group, positions, warnings, doc_key)
         _label_components(group)
         _nest_quantities(group)
+        codes_only = [a for a in group.get("phu_kien", []) if CODE_ROW.match(BULLET.sub("", a.get("ten") or ""))]
+        for acc in codes_only:
+            group["phu_kien"].remove(acc)
+            sns = sn_list(" ".join(str(acc.get(k) or "") for k in ("ten", "ghi_chu", "model")).split(":", 1)[-1])
+            if sns and not group.get("sn_doc"):
+                group["sn_doc"] = sns
         for acc in group.get("phu_kien", []):
             if is_main_body(acc, group):
                 acc["co_tem"] = False
             qty = acc.get("sl_moi_may") or 0
             if qty <= 0:
                 warnings.append(
-                    f"{(acc.get('ten') or '').strip().lstrip('- ')}: file không ghi rõ số lượng, tạm để 1 – kiểm tra lại ở bước 2."
+                    f"{(acc.get('ten') or '').strip().lstrip('-+ ')}: file không ghi rõ số lượng, tạm để 1 – kiểm tra lại ở bước 2."
                 )
                 qty = 1
             acc["sl_moi_may"] = int(qty) if float(qty).is_integer() else qty
@@ -1063,8 +1329,11 @@ def _clean(result: dict, lines: Optional[list[dict]] = None) -> dict:
     used = set()
     for group in merged:
         used |= group["_anchor_ids"] | group.get("_acc_lines", set())
+    # a summary table listing the same devices again ("TT | TT HSMT | Device name") is not a missed device
+    models = {m for m in (_norm_key(g.get("model")) for g in merged) if len(m) >= 3}
     for line in lines:
-        if line["id"] not in used and _device_row(line):
+        seen = _norm_key(line["offer"] + " " + (line["cols"].get("model") or ""))
+        if line["id"] not in used and _device_row(line) and not any(m in seen for m in models):
             name = re.split(r"[,:(]", _segments(line["offer"])[0])[0].strip() if _segments(line["offer"]) else ""
             warnings.append(f"Dòng STT {_norm_stt(line['stt'])} “{name}” có model và số lượng riêng nhưng không có trong kết quả – kiểm tra lại.")
     for group in merged:
@@ -1073,41 +1342,71 @@ def _clean(result: dict, lines: Optional[list[dict]] = None) -> dict:
     return result
 
 
-async def extract(data: bytes, client: Optional[httpx.AsyncClient] = None) -> dict:
+async def _complete(client: httpx.AsyncClient, payload: dict, on_chars: Optional[Callable[[int], None]]) -> tuple[str, str]:
+    """Streamed chat completion -> (content, finish_reason); on_chars gets the running answer length."""
+    parts, finish, size = [], None, 0
+    async with client.stream("POST", f"{config.VISION_BASE_URL}/chat/completions", json={**payload, "stream": True},
+                             headers={"Authorization": f"Bearer {config.VISION_API_KEY}"}) as resp:
+        if resp.is_error:
+            await resp.aread()
+            resp.raise_for_status()
+        async for raw in resp.aiter_lines():
+            if not raw.startswith("data:") or raw[5:].strip() == "[DONE]":
+                continue
+            choice = (json.loads(raw[5:]).get("choices") or [{}])[0]
+            piece = (choice.get("delta") or {}).get("content") or ""
+            if piece:
+                parts.append(piece)
+                size += len(piece)
+                if on_chars:
+                    on_chars(size)
+            finish = choice.get("finish_reason") or finish
+    return "".join(parts), finish or ""
+
+
+async def extract(data: bytes, client: Optional[httpx.AsyncClient] = None,
+                  progress: Optional[Callable[[float, int], None]] = None) -> dict:
+    """progress(fraction 0..1, attempt 1..3) while the AI writes its answer."""
     lines = await asyncio.to_thread(docx_lines, data)
     for line in lines:
         for key in ("offer", "stt", "text"):
             line[key] = unicodedata.normalize("NFC", line[key])
     text = "\n".join(f"[L{line['id']}] {line['text']}" for line in lines)
+    prompt = PROMPT.format(document=text)
+    # the JSON answer runs ~0.3 tokens per input char; Vietnamese prompt text ~0.45 tokens/char
+    room = config.VISION_MAX_LEN - int(len(prompt) * 0.5) - 512
+    if room < 2000:
+        raise ValueError("file quá dài để AI đọc một lượt – tách file thành nhiều phần rồi import từng phần")
     payload = {
         "model": config.VISION_MODEL,
         "temperature": 0,
-        "max_tokens": 6000,
-        "messages": [{"role": "user", "content": PROMPT.format(document=text)}],
+        "max_tokens": min(room, max(6000, int(len(text) * 0.6) + 2000)),
+        "messages": [{"role": "user", "content": prompt}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "request", "schema": SCHEMA}},
     }
     own_client = client is None
-    client = client or httpx.AsyncClient(timeout=300)
+    client = client or httpx.AsyncClient(timeout=900)
     try:
         error = None
+        # the answer is about as long as the document text (measured on the import set: 0.45–1.5x)
+        expect = max(3000, len(text))
         for attempt in range(3):
-            resp = await client.post(
-                f"{config.VISION_BASE_URL}/chat/completions",
-                json=payload,
-                headers={"Authorization": f"Bearer {config.VISION_API_KEY}"},
-            )
-            resp.raise_for_status()
-            choice = resp.json()["choices"][0]
-            content = re.sub(r"^```(?:json)?|```$", "", (choice["message"]["content"] or "").strip()).strip()
+            tick = (lambda n, a=attempt + 1: progress(min(0.97, n / expect), a)) if progress else None
+            raw, finish = await _complete(client, payload, tick)
+            content = re.sub(r"^```(?:json)?|```$", "", raw.strip()).strip()
             content = re.sub(r'("\s*:\s*-?)0+(\d)', r"\1\2", content)
             try:
                 return {**_clean(json.loads(content), lines), "chars": len(text)}
             except json.JSONDecodeError as exc:
                 error = exc
-                log.warning("import JSON invalid (attempt %d, finish=%s): %s", attempt + 1, choice.get("finish_reason"), exc)
-                if choice.get("finish_reason") == "length":
-                    payload["max_tokens"] = 14000
-                payload["frequency_penalty"] = 0.3
+                log.warning("import JSON invalid (attempt %d, finish=%s): %s", attempt + 1, finish, exc)
+                if finish == "length":
+                    if payload["max_tokens"] >= room:
+                        raise ValueError("file quá dài để AI đọc một lượt – tách file thành nhiều phần rồi import từng phần")
+                    payload["max_tokens"] = room
+                else:
+                    # frequency/presence penalties break JSON (every key repeats); vary sampling instead
+                    payload["temperature"] = 0.3
         raise ValueError(f"AI trả kết quả không hợp lệ sau 3 lần đọc: {error}")
     finally:
         if own_client:
