@@ -5,7 +5,9 @@ from collections import Counter
 from io import BytesIO
 
 from docx import Document
-from docx.oxml.ns import qn
+from docx.oxml import parse_xml
+from lxml import etree
+from docx.oxml.ns import nsdecls, qn
 
 from . import config, vision
 
@@ -50,8 +52,27 @@ def _uniq(values):
 
 def _qty(n, unit):
     n = float(n)
-    number = f"{int(n):02d}" if n.is_integer() else f"{n:g}"
+    number = f"{int(n):02d}" if n.is_integer() else f"{n:g}".replace(".", ",")
     return f"{number} {unit}".strip()
+
+
+def _facts(group, row_key, chips=()):
+    """Fields read from the row's SN-less labels (placed by the shooting-order pass). They never count as serials and only
+    fill a field none of the row's serial-bearing labels shows."""
+    shown = {f for c in chips for f, v in c.items() if (v or "") if isinstance(v, str)}
+    out = []
+    for fact in (group.get("facts") or {}).get(row_key) or []:
+        if isinstance(fact, dict):
+            kept = {f: v for f, v in fact.items() if f != "image" and f not in shown and isinstance(v, str) and v.strip()}
+            if kept:
+                out.append(kept)
+    return out
+
+
+def _acc_level(acc) -> int:
+    """1 = direct part of the main device (no marker), 2 = "- " part of a part, 3 = "+ " part of that."""
+    ten = (acc.get("ten") or "").lstrip()
+    return 3 if ten.startswith("+") else 2 if ten.startswith(("-", "–")) else 1
 
 
 def _row_chips(group, chips, row_key):
@@ -233,6 +254,22 @@ def _row_issues(checks, count=None, needed=None):
     return out
 
 
+def _sn_doc_issues(doc, sns):
+    """Compare label serials with the ones written in the request (reviewer note, never printed)."""
+    doc = [v for v in doc or [] if (v or "").strip()]
+    if not doc or not sns:
+        return []
+    have, want = {_key(v) for v in sns}, {_key(v) for v in doc}
+    missing = [v for v in doc if _key(v) not in have]
+    extra = [v for v in sns if _key(v) not in want]
+    out = []
+    if missing:
+        out.append({"level": "warn", "text": f"SN theo yêu cầu chưa thấy trên tem: {'; '.join(missing)}"})
+    if extra:
+        out.append({"level": "warn", "text": f"SN trên tem không có trong yêu cầu: {'; '.join(extra)}"})
+    return out
+
+
 def _year(chips, ov):
     """One manufacturing year per row: a manual value, else the year most labels show."""
     manual = (ov.get("year") or "").strip()
@@ -260,6 +297,8 @@ def _without_model(text, model):
 MAIN_MUC = [
     {"f": "model", "label": "Mã sản phẩm"},
     {"f": "ky_ma_hieu", "label": "Ký mã hiệu"},
+    {"f": "ref", "label": "REF"},
+    {"f": "lot", "label": "LOT"},
     {"f": "sn", "label": "SN"},
     {"f": "year", "label": "Năm sản xuất"},
     {"f": "maker", "label": "Hãng sản xuất"},
@@ -269,6 +308,8 @@ MAIN_MUC = [
 ACC_MUC = [
     {"f": "ky_ma_hieu", "label": "Ký mã hiệu"},
     {"f": "model", "label": "Model"},
+    {"f": "ref", "label": "REF"},
+    {"f": "lot", "label": "LOT"},
     {"f": "sn", "label": "SN"},
     {"f": "year", "label": "Năm sản xuất"},
     {"f": "maker", "label": "Hãng"},
@@ -276,9 +317,81 @@ ACC_MUC = [
 ]
 
 
+CODE_MUC = [{"f": "ref", "label": "REF"}, {"f": "lot", "label": "LOT"}]
+
+
+def _with_codes(spec):
+    """REF and LOT lines right after the model / product code line, also in specs copied from a request or the catalog."""
+    if any(e.get("f") in ("ref", "lot") for e in spec):
+        return spec
+    at = max((i + 1 for i, e in enumerate(spec) if e.get("f") in ("model", "ky_ma_hieu")), default=0)
+    return spec[:at] + CODE_MUC + spec[at:]
+
+
+def _codes(ov, doc, chips, key, exclude=()):
+    manual = (ov.get(key) or "").strip()
+    if manual:
+        return manual
+    if (doc or "").strip():
+        return doc.strip()
+    skip = {_key(v) for v in exclude if v}
+    return "; ".join(v for v in _uniq(c.get(key) for c in chips) if _key(v) not in skip)
+
+
+def _lot_pairs(chips):
+    """Several LOTs on one row: each LOT is printed with the serials of that lot ("LOT: a / SN: … / LOT: b / SN: …")."""
+    pairs = {}
+    for c in chips:
+        if (c.get("lot") or "").strip() and (c.get("sn") or "").strip():
+            pairs.setdefault(c["lot"].strip(), []).append(c["sn"].strip())
+    return [(lot, _uniq(sns)) for lot, sns in pairs.items()] if len(pairs) > 1 else []
+
+
+PHU_LUC_NOTE = "Xem phụ lục kèm theo"
+PHU_LUC_HINT = 10
+
+
+def _unit_slots(group, chips, row_key, per_unit):
+    """Serials in machine order: slot n of every row of a group belongs to machine n (main) or to machine n's parts, so a
+    machine without a read serial leaves its own slot blank instead of shifting the next machine's serial up."""
+    per_unit = max(1, int(-(-float(per_unit or 0) // 1)))
+    columns = []
+    for column in (group.get("cells") or {}).get(row_key, [])[: _units(group)]:
+        columns.append(_uniq((chips.get(c) or {}).get("sn") for c in column))
+    columns += [[]] * (_units(group) - len(columns))
+    size = max([per_unit] + [len(c) for c in columns])
+    return [sn for col in columns for sn in (col + [""] * size)[:size]]
+
+
+def _appendix_entry(title, code, slots):
+    """One block of the "APPENDIX SERIAL NUMBER" appendix: every unit gets a numbered cell, unread ones stay blank for the
+    inspector to fill in by hand after the certificate is printed."""
+    return {"title": title, "code": code, "sns": slots, "total": len(slots)}
+
+
+def _code_line(values, main):
+    order = ("ky_ma_hieu", "model", "ref") if main else ("ref", "ky_ma_hieu", "model")
+    labels = {"ky_ma_hieu": "Ký mã hiệu", "model": "Model", "ref": "REF"}
+    field = next((f for f in order if (values.get(f) or "").strip()), "")
+    return f"{labels[field]}{' (máy chính)' if main else ''}: {values[field].strip()}" if field else ""
+
+
+def _sn_hint(count, ov):
+    if ov.get("phu_luc") or count <= PHU_LUC_HINT:
+        return []
+    return [{"level": "info", "text": f"{count} SN – có thể chuyển sang phụ lục (✎ Sửa → Ghi SN ở phụ lục)"}]
+
+
 def _field_lines(spec, values):
     lines = []
+    pairs = values.get("_pairs") or []
     for entry in spec:
+        if pairs and entry.get("f") == "lot":
+            for lot, sns in pairs:
+                lines += [(f"LOT: {lot}", False), (f"SN: {'; '.join(sns)}", False)]
+            continue
+        if pairs and entry.get("f") == "sn":
+            continue
         value = (values.get(entry["f"]) if entry.get("f") else entry.get("value")) or ""
         value = str(value).strip()
         if not value:
@@ -300,8 +413,7 @@ def _ky_ma_hieu(ov, doc_value, chips, model=""):
         return manual
     if (model or "").strip():
         return ""
-    sns = {_key(c.get("sn")) for c in chips if c.get("sn")}
-    return (doc_value or "").strip() or "; ".join(_uniq(c.get("ref") for c in chips if _key(c.get("ref")) not in sns))
+    return (doc_value or "").strip()
 
 
 def _owner(text):
@@ -321,7 +433,7 @@ def build_preview(cert: dict) -> dict:
     info = {**DEFAULT_INFO, **(cert.get("info") or {})}
     chips = cert.get("chips") or {}
     groups = cert.get("groups") or []
-    rows, warnings, general = [], [], []
+    rows, warnings, general, appendix = [], [], [], []
 
     for index, group in enumerate(groups, start=1):
         item = group.get("item") or {}
@@ -334,17 +446,20 @@ def build_preview(cert: dict) -> dict:
         main_ov = overrides.get("main") or {}
         main_chips = _row_chips(group, chips, "main")
         sns = _uniq(c.get("sn") for c in main_chips)
+        doc_issues = _sn_doc_issues(item.get("sn_doc"), sns)
+        warnings.extend(f"Danh mục {index:02d} ({name}) – máy chính: {i['text']}." for i in doc_issues)
         if len(sns) != units:
             warnings.append(_count_warning(f"Danh mục {index:02d} ({name}) – máy chính", len(sns), units))
-        model, c_model = _resolve("model", item.get("model"), main_chips, main_ov)
-        maker, c_maker = _resolve("maker", item.get("hang_sx"), main_chips, main_ov)
-        country, c_country = _resolve("country", item.get("nuoc_sx"), main_chips, main_ov)
-        year, c_year = _year(main_chips, main_ov)
+        main_seen = main_chips + _facts(group, "main", main_chips)
+        model, c_model = _resolve("model", item.get("model"), main_seen, main_ov)
+        maker, c_maker = _resolve("maker", item.get("hang_sx"), main_seen, main_ov)
+        country, c_country = _resolve("country", item.get("nuoc_sx"), main_seen, main_ov)
+        year, c_year = _year(main_seen, main_ov)
         checks = [c_model, c_maker, c_country, c_year, {"field": "SN", "status": "ok" if len(sns) == units else "count", "value": f"{len(sns)}/{units}"}]
         warnings.extend(_conflict_warnings(f"Danh mục {index:02d} ({name}) – máy chính", checks))
 
         lines = [(name, True)]
-        main_spec = item.get("muc") or MAIN_MUC
+        main_spec = _with_codes(item.get("muc") or MAIN_MUC)
         mo_ta = _strip_brand(item.get("mo_ta"))
         if any(m.get("f") == "model" for m in main_spec):
             mo_ta = _without_model(mo_ta, model)
@@ -352,20 +467,28 @@ def build_preview(cert: dict) -> dict:
             lines.append((f"({mo_ta})", False))
         main_values = {
             "model": model,
-            "ky_ma_hieu": _ky_ma_hieu(main_ov, item.get("ky_ma_hieu"), main_chips, model or _model_in(item.get("mo_ta"))),
+            "ky_ma_hieu": _ky_ma_hieu(main_ov, item.get("ky_ma_hieu"), main_seen, model or _model_in(item.get("mo_ta"))),
             "sn": "; ".join(sns),
             "year": year,
             "maker": maker,
             "chu_so_huu": _owner(item.get("chu_so_huu")),
             "country": country,
+            "_pairs": _lot_pairs(main_chips),
         }
+        main_values["ref"] = _codes(main_ov, item.get("ref"), main_seen, "ref", [model, main_values["ky_ma_hieu"], *sns])
+        main_values["lot"] = _codes(main_ov, item.get("lot"), main_seen, "lot")
+        sub = 0
+        if main_ov.get("phu_luc"):
+            appendix.append(_appendix_entry(f"{index}.{name}", _code_line(main_values, True), _unit_slots(group, chips, "main", 1)))
+            main_values.update({"sn": PHU_LUC_NOTE, "_pairs": []})
         lines.extend(_field_lines(main_spec, main_values))
         if item.get("phu_kien"):
             lines.append(((item.get("tieu_de_pk") or "").strip() or "Cung cấp bao gồm:", "italic"))
         rows.append({
             "kind": "main", "group_id": group.get("id"), "key": "main", "stt": f"{index:02d}", "lines": lines,
             "qty": _qty(units, item.get("don_vi") or "máy"), "formula": "", "checks": checks,
-            "issues": _row_issues(checks, len(sns), units),
+            "issues": _row_issues(checks, len(sns), units) + doc_issues + _sn_hint(len(sns), main_ov),
+            "phu_luc": bool(main_ov.get("phu_luc")),
         })
 
         for acc_index, acc in enumerate(item.get("phu_kien") or [], start=1):
@@ -384,19 +507,25 @@ def build_preview(cert: dict) -> dict:
             formula += f" = {needed}"
             checks, issues = [], []
             acc_chips = _row_chips(group, chips, acc["key"]) if acc.get("co_tem") else []
-            values = {"ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_chips, acc.get("model"))}
+            acc_seen = acc_chips + _facts(group, acc["key"], acc_chips)
+            values = {"ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_seen, acc.get("model"))}
             if acc.get("co_tem"):
-                where = f"Danh mục {index:02d} ({name}) – {acc.get('ten', '').lstrip('- ')}"
-                acc_model, c_model = _resolve("model", acc.get("model"), acc_chips, ov)
-                acc_maker, c_maker = _resolve("maker", acc.get("hang"), acc_chips, ov)
-                acc_country, c_country = _resolve("country", acc.get("nuoc"), acc_chips, ov)
-                acc_year, c_year = _year(acc_chips, ov)
+                where = f"Danh mục {index:02d} ({name}) – {acc.get('ten', '').lstrip('-+ ')}"
+                acc_model, c_model = _resolve("model", acc.get("model"), acc_seen, ov)
+                acc_maker, c_maker = _resolve("maker", acc.get("hang"), acc_seen, ov)
+                acc_country, c_country = _resolve("country", acc.get("nuoc"), acc_seen, ov)
+                acc_year, c_year = _year(acc_seen, ov)
                 count = len(_uniq(c.get("sn") for c in acc_chips))
                 checks = [c_model, c_maker, c_country, c_year, {"field": "SN", "status": "ok" if count == needed else "count", "value": f"{count}/{needed}"}]
                 warnings.extend(_conflict_warnings(where, checks))
                 issues = _row_issues(checks, count, needed)
+                if not count and acc.get("tem_src") == "ai":
+                    issues[0] = {"level": "warn", "text": "AI đoán có tem nhưng chưa thấy tem nào – kiểm tra ảnh hoặc bỏ tick"}
+                doc_issues = _sn_doc_issues(acc.get("sn_doc"), [c.get("sn") for c in acc_chips])
+                issues += doc_issues
+                warnings.extend(f"{where}: {i['text']}." for i in doc_issues)
                 values.update({
-                    "ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_chips, acc_model),
+                    "ky_ma_hieu": _ky_ma_hieu(ov, acc.get("ky_ma_hieu"), acc_seen, acc_model),
                     "model": acc_model,
                     "sn": "; ".join(_uniq(c.get("sn") for c in acc_chips)),
                     "year": acc_year,
@@ -405,11 +534,25 @@ def build_preview(cert: dict) -> dict:
                 })
                 if count != needed:
                     warnings.append(_count_warning(where, count, needed))
-            fields = set(acc.get("truong") or FIELD_ORDER) | {"ky_ma_hieu"}
-            acc_lines.extend(_field_lines(acc.get("muc") or [m for m in ACC_MUC if m["f"] in fields], values))
+            values["ref"] = _codes(ov, acc.get("ref"), acc_seen, "ref", [values.get("model"), values.get("ky_ma_hieu"), *(c.get("sn") for c in acc_chips)])
+            values["lot"] = _codes(ov, acc.get("lot"), acc_seen, "lot")
+            values["_pairs"] = _lot_pairs(acc_chips)
+            if acc.get("co_tem"):
+                issues += _sn_hint(count, ov)
+                if ov.get("phu_luc"):
+                    sub += 1
+                    appendix.append(_appendix_entry(f"{index}.{sub} {title.lstrip('-+– ').strip()}", _code_line(values, False),
+                                                    _unit_slots(group, chips, acc["key"], acc.get("sl_moi_may"))))
+                    values.update({"sn": PHU_LUC_NOTE, "_pairs": []})
+            fields = set(acc.get("truong") or FIELD_ORDER) | {"ky_ma_hieu", "ref", "lot"}
+            acc_lines.extend(_field_lines(_with_codes(acc.get("muc") or [m for m in ACC_MUC if m["f"] in fields]), values))
+            following = (item.get("phu_kien") or [])[acc_index:acc_index + 1]
+            if following and _acc_level(following[0]) > _acc_level(acc):
+                acc_lines.append(((acc.get("tieu_de_pk") or "").strip() or "Cung cấp bao gồm:", "italic"))
             rows.append({
                 "kind": "acc", "group_id": group.get("id"), "key": acc["key"], "stt": "", "lines": acc_lines,
                 "qty": _qty(needed, acc.get("don_vi") or "cái"), "formula": formula, "checks": checks, "issues": issues,
+                "phu_luc": bool(acc.get("co_tem") and ov.get("phu_luc")),
             })
 
         tray = [chips[c] for c in group.get("tray") or [] if c in chips and (chips[c].get("sn") or "").strip()]
@@ -420,7 +563,7 @@ def build_preview(cert: dict) -> dict:
     general.extend(_duplicate_sn_warnings(groups, chips))
     warnings.extend(general)
     count_label = (info.get("so_luong") or "").strip() or _qty(len(groups), "danh mục")
-    return {"info": info, "count_label": count_label, "rows": rows, "warnings": warnings, "general": general}
+    return {"info": info, "count_label": count_label, "rows": rows, "warnings": warnings, "general": general, "appendix": appendix}
 
 
 def _duplicate_sn_warnings(groups, chips):
@@ -428,7 +571,7 @@ def _duplicate_sn_warnings(groups, chips):
     for index, group in enumerate(groups, start=1):
         item = group.get("item") or {}
         names = {"main": "máy chính"}
-        names.update({a.get("key"): (a.get("ten") or "").lstrip("- ") for a in item.get("phu_kien") or []})
+        names.update({a.get("key"): (a.get("ten") or "").lstrip("-+ ") for a in item.get("phu_kien") or []})
         for row_key in (group.get("cells") or {}):
             for unit, column in enumerate(((group.get("cells") or {}).get(row_key) or [])[: _units(group)], start=1):
                 for chip_id in column:
@@ -460,8 +603,8 @@ def _duplicate_warnings(groups):
         main_name = _key(item.get("ten_hang"))
         names = {}
         for acc in item.get("phu_kien") or []:
-            name = _key((acc.get("ten") or "").lstrip("- ")) + "|" + _key(acc.get("ghi_chu"))
-            label = (acc.get("ten") or "").lstrip("- ")
+            name = _key((acc.get("ten") or "").lstrip("-+ ")) + "|" + _key(acc.get("ghi_chu"))
+            label = (acc.get("ten") or "").lstrip("-+ ")
             if main_name and _key(label) in (main_name, _key(item.get("model"))):
                 out.append(f"Danh mục {index:02d}: thiết bị đi kèm “{label}” trùng tên máy chính – kiểm tra và xoá dòng nếu bị lặp.")
             if name in names:
@@ -663,6 +806,93 @@ def build_docx(cert: dict) -> bytes:
     for row in preview["rows"]:
         result._tbl.append(_build_row(main_tpl if row["kind"] == "main" else acc_tpl, row))
 
+    if preview["appendix"]:
+        _add_appendix(doc, preview["appendix"])
+    for section in doc.sections:
+        _page_total(section.footer._element)
+
     buf = BytesIO()
     doc.save(buf)
     return buf.getvalue()
+
+
+# Formatting copied from the inspectors' own appendix (sample): Arial, 12 pt body, 16 pt bold centred title, items in
+# bold, a 6-column grid "STT | Serial" ×3 whose header repeats on every page.
+_ARIAL = '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'
+_SN_COLS = (755, 2616, 786, 2580, 680, 2688)
+
+
+def _rpr(size=24, bold=False):
+    return f'<w:rPr>{_ARIAL}{"<w:b/><w:bCs/>" if bold else ""}<w:color w:val="000000"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="vi-VN"/></w:rPr>'
+
+
+def _xp(text, size=24, bold=False, center=False, page_break=False, spaced=True):
+    ppr = ("<w:pageBreakBefore/>" if page_break else "") + ('<w:spacing w:before="40" w:after="40"/>' if spaced else '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>') \
+        + ('<w:jc w:val="center"/>' if center else "")
+    run = f'<w:r>{_rpr(size, bold)}<w:t xml:space="preserve">{_esc(_xml_text(text))}</w:t></w:r>' if text else ""
+    return parse_xml(f'<w:p {nsdecls("w")}><w:pPr>{ppr}{_rpr(size, bold)}</w:pPr>{run}</w:p>')
+
+
+def _esc(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _sn_cell(width, text, bold=False):
+    run = f'<w:r>{_rpr(24, bold)}<w:t xml:space="preserve">{_esc(_xml_text(text))}</w:t></w:r>' if text else ""
+    return (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/><w:vAlign w:val="bottom"/></w:tcPr>'
+            f'<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/>{_rpr(24, bold)}</w:pPr>{run}</w:p></w:tc>')
+
+
+def _sn_table(sns, total):
+    head = "".join(_sn_cell(w, "STT" if i % 2 == 0 else "Serial", True) for i, w in enumerate(_SN_COLS))
+    rows = [f"<w:tr><w:trPr><w:tblHeader/></w:trPr>{head}</w:tr>"]
+    for start in range(0, total, 3):
+        cells = ""
+        for k, n in enumerate(range(start, start + 3)):
+            stt = str(n + 1) if n < total else ""
+            cells += _sn_cell(_SN_COLS[2 * k], stt) + _sn_cell(_SN_COLS[2 * k + 1], sns[n] if n < len(sns) else "")
+        rows.append(f"<w:tr>{cells}</w:tr>")
+    grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in _SN_COLS)
+    borders = "".join(f'<w:{side} w:val="single" w:sz="4" w:space="0" w:color="auto"/>' for side in ("top", "left", "bottom", "right", "insideH", "insideV"))
+    return parse_xml(f'<w:tbl {nsdecls("w")}><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblInd w:w="91" w:type="dxa"/>'
+                     f'<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>{"".join(rows)}</w:tbl>')
+
+
+def _page_total(footer):
+    """Template footer reads 'PAGE / 3' with a typed total; make the total a NUMPAGES field."""
+    for p in footer.iter(qn("w:p")):
+        if not any("PAGE" in (t.text or "") for t in p.iter(qn("w:instrText"))):
+            continue
+        texts = [t for t in p.iter(qn("w:t"))]
+        slash = next((i for i, t in enumerate(texts) if t.text.strip() == "/"), None)
+        if slash is None:
+            continue
+        total = next((t for t in texts[slash + 1:] if t.text.strip().isdigit()), None)
+        if total is None:
+            continue
+        run = total.getparent()
+        rpr = run.find(qn("w:rPr"))
+        rpr = etree.tostring(rpr).decode() if rpr is not None else ""
+        field = [parse_xml(f'<w:r {nsdecls("w")}>{rpr}{inner}</w:r>') for inner in (
+            '<w:fldChar w:fldCharType="begin"/>', '<w:instrText xml:space="preserve"> NUMPAGES </w:instrText>',
+            '<w:fldChar w:fldCharType="separate"/>', f'<w:t>{total.text.strip()}</w:t>', '<w:fldChar w:fldCharType="end"/>')]
+        for el in field:
+            run.addprevious(el)
+        run.getparent().remove(run)
+
+
+def _add_appendix(doc, appendix):
+    body = doc.element.body
+    sect = body.find(qn("w:sectPr"))
+    parts = [_xp("PHỤ LỤC SERIAL NUMBER", size=32, bold=True, center=True, page_break=True, spaced=False), _xp("")]
+    for entry in appendix:
+        parts.append(_xp(entry["title"], bold=True))
+        if entry["code"]:
+            parts.append(_xp(entry["code"]))
+        parts.append(_sn_table(entry["sns"], entry["total"]))
+        parts.append(_xp(""))
+    for el in parts:
+        if sect is not None:
+            sect.addprevious(el)
+        else:
+            body.append(el)
