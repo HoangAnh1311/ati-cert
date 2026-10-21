@@ -112,3 +112,86 @@ def _named(ai: dict, rows: list[dict]) -> str:
     return key if not rivals or dice - rivals[0][1] >= 0.15 else ""
 
 
+def _ai_kind(ai: dict, keys: set) -> str:
+    kind = ai.get("kind_ai") or ai.get("kind")
+    return kind if kind in keys else ""
+
+
+class _Codes:
+    """Codes of the labels that name their row, mapped to that row. A code seen on labels naming two rows belongs to
+    the more specific one when its name contains the other's ("HDL-CHOLESTEROL" read off a cut "HDL-CHOLESTEROL
+    CALIBRATOR" label), else to neither; codes all rows' labels print (a maker's address, a CE number) count for none."""
+
+    def __init__(self, labels: list[tuple[dict, str]], rows: list[dict]):
+        self.words = {r["key"]: _words(r["ten"]) for r in rows}
+        owned, seen = defaultdict(set), defaultdict(set)
+        for ai, row in labels:
+            for c in _codes(ai):
+                owned[c].add(row)
+            for t in _tokens(ai):
+                seen[t].add(row)
+        self.row = {}
+        for c, keys in owned.items():
+            top = self._specific(keys | seen[c])
+            if top:
+                self.row[c] = top
+
+    def _specific(self, keys: set) -> str:
+        for k in keys:
+            if all(o == k or self.words[o] and self.words[o] <= self.words[k] for o in keys):
+                return k
+        return ""
+
+    def lookup(self, ai: dict) -> tuple[str, str]:
+        """(row, code) when the codes printed on the label point at one row (exact codes before misread variants)."""
+        tokens = _tokens(ai)
+        for same in (str.__eq__, _same):
+            hits = {}
+            for t in tokens:
+                for c, row in self.row.items():
+                    if same(t, c):
+                        hits.setdefault(row, c)
+            if hits:
+                top = self._specific(set(hits))
+                return (top, hits[top]) if top else ("", "")
+        return "", ""
+
+    def refines(self, named: str, row: str) -> bool:
+        """A label naming `named` whose codes are `row`'s: `row` when its name contains everything the label names."""
+        return bool(row and row != named and self.words.get(named) and self.words[named] <= self.words[row])
+
+
+class _Segment:
+    """What the labels placed on the current row so far show."""
+
+    def __init__(self, key: str = "", src: str = "", known: list = (), common: set = frozenset()):
+        """`known`: the labels anywhere in the group that name this row."""
+        self.key, self.src, self.codes, self.words, self.n = key, src, set(), set(), 0
+        for ai in known:
+            self.add(ai, common, placed=False)
+
+    def add(self, ai: dict, common: set, placed: bool = True):
+        self.codes |= _tokens(ai) - common
+        self.words |= _label_words(ai) - common
+        self.n += placed
+
+    def fit(self, ai: dict, rows: list[dict], common: set) -> str:
+        """"match": the label shows a code of the segment's labels; "conflict": it shows another row's name, a REF /
+        model unlike the segment's, or words none of the segment's labels have; "" nothing to compare."""
+        tokens = _tokens(ai)
+        if any(_same(t, c) for t in tokens for c in self.codes):
+            return "match"
+        if _weak_other(_words(ai.get("product")), self.key, rows) or _finer(ai, self.key, rows):
+            return "conflict"
+        own = {_code(ai.get(f)) for f in ("ref", "model")} - {""}
+        if own and self.codes and not any(_same(c, t) for c in own for t in self.codes):
+            return "conflict"
+        words = _label_words(ai) - common
+        shared = words & self.words
+        if len(shared) >= 2 and len(shared) >= 0.3 * len(words):
+            return "match"
+        if len(words) >= 3 and len(self.words) >= 3:
+            return "conflict"
+        return ""
+
+
