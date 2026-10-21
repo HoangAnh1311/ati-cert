@@ -178,3 +178,117 @@ def _vote(members: list[dict]) -> tuple[str, list[dict]]:
     return "".join(max(v, key=lambda c: (v[c], c.isdigit())) for v in votes), same
 
 
+def _classes(values: list[str], size: int, i: int) -> Counter:
+    return Counter("9" if v[i].isdigit() else "A" for v in values if len(v) == size)
+
+
+def _prior(i: int, size: int, docs: list[str], siblings: list[str], learned: Counter) -> tuple[str, bool, str]:
+    """(class 9 / A, strong, source) of position i when the document, the row's other serials or confirmed shapes agree.
+    Strong: the document, or 3+ siblings all with a digit there. Letters are weak evidence: 26 of 36 symbols, so a few
+    random alphanumeric serials (Dell tags) are often all letters at one position by chance."""
+    c = _classes(docs, size, i)
+    if len(c) == 1:
+        return next(iter(c)), True, "SN trong file yêu cầu"
+    same = [s for s in siblings if len(s) == size]
+    c = _classes(same, size, i)
+    if len(c) == 1 and len(same) >= 2:
+        return next(iter(c)), "9" in c and len(same) >= 3, "các SN cùng dòng"
+    total = sum(n for s, n in learned.items() if len(s) == size)
+    if total >= 3:
+        digit = sum(n for s, n in learned.items() if len(s) == size and s[i] == "9")
+        for cls, n in (("9", digit), ("A", total - digit)):
+            if n >= 0.9 * total:
+                return cls, cls == "9" and total >= 5 and n >= 0.95 * total, "mẫu SN đã xác nhận"
+    return "", False, ""
+
+
+def _settle(value: str, same: list[dict], siblings: list[str], docs: list[str], shapes: Counter) -> tuple[str, list[str], list[str], bool]:
+    """(value, fixes, look-alike doubts, whether the doubts are only shots disagreeing) for one label's voted serial."""
+    chars, fixes, doubts, settled, splits = list(value), [], [], set(), 0
+    for i, c in enumerate(value):
+        if c not in LOOK:
+            continue
+        shots = {r["img"] for r in same if r["n"][i] == c}
+        # a weak dissenting shot against confident ones is noise, not a split
+        split = 3 * sum(r["w"] for r in same if r["n"][i] != c and r["n"][i].translate(FOLD) == c.translate(FOLD)) >= sum(
+            r["w"] for r in same if r["n"][i] == c)
+        size = sum(len(s) == len(chars) for s in siblings)
+        fixed = {s[i] for s in siblings if len(s) == len(chars)}
+        if size >= 2 and len(fixed) == 1 and next(iter(fixed)).translate(FOLD) == c.translate(FOLD):
+            s = next(iter(fixed))
+            if s != c and len(shots) < 3:
+                chars[i] = s
+                fixes.append(f"{c}→{s} (ký tự {i + 1}) theo các SN cùng dòng")
+            elif s != c:
+                doubts.append(f"ký tự {i + 1} đọc {c}, các SN cùng dòng có {s}")
+            settled.add(i)
+            continue
+        if size == 1 and len(fixed) == 1 and next(iter(fixed)) != c and next(iter(fixed)).translate(FOLD) == c.translate(FOLD):
+            doubts.append(f"ký tự {i + 1} đọc {c}, SN cùng dòng có {next(iter(fixed))}")
+            continue
+        cls, strong, source = _prior(i, len(chars), docs, siblings, shapes)
+        wrong = bool(cls) and c.isdigit() != (cls == "9")
+        if strong:
+            settled.add(i)
+            if wrong and len(shots) < 3:
+                if cls == "9":
+                    chars[i] = c.translate(FOLD)
+                else:
+                    seen = Counter(r["n"][i] for r in same if r["n"][i].isalpha() and r["n"][i].translate(FOLD) == c)
+                    seen = seen or Counter(s[i] for s in siblings if len(s) == len(chars) and s[i].isalpha() and s[i].translate(FOLD) == c)
+                    chars[i] = seen.most_common(1)[0][0] if seen else LETTER.get(c, c)
+                fixes.append(f"{c}→{chars[i]} (ký tự {i + 1}) theo {source}")
+            elif wrong:
+                doubts.append(f"ký tự {i + 1} đọc {c}, {source} cho thấy {'số' if cls == '9' else 'chữ'}")
+        elif wrong:
+            doubts.append(f"ký tự {i + 1} đọc {c}, {source} gợi ý {'số' if cls == '9' else 'chữ'}")
+        elif split:
+            doubts.append(f"các ảnh đọc khác nhau ở ký tự {i + 1}")
+            splits += 1
+        elif cls:
+            settled.add(i)
+    value = "".join(chars)
+    # a look-alike letter between digits: nothing around it tells letter from digit
+    lone = [i for i in range(1, len(value) - 1) if value[i] in LETTER.values() and i not in settled
+            and value[i - 1].isdigit() and value[i + 1].isdigit()]
+    if lone:
+        doubts.append(f"chữ {', '.join(f'{value[i]} (ký tự {i + 1})' for i in lone)} nằm giữa các số")
+    return value, fixes, doubts, splits == len(doubts)
+
+
+def _misfit(value: str, siblings: list[str]) -> str:
+    """Why the serial does not fit the row's other serials: another length than all of them, or another character in the
+    prefix they all share (3+ siblings, or a typical misread such as 1/7, 3/8)."""
+    if len(siblings) < 2:
+        return ""
+    if len({len(s) for s in siblings}) == 1 and len(siblings[0]) != len(value):
+        return f"{len(value)} ký tự, các SN cùng dòng có {len(siblings[0])}"
+    same = [s for s in siblings if len(s) == len(value)]
+    if len(same) < 2:
+        return ""
+    for i, c in enumerate(value):
+        col = {s[i] for s in same}
+        if len(col) > 1:
+            break
+        s = next(iter(col))
+        if _fold(s) != _fold(c) and (len(same) >= 3 or frozenset(_fold(s + c)) in NEAR):
+            return f"ký tự {i + 1} là {c}, các SN cùng dòng đều là {s}"
+    return ""
+
+
+def _format(template: str, n: str) -> str:
+    chars = iter(n)
+    return "".join(next(chars) if re.match(r"[0-9A-Za-z]", c) else c for c in template)
+
+
+def _capacity(item: dict, kind: str, units: int) -> int:
+    if kind == "main":
+        return units
+    acc = next((a for a in item.get("phu_kien") or [] if a.get("key") == kind), {})
+    try:
+        per = max(1, round(float(acc.get("sl_moi_may") or 1)))
+    except (TypeError, ValueError):
+        per = 1
+    return units * per
+
+
