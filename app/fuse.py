@@ -119,3 +119,62 @@ def _slip(a: str, b: str) -> bool:
     return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
+def _docs(item: dict, kind: str) -> list[str]:
+    if kind == "main":
+        values = item.get("sn_doc") or []
+    else:
+        acc = next((a for a in item.get("phu_kien") or [] if a.get("key") == kind), None)
+        values = (acc or {}).get("sn_doc") if acc else [v for a in [item, *(item.get("phu_kien") or [])] for v in a.get("sn_doc") or []]
+    return [v for v in values or [] if isinstance(v, str) and len(_n(v)) >= 4]
+
+
+def _clusters(reads: list[dict], rows: set, item: dict) -> list[list[dict]]:
+    parent = list(range(len(reads)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, a in enumerate(reads):
+        for j in range(i + 1, len(reads)):
+            b = reads[j]
+            if (a["img"] == b["img"] and b["reread"] and a["idx"] == 0) or (_same(a["n"], b["n"]) and _compatible(a, b, rows)) or (
+                    a["n"] == b["n"] and (a["kind"] == b["kind"] or a["kind"] not in rows or b["kind"] not in rows)):
+                parent[find(j)] = find(i)
+    # a weak read whose value nothing else supports may join the one supported label shot next to it
+    shots = [r for r in reads if not r["reread"]]
+    folds = Counter(_fold(r["n"]) for r in shots if not r["dropped"])
+    strong = {_fold(r["n"]) for r in shots if r["w"] >= WEAK and not r["dropped"]}
+    doc = {_fold(_n(v)) for k in {r["kind"] for r in reads} for v in _docs(item, k)}
+    supported = lambda f: f in strong or f in doc or folds[f] >= 2  # noqa: E731
+    # a chip read only when the request lists the row's serials (a weak but correct read of a sibling unit would vanish);
+    # an SN-less shot's dropped number always may: it only adds a photo to a label
+    for i, a in enumerate(reads):
+        if a["reread"] or a["w"] >= WEAK or supported(_fold(a["n"])) or any(find(i) == find(j) for j in range(len(reads)) if j != i):
+            continue
+        near = [j for j, b in enumerate(reads) if j != i and not b["reread"] and abs(a["pos"] - b["pos"]) <= ADJACENT
+                and supported(_fold(b["n"])) and (a["dropped"] or _fold(b["n"]) in doc) and _slip(a["n"], b["n"]) and _compatible(a, b, rows)]
+        if len({_fold(reads[j]["n"]) for j in near}) == 1:
+            parent[find(i)] = find(near[0])
+    groups = defaultdict(list)
+    for i, r in enumerate(reads):
+        groups[find(i)].append(r)
+    return list(groups.values())
+
+
+def _vote(members: list[dict]) -> tuple[str, list[dict]]:
+    """Per-character weighted vote over the cluster's reads of the winning length (the GS1 "21" glue loses)."""
+    lengths = Counter()
+    for r in members:
+        lengths[len(r["n"])] += r["w"]
+    size = max(lengths, key=lambda k: (lengths[k], -k))
+    same = [r for r in members if len(r["n"]) == size]
+    votes = [defaultdict(float) for _ in range(size)]
+    for r in same:
+        for i, c in enumerate(r["n"]):
+            votes[i][c] += r["w"]
+    return "".join(max(v, key=lambda c: (v[c], c.isdigit())) for v in votes), same
+
+
