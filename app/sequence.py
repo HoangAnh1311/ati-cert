@@ -195,3 +195,153 @@ class _Segment:
         return ""
 
 
+def _label_words(ai: dict) -> set:
+    return {w for w in _words(f"{ai.get('product') or ''} {ai.get('text') or ''}") if len(w) > 2 and not w.isdigit()}
+
+
+def resolve(images: list[dict], item: dict) -> dict:
+    """{"kinds": {image_id: {"kind", "src", "note"}}, "facts": {row_key: [label fields]}} for the group's finished photos.
+    src: "tem" (the label's own evidence), "ai" (AI's pick, unchanged), "seq" (taken from the shooting order)."""
+    rows = vision.labeled_rows(item)
+    keys = {r["key"] for r in rows}
+    names = {r["key"]: r["ten"] for r in rows}
+    done = [i for i in order(images) if i.get("status") == "done" and i.get("ai")]
+    steps = []
+    for im in done:
+        ai = im["ai"]
+        if is_paper(ai):
+            steps.append(("paper", im, ai.get("pointer") if ai.get("pointer") in keys else ""))
+        elif ai.get("photo") in LABEL_PHOTOS and any(ai.get(f) for f in ("sn", "ref", "lot", "model", "product", "text")):
+            steps.append(["label", im, _named(ai, rows), ""])
+    labels = [s for s in steps if s[0] == "label"]
+    # only labels whose text the AI transcribed vouch for their codes (an empty-text label's model may be the group's)
+    anchors = [(s[1]["ai"], s[2]) for s in labels if s[2] and s[1]["ai"].get("text")]
+    codes, common = _Codes(anchors, rows), _common_words(anchors)
+    for s in labels:
+        row, code = codes.lookup(s[1]["ai"])
+        if not s[2] or codes.refines(s[2], row):
+            s[2], s[3] = row, code
+    known = defaultdict(list)
+    for s in labels:
+        if s[2] and s[1]["ai"].get("text"):
+            known[s[2]].append(s[1]["ai"])
+    nxt = {id(s[1]): labels[n + 1] if n + 1 < len(labels) else None for n, s in enumerate(labels)}
+    out, seg = {}, _Segment()
+    for step in steps:
+        if step[0] == "paper":
+            seg = _Segment(step[2], "pointer" if step[2] else "", known[step[2]], common)
+            continue
+        _, im, own, code = step
+        ai = im["ai"]
+        ahead = nxt[id(im)]
+        ahead_kind = ahead and (ahead[2] or _ai_kind(ahead[1]["ai"], keys))
+        cur_name = names.get(seg.key, seg.key)
+        ai_kind = _ai_kind(ai, keys)
+        has_sn = bool(ai.get("sn"))
+        res = ("", "ai", "")
+        if own:
+            note = f"Theo mã {code} giống các tem của mục {names[own]}" if code else ""
+            if ai_kind and ai_kind != own and has_sn and own != _model_row(ai, rows):
+                res = (ai_kind, "ai", f"Kiểm tra: chữ trên tem giống mục {names[own]} hơn mục AI chọn")
+            else:
+                if ai_kind and ai_kind != own:
+                    note = f"Kiểm tra: AI chọn mục {names[ai_kind]}, nhưng {'mã' if code else 'chữ'} trên tem giống mục {names[own]}"
+                res = (own, "tem", note)
+            if res[0] != seg.key:
+                seg = _Segment(res[0], "tem", known[res[0]], common)
+        elif ai_kind and ai_kind != seg.key and not has_sn and seg.key and seg.src != "stale" and \
+                (fit := seg.fit(ai, rows, common)) != "conflict" and (fit == "match" or seg.src == "pointer"):
+            # without an SN the AI pick is a guess: label evidence wins, a bare pointer only vetoes
+            res = (seg.key, "seq", f"Kiểm tra: AI chọn mục {names[ai_kind]}, nhưng mã/chữ trên tem giống các tem của mục {cur_name}") \
+                if fit == "match" else \
+                ("", "ai", f"Chưa xếp: ảnh chụp ngay sau ảnh bút chỉ mục {cur_name}, nhưng AI xếp vào {names[ai_kind]}")
+        elif ai_kind:
+            res = (ai_kind, "ai", "")
+            if ai_kind != seg.key:
+                if seg.src == "pointer":
+                    res = (ai_kind, "ai", f"Kiểm tra: ảnh chụp ngay sau ảnh bút chỉ mục {cur_name}, nhưng AI xếp vào {names[ai_kind]}")
+                if ahead_kind == ai_kind:
+                    seg = _Segment(ai_kind, "run")
+                elif seg.key:
+                    seg.src = "stale"
+        elif seg.key and seg.src != "stale":
+            fit = seg.fit(ai, rows, common)
+            if fit == "conflict":
+                other = _weak_other(_words(ai.get("product")), seg.key, rows)
+                seg.src = "stale"
+                res = ("", "ai", f"Chưa xếp: tem có vẻ thuộc mục khác{' (' + names[other] + ')' if other else ''} – có thể KSV đã chuyển mục mà không chụp lại giấy")
+            elif fit == "match" or (seg.src == "pointer" and not (has_sn and seg.n)) or (not has_sn and ahead_kind == seg.key and seg.src != "run"):
+                res = (seg.key, "seq", f"Xếp theo thứ tự chụp: ảnh nằm sau ảnh bút chỉ / các tem của mục {cur_name} – kiểm tra lại")
+        if res[0] and res[0] == seg.key and res[1] != "ai":
+            seg.add(ai, common)
+        out[im["id"]] = {"kind": res[0], "src": res[1], "note": res[2]}
+    return {"kinds": out, "facts": row_facts(done, out)}
+
+
+def _common_words(labels: list[tuple[dict, str]]) -> set:
+    """Words / codes the labels of two or more rows print (maker, address, CE number): no help telling rows apart."""
+    rows_of = defaultdict(set)
+    for ai, row in labels:
+        for w in _label_words(ai) | _tokens(ai):
+            rows_of[w].add(row)
+    return {w for w, r in rows_of.items() if len(r) > 1}
+
+
+def _weak_other(words: set, cur: str, rows: list[dict]) -> str:
+    """A row other than the segment's that the label's product names at least half of (and the segment's row does not)."""
+    if not words:
+        return ""
+
+    def cover(row):
+        name = _words(row["ten"])
+        return len(name & words) / len(name) if name else 0.0
+
+    this = next((cover(r) for r in rows if r["key"] == cur), 0.0)
+    best = max((r for r in rows if r["key"] != cur), key=cover, default=None)
+    return best["key"] if best and cover(best) >= 0.5 and this < 0.25 else ""
+
+
+def _finer(ai: dict, cur: str, rows: list[dict]) -> str:
+    """A row whose name extends the segment's ("HDL-CHOLESTEROL" vs "CHOLESTEROL") and is printed whole on the label."""
+    name = {r["key"]: _words(r["ten"]) for r in rows}
+    if not name.get(cur):
+        return ""
+    words = _words(f"{ai.get('product') or ''} {ai.get('text') or ''}")
+    return next((k for k, n in name.items() if n > name[cur] and n <= words), "")
+
+
+FACT_FIELDS = ("model", "ref", "lot", "year", "maker", "country")
+
+
+def _canon(values: list[str]) -> dict:
+    """Misread variants of one code (OSR613402 next to OSR6134 ×3) map to the value most labels show; unrelated values
+    (two real LOTs) stay apart."""
+    counts = Counter(v for v in values if _code(v))
+    kept = []
+    for value, _ in sorted(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]))):
+        c = _code(value)
+        if not any(_code(k) in c or c in _code(k) for k in kept):
+            kept.append(value)
+    return {v: next(k for k in kept if _code(k) in _code(v) or _code(v) in _code(k)) for v in counts}
+
+
+def row_facts(done: list[dict], kinds: dict) -> dict:
+    """Per row, what each SN-less label placed on it shows (any of model / REF / LOT / year / maker / country – labels
+    carry any subset). Labels with a serial become chips and carry their own fields."""
+    found = {}
+    for im in done:
+        ai, k = im["ai"], (kinds.get(im["id"]) or {}).get("kind")
+        if not k or ai.get("sn"):
+            continue
+        fact = {f: (ai.get(f) or "").strip() for f in FACT_FIELDS}
+        for f in ("ref", "lot"):
+            if len(_code(fact[f])) < 3:
+                fact[f] = ""
+        if any(fact.values()):
+            found.setdefault(k, []).append({**fact, "image": im["id"]})
+    for facts in found.values():
+        for f in ("ref", "lot"):
+            canon = _canon([x[f] for x in facts])
+            for x in facts:
+                x[f] = canon.get(x[f], x[f])
+    return found
