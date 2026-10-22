@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, docgen, images, matcher, request_import, vision, verify
+from . import config, db, docgen, fuse, images, matcher, request_import, sequence, vision, verify
 from .storage import storage
 
 log = logging.getLogger("gskt")
@@ -281,8 +281,9 @@ async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: b
     """OCR grounding and label matching (incl. throttled web lookups) run outside the vision slots."""
     try:
         try:
-            result = await _cancellable(image_id, verify.ground(result, jpeg))
+            result = await _cancellable(image_id, verify.ground(result, jpeg, verify.known_codes(item)))
             result = await _cancellable(image_id, matcher.refine(result, item, client, gate.slot))
+            result = await _cancellable(image_id, _second_look(image_id, result, jpeg, client))
         except Discarded:
             return
         except Exception:
@@ -297,6 +298,30 @@ async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: b
             await asyncio.to_thread(storage.delete, key_main)
     finally:
         active.discard((image_id, attempt))
+
+
+async def _second_look(image_id: str, result: dict, jpeg: bytes, client) -> dict:
+    """One focused re-read of this photo while its JPEG is still at hand, when its label's serial stays look-alike
+    ambiguous over the group's shots (app.fuse); stored as ai["reread"], it settles or keeps the doubt."""
+    row = db.query_one("SELECT cert_id, group_id FROM images WHERE id=?", (image_id,))
+    cert = row and db.query_one("SELECT data FROM certificates WHERE id=?", (row["cert_id"],))
+    group = next((g for g in json.loads(cert["data"]).get("groups") or [] if g["id"] == row["group_id"]), None) if cert else None
+    if not group or not group.get("item") or not result.get("sn") or result.get("sn_list"):
+        return result
+    mine = [{**i, "status": "done", "ai": result} if i["id"] == image_id else i for i in
+            (db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? AND group_id=? AND purged=0", (row["cert_id"], row["group_id"])))]
+    kinds = sequence.resolve(mine, group["item"])["kinds"]
+    ask = fuse.resolve(mine, group["item"], kinds, fuse.patterns(), _units(group)).get(image_id, {}).get("reread")
+    if not ask:
+        return result
+    try:
+        async with gate.slot():
+            again = await vision.reread(jpeg, ask["sn"], result.get("sn_marker") or "", ask["doubt"], client)
+    except Exception:
+        log.warning("re-read failed for %s", image_id, exc_info=True)
+        return result
+    log.info("re-read %s: %s -> %s (%s)", image_id, ask["sn"], again["sn"], again["where"])
+    return {**result, "reread": again}
 
 
 async def vision_worker(client: httpx.AsyncClient) -> None:
@@ -348,8 +373,9 @@ async def lifespan(_app: FastAPI):
     client = httpx.AsyncClient(timeout=config.VISION_TIMEOUT)
     tasks = [asyncio.create_task(vision_worker(client)) for _ in range(config.VISION_CONCURRENCY)]
     tasks.append(asyncio.create_task(retention_loop()))
+    resume_imports()
     yield
-    for task in tasks + list(finishing):
+    for task in tasks + list(finishing) + list(import_tasks.values()):
         task.cancel()
     await client.aclose()
 
@@ -408,7 +434,7 @@ async def me(request: Request):
 async def health():
     pending = db.query_one("SELECT COUNT(*) AS n FROM images WHERE status IN ('pending', 'analyzing') AND purged=0")["n"]
     return {"vision": await vision_ready(), "queue": pending, "retention_days": config.RETENTION_DAYS, "store": config.IMAGE_STORE,
-            "ui": ui_version(), "heic": images.HEIC, "vision_concurrency": gate.limit if gate else None}
+            "ui": ui_version(), "heic": images.HEIC, "vision_concurrency": gate.limit if gate else None, "imports": len(import_tasks)}
 
 
 def ui_version() -> str:
@@ -470,8 +496,12 @@ async def read_cert(cert_id: str):
 
 @app.put("/api/certs/{cert_id}")
 async def update_cert(cert_id: str, data: dict):
-    get_cert(cert_id)
+    cert = get_cert(cert_id)
     db.execute("UPDATE certificates SET data=?, updated_at=? WHERE id=?", (json.dumps(data, ensure_ascii=False), db.now(), cert_id))
+    try:
+        fuse.learn(cert_id, data, exported=cert["status"] == "exported")
+    except Exception:
+        log.exception("learning SN shapes failed")
     return {"ok": True, "updated_at": db.now()}
 
 
@@ -482,6 +512,7 @@ async def delete_cert(cert_id: str):
     db.execute("DELETE FROM images WHERE cert_id=?", (cert_id,))
     db.execute("DELETE FROM certificates WHERE id=?", (cert_id,))
     db.execute("DELETE FROM deleted_images WHERE cert_id=?", (cert_id,))
+    fuse.forget(cert_id)
     cancel_inflight(ids)
     await asyncio.to_thread(storage.delete_prefix, f"certificates/{cert_id}")
     return {"ok": True}
@@ -506,6 +537,7 @@ async def label_stats():
         "ai_correct_pct": round(100 * (len(feedback) - len(fixed)) / len(feedback), 1) if feedback else None,
         "top_corrections": sorted(corrections.items(), key=lambda kv: -kv[1])[:20],
         "learned_codes": len(db.kv_get(matcher.LEARNED_KEY, {}) or {}),
+        "sn_fixes": fuse.fix_summary(),
     }
 
 
@@ -517,6 +549,7 @@ async def export(cert_id: str):
     db.execute("UPDATE certificates SET status='exported', exported_at=? WHERE id=?", (now, cert_id))
     try:
         matcher.learn_from_cert(cert_id, cert["data"])
+        fuse.learn(cert_id, cert["data"], exported=True)
     except Exception:
         log.exception("learning from exported certificate failed")
     so = cert["data"].get("info", {}).get("so") or cert_id
@@ -537,10 +570,10 @@ def enrich_from_catalog(item: dict, warnings=None) -> tuple[dict, str]:
     the catalog only fills model/maker/country the document leaves blank, and says so in a warning."""
     model = _norm(item.get("model"))
     match = next((c for c in load_catalog() if model and model in (_norm(c.get("key")), _norm(c.get("model")))), None)
-    known = {_norm(a.get("ten", "").lstrip("- ")): a for a in (match or {}).get("phu_kien", [])}
+    known = {_norm(a.get("ten", "").lstrip("-+ ")): a for a in (match or {}).get("phu_kien", [])}
     for acc in item["phu_kien"]:
         doc = acc.pop("_doc", {})
-        ref = known.get(_norm(acc["ten"].lstrip("- ")))
+        ref = known.get(_norm(acc["ten"].lstrip("-+ ")))
         if not ref:
             continue
         if ref.get("co_tem"):
@@ -555,7 +588,7 @@ def enrich_from_catalog(item: dict, warnings=None) -> tuple[dict, str]:
                     filled.append(field)
             if filled and warnings is not None:
                 names = {"model": "model", "hang": "hãng", "nuoc": "nước"}
-                warnings.append(f"“{acc['ten'].lstrip('- ')}”: file không ghi {', '.join(names[f] for f in filled)} – tạm lấy từ danh mục sản phẩm, kiểm tra lại.")
+                warnings.append(f"“{acc['ten'].lstrip('-+ ')}”: file không ghi {', '.join(names[f] for f in filled)} – tạm lấy từ danh mục sản phẩm, kiểm tra lại.")
         elif "co_tem" in ref and not (acc.get("model") or doc.get("model")):
             acc["co_tem"] = False
     if not match:
@@ -566,26 +599,116 @@ def enrich_from_catalog(item: dict, warnings=None) -> tuple[dict, str]:
     return item, match["key"]
 
 
+# Background imports live on disk (<id>.json state + <id>.docx upload) so a web restart resumes them instead of losing them.
+# Both are removed after IMPORT_JOB_TTL by resume_imports() at startup and on each new import.
+IMPORT_DIR = config.DATA_DIR / "import_jobs"
+IMPORT_JOB_TTL = 86400
+import_tasks: dict[str, asyncio.Task] = {}
+import_progress: dict[str, tuple[float, int]] = {}
+
+
+def _job_load(job_id: str) -> Optional[dict]:
+    try:
+        return json.loads((IMPORT_DIR / f"{job_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _job_save(job_id: str, job: dict) -> None:
+    tmp = IMPORT_DIR / f"{job_id}.json.tmp"
+    tmp.write_text(json.dumps(job, ensure_ascii=False))
+    tmp.replace(IMPORT_DIR / f"{job_id}.json")
+
+
+def _start_import(job_id: str, data: bytes, filename: Optional[str]) -> None:
+    async def run():
+        try:
+            outcome = {"status": "done", "result": await _import_file(data, filename, lambda f, a: import_progress.__setitem__(job_id, (f, a)))}
+        except HTTPException as exc:
+            outcome = {"status": "error", "code": exc.status_code, "detail": exc.detail}
+        except asyncio.CancelledError:
+            raise  # shutdown: stays "running" on disk and resumes at the next start
+        except Exception:
+            log.exception("import job %s failed", job_id)
+            outcome = {"status": "error", "code": 500, "detail": "Lỗi không xác định khi import"}
+        # the upload stays for IMPORT_JOB_TTL so a wrong reading can be replayed and debugged
+        _job_save(job_id, {**(_job_load(job_id) or {}), **outcome, "finished": time.time()})
+
+    task = import_tasks[job_id] = asyncio.create_task(run())
+    task.add_done_callback(lambda _t: (import_tasks.pop(job_id, None), import_progress.pop(job_id, None)))
+
+
+def _prune_imports() -> None:
+    IMPORT_DIR.mkdir(exist_ok=True)
+    now = time.time()
+    for state in IMPORT_DIR.glob("*.json"):
+        if now - (_job_load(state.stem) or {}).get("at", 0) > IMPORT_JOB_TTL and state.stem not in import_tasks:
+            state.unlink(missing_ok=True)
+            (IMPORT_DIR / f"{state.stem}.docx").unlink(missing_ok=True)
+
+
+def resume_imports() -> None:
+    _prune_imports()
+    for state in IMPORT_DIR.glob("*.json"):
+        job_id, job = state.stem, _job_load(state.stem) or {}
+        upload = IMPORT_DIR / f"{job_id}.docx"
+        if job.get("status") == "running":
+            if upload.exists():
+                log.info("resuming import %s (%s)", job_id, job.get("filename"))
+                _start_import(job_id, upload.read_bytes(), job.get("filename"))
+            else:
+                _job_save(job_id, {**job, "status": "error", "code": 410, "detail": "Mất file tạm khi server khởi động lại – import lại file"})
+
+
 @app.post("/api/certs/{cert_id}/import")
-async def import_request(cert_id: str, file: UploadFile = File(...)):
+async def import_request(cert_id: str, file: UploadFile = File(...), background: bool = False):
+    """background=1: answer at once with a job id (long files take minutes; proxies cut requests at ~100 s)."""
     get_cert(cert_id)
     name = (file.filename or "").lower()
     if not name.endswith((".docx", ".doc")):
         raise HTTPException(415, "Chỉ hỗ trợ file Word .docx hoặc .doc")
     data = await _read_limited(file)
+    if not background:
+        return await _import_file(data, file.filename)
+    job_id = uuid.uuid4().hex[:12]
+    _prune_imports()
+    (IMPORT_DIR / f"{job_id}.docx").write_bytes(data)
+    _job_save(job_id, {"status": "running", "at": time.time(), "cert": cert_id, "filename": file.filename})
+    _start_import(job_id, data, file.filename)
+    return {"job": job_id}
+
+
+@app.get("/api/import-jobs/{job_id}")
+async def import_job(job_id: str):
+    job = _job_load(job_id) if re.fullmatch(r"[0-9a-f]{12}", job_id) else None
+    if not job:
+        raise HTTPException(404, "Không tìm thấy lượt import – import lại file")
+    out = {"status": job["status"], "elapsed": round(time.time() - job["at"])}
+    if job["status"] == "running":
+        fraction, attempt = import_progress.get(job_id, (0.0, 1))
+        out.update(progress=round(fraction, 2), attempt=attempt)
+    elif job["status"] == "done":
+        out["result"] = job["result"]
+    else:
+        out.update(code=job["code"], detail=job["detail"])
+    return out
+
+
+async def _import_file(data: bytes, filename: Optional[str], progress=None) -> dict:
     if not data.startswith(b"PK"):
         try:
             data = await asyncio.to_thread(request_import.doc_to_docx, data)
         except Exception:
-            log.exception("doc conversion failed for %s", file.filename)
+            log.exception("doc conversion failed for %s", filename)
             raise HTTPException(422, "Không đọc được file .doc này – thử mở bằng Word và lưu lại thành .docx")
     try:
-        result = await request_import.extract(data)
+        result = await request_import.extract(data, progress=progress)
     except httpx.HTTPError:
+        log.exception("import: AI unreachable")
         raise HTTPException(503, "AI đang khởi động, thử lại sau ít phút")
-    except Exception:
+    except Exception as exc:
         log.exception("import failed")
-        raise HTTPException(422, "Không trích xuất được nội dung file này")
+        raise HTTPException(422, f"Không trích xuất được nội dung file này ({exc})" if isinstance(exc, ValueError) else "Không trích xuất được nội dung file này")
     groups = []
     warnings = result.setdefault("canh_bao", [])
     for group in result.get("danh_muc", []):
@@ -600,7 +723,7 @@ async def import_request(cert_id: str, file: UploadFile = File(...)):
             "catalog_key": catalog_key,
         })
     return {
-        "filename": file.filename,
+        "filename": filename,
         "info": {"so": result.get("so_chung_thu", ""), "don_vi": result.get("don_vi_yeu_cau", ""), "ngay": result.get("ngay", "")},
         "groups": groups,
         "warnings": warnings,
@@ -619,7 +742,34 @@ async def list_images(cert_id: str, since: Optional[float] = None):
     full = since <= 0 or since < now - TOMBSTONE_DAYS * 86400 + 3600
     rows = db.query("SELECT * FROM images WHERE cert_id=? AND updated_at >= ? ORDER BY created_at", (cert_id, 0 if full else since))
     deleted = [] if full else [r["id"] for r in db.query("SELECT id FROM deleted_images WHERE cert_id=? AND deleted_at >= ?", (cert_id, since))]
-    return {"images": [db.image_to_dict(r, lite=True) for r in rows], "deleted": deleted, "full": full, "now": now}
+    return {"images": [db.image_to_dict(r, lite=True) for r in rows], "deleted": deleted, "full": full, "now": now,
+            "seq": _sequence(cert_id) if full or rows or deleted else None}
+
+
+def _units(group: dict) -> int:
+    try:
+        return max(0, int(group.get("units") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sequence(cert_id: str) -> dict:
+    """Shooting-order placement per group (app.sequence) and the fused serials of its repeated shots (app.fuse), recomputed
+    from all of the cert's photos on every change."""
+    cert = db.query_one("SELECT data FROM certificates WHERE id=?", (cert_id,))
+    if not cert:
+        return {}
+    imgs = [db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? AND purged=0", (cert_id,))]
+    out = {}
+    learned = fuse.patterns()
+    for group in json.loads(cert["data"]).get("groups") or []:
+        mine = [i for i in imgs if i["group_id"] == group.get("id")]
+        if mine and group.get("item"):
+            out[group["id"]] = sequence.resolve(mine, group["item"])
+            fused = fuse.resolve(mine, group["item"], out[group["id"]]["kinds"], learned, _units(group))
+            if fused:
+                out[group["id"]]["fuse"] = fused
+    return out
 
 
 @app.get("/api/images/{image_id}")
@@ -657,6 +807,7 @@ async def upload_image(
     filename: str = Form(""),
     original_size: int = Form(0),
     last_modified: float = Form(0),
+    exif_time: float = Form(0),
     is_original: int = Form(0),
 ):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", group_id) or not -1 <= unit < 1000:
@@ -698,13 +849,15 @@ async def upload_image(
         suffix = (Path(filename or file.filename or "").suffix or ".jpg").lower()
         original_key = f"{prefix}_original{suffix if suffix in ORIGINAL_SUFFIXES else '.bin'}"
         await asyncio.to_thread(storage.put, original_key, data)
-    taken_at = taken_at or (last_modified / 1000 if last_modified else None)
+    # the browser recompresses before upload (EXIF lost), so it sends the capture time it read from the picked file
+    taken_src = "exif" if taken_at or exif_time > 0 else "file" if last_modified else None
+    taken_at = taken_at or (exif_time if exif_time > 0 else None) or (last_modified / 1000 if last_modified else None)
     try:
         db.execute(
             """INSERT INTO images(id, cert_id, group_id, unit, sha256, content_sha, filename, key_main, key_thumb, key_original,
-                                  original_size, taken_at, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)""",
+                                  original_size, taken_at, taken_src, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)""",
             (image_id, cert_id, group_id, unit, sha256, content_sha, filename or file.filename, f"{prefix}.jpg", f"{prefix}_thumb.jpg",
-             original_key, original_size or len(data), taken_at, db.now()),
+             original_key, original_size or len(data), taken_at, taken_src, db.now()),
         )
     except sqlite3.IntegrityError:
         for key in (f"{prefix}.jpg", f"{prefix}_thumb.jpg", original_key):
@@ -732,7 +885,8 @@ async def upload_original(image_id: str, file: UploadFile = File(...)):
     await asyncio.to_thread(storage.put_file, key, file.file)
     taken_at = row["taken_at"]
     exif_time = await asyncio.to_thread(images.capture_time, storage.open_path(key))
-    db.execute("UPDATE images SET key_original=?, taken_at=? WHERE id=?", (key, exif_time or taken_at, image_id))
+    db.execute("UPDATE images SET key_original=?, taken_at=?, taken_src=? WHERE id=?",
+               (key, exif_time or taken_at, "exif" if exif_time else row["taken_src"], image_id))
     return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
 
 

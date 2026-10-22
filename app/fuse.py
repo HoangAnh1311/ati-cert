@@ -402,3 +402,60 @@ def resolve(images: list[dict], item: dict, kinds: dict = None, learned: dict = 
     return {k: v for k, v in out.items() if v.get("sn") or v.get("attach") or v.get("flag")}
 
 
+# ---------- learned serial shapes ----------
+
+def cert_stats(data: dict, exported: bool) -> dict:
+    """Serial shapes (9 = digit, A = letter) per model / maker of the reviewed chips, plus the look-alike fixes reviewers made
+    (AI value -> their value, as positions and characters only)."""
+    shapes, fixes = defaultdict(Counter), []
+    chips = data.get("chips") or {}
+    for group in data.get("groups") or []:
+        for cols in (group.get("cells") or {}).values():
+            for chip in (chips.get(cid) for col in cols for cid in col):
+                sn = _n((chip or {}).get("sn"))
+                if len(sn) < 4:
+                    continue
+                ai = _n((chip.get("ai0") or {}).get("sn"))
+                edited = bool(chip.get("ai0")) and ai != sn
+                if not (exported or chip.get("userConfirmed") or edited):
+                    continue
+                keys = _keys(chip.get("model"), chip.get("maker"))
+                for key in keys:
+                    shapes[key][shape(sn)] += 1
+                if edited and ai and len(fixes) < 50:
+                    subs = [[i, a, b] for i, (a, b) in enumerate(zip(ai, sn)) if a != b] if len(ai) == len(sn) else []
+                    fixes.append({"key": keys[0] if keys else "", "ai": shape(ai), "user": shape(sn), "subs": subs[:4],
+                                  "look": bool(subs) and all(a.translate(FOLD) == b.translate(FOLD) for _, a, b in subs)})
+    return {"shapes": {k: dict(v) for k, v in shapes.items()}, "fixes": fixes}
+
+
+def learn(cert_id: str, data: dict, exported: bool = False) -> None:
+    stats = cert_stats(data, exported)
+    key = STATS + cert_id
+    if not stats["shapes"] and not stats["fixes"]:
+        if db.kv_get(key) is not None:
+            db.execute("DELETE FROM kv WHERE key=?", (key,))
+        return
+    if db.kv_get(key) != stats:
+        db.kv_set(key, stats)
+
+
+def forget(cert_id: str) -> None:
+    db.execute("DELETE FROM kv WHERE key=?", (STATS + cert_id,))
+
+
+def _all_stats() -> list[dict]:
+    return [json.loads(r["value"]) for r in db.query("SELECT value FROM kv WHERE key LIKE ?", (STATS + "%",))]
+
+
+def patterns() -> dict:
+    out = defaultdict(Counter)
+    for stats in _all_stats():
+        for key, counts in (stats.get("shapes") or {}).items():
+            out[key].update(counts)
+    return {k: dict(v) for k, v in out.items()}
+
+
+def fix_summary() -> list:
+    pairs = Counter(f"{a}→{b}" for stats in _all_stats() for f in stats.get("fixes") or [] for _, a, b in f.get("subs") or [])
+    return pairs.most_common(20)
