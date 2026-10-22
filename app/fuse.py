@@ -292,3 +292,113 @@ def _capacity(item: dict, kind: str, units: int) -> int:
     return units * per
 
 
+def resolve(images: list[dict], item: dict, kinds: dict = None, learned: dict = None, units: int = 0) -> dict:
+    """{image_id: entry} for the group's images whose fused serial differs from their own read or whose label is flagged.
+    entry: "sn" [fused value per read], "attach" (an SN-less photo whose dropped serial belongs to that label), "note",
+    "flag" [why each read's label needs a look, "" when it does not], "reread" {"sn", "doubt"}: a focused re-read of this
+    photo (vision.reread) could settle the label's look-alike doubt.
+    units: the group's quantity (0 = unknown, no quantity check)."""
+    kinds, learned = kinds or {}, learned or {}
+    rows = {r["key"] for r in vision.labeled_rows(item)}
+    reads = _reads(images, kinds)
+    clusters = [c for c in _clusters(reads, rows, item) if not all(r["dropped"] or r["reread"] for r in c)]
+    first = [_vote([r for r in c if not r["reread"]]) for c in clusters]
+    codes = verify.known_codes(item)
+    labels = []
+    for ci, members in enumerate(clusters):
+        value, same = first[ci]
+        head = max((r for r in same if not r["reread"]), key=lambda r: (r["n"] == value, r["w"]), default=same[0])
+        kind = Counter(r["kind"] for r in members if r["kind"] in rows).most_common(1)
+        kind = kind[0][0] if kind else head["kind"]
+        docs = [_n(v) for v in _docs(item, kind)]
+        template, fixes, doubts, flags, shaky = head["raw"], [], [], [], False
+        doc = next((d for d in docs if len(d) == len(value) and _fold(d) == _fold(value)), None)
+        if doc:
+            template = next(v for v in _docs(item, kind) if _n(v) == doc)
+            if doc != value:
+                fixes.append("theo SN trong file yêu cầu")
+            value = doc
+        else:
+            near = [(k, other) for k, other in enumerate(clusters) if k != ci and any(
+                r["kind"] == kind and not r["dropped"] and _code_ok(r["model"], head["model"]) for r in other)]
+            siblings = [first[k][0] for k, _ in near]
+            shapes = Counter()
+            for key in _keys(head["model"], head["maker"]):
+                if learned.get(key):
+                    shapes = Counter(learned[key])
+                    break
+            value, fixes, doubts, shaky = _settle(value, same, siblings, docs, shapes)
+            misfit = _misfit(value, [first[k][0] for k, other in near if max(r["w"] for r in other) >= WEAK])
+            if misfit:
+                flags.append(f"SN khác dạng các SN cùng dòng ({misfit})")
+        again = [r for r in members if r["reread"]]
+        # a second look settles shots that disagree; a font doubt it would only repeat (the model misreads it the same way)
+        if doubts and shaky and again and all(r["n"] == value for r in again):
+            fixes.append("AI đọc lại: khớp")
+            doubts = []
+        if doubts:
+            flags.append(f"SN dễ nhầm ({'; '.join(doubts)})")
+        for r in again:
+            if r["n"] != value:
+                flags.append(f"AI đọc lại ra {r['raw']}")
+        if any(r.get("where") in ("packaging", "document") for r in again):
+            flags.append("AI đọc lại: số này in trên bao bì / giấy tờ, không phải tem thiết bị")
+        if len(value) >= 4 and any(_fold(value) in c for c in codes):
+            flags.append("SN trùng model / ký mã hiệu trong yêu cầu")
+        labels.append({"members": members, "value": value, "template": template, "fixes": fixes, "flags": flags, "kind": kind,
+                       "doubt": "; ".join(doubts) if shaky and doubts and not again and head["w"] >= WEAK else ""})
+    if units:
+        by_row = defaultdict(list)
+        for lab in labels:
+            if lab["kind"] in rows:
+                by_row[lab["kind"]].append(lab)
+        for kind, labs in by_row.items():
+            extra = len(labs) - _capacity(item, kind, units)
+            if extra <= 0:
+                continue
+            common = Counter(len(lab["value"]) for lab in labs).most_common(1)[0][0]
+            rank = sorted(labs, key=lambda lab: (len(lab["value"]) == common, max(r["w"] for r in lab["members"]) >= WEAK,
+                                                len({r["img"] for r in lab["members"] if not r["reread"]}),
+                                                sum(r["w"] for r in lab["members"])))
+            for lab in rank[:extra]:
+                lab["flags"].append("dòng này có nhiều SN hơn số lượng yêu cầu – có thể là số trên bao bì / chụp nhầm")
+    out = {}
+    for lab in labels:
+        value, members, fixes = lab["value"], lab["members"], lab["fixes"]
+        fused = _format(lab["template"], value) if len(_n(lab["template"])) == len(value) else value
+        shots = len({r["img"] for r in members if not r["reread"]})
+        flag = "; ".join(lab["flags"])
+        for r in members:
+            if r["reread"] or (r["n"] == value and not flag):
+                continue
+            entry = out.setdefault(r["img"], {})
+            note = "; ".join(filter(None, [
+                f"Gộp {shots} ảnh chụp cùng tem: ảnh này đọc {r['raw']}, lấy {fused}" if shots > 1 and r["n"] != value else "",
+                f"SN sửa {', '.join(fixes)}" if fixes and r["n"] != value else "",
+            ]))
+            if r["dropped"]:
+                if r["n"] != value:
+                    entry.update(attach=fused, note=note)
+                continue
+            entry.setdefault("sn", {})[r["idx"]] = fused
+            entry["note"] = "; ".join(filter(None, [entry.get("note"), note]))
+            if flag:
+                entry.setdefault("flag", {})[r["idx"]] = flag
+        for r in members if lab["doubt"] else []:
+            if not r["reread"] and not r["dropped"] and r["single"]:
+                out.setdefault(r["img"], {})["reread"] = {"sn": r["raw"], "doubt": lab["doubt"]}
+    by_id = {i["id"]: i for i in images}
+    for image_id, entry in out.items():
+        ai = by_id[image_id]["ai"]
+        own = [s for s in ai.get("sn_list") or [] if s] or [ai.get("sn") or ""]
+        if "sn" in entry:
+            entry["sn"] = [entry["sn"].get(k, s) for k, s in enumerate(own)]
+            if [_n(s) for s in entry["sn"]] == [_n(s) for s in own]:
+                del entry["sn"]
+        if "flag" in entry:
+            entry["flag"] = [entry["flag"].get(k, "") for k in range(len(own))]
+        if not entry.get("note"):
+            entry.pop("note", None)
+    return {k: v for k, v in out.items() if v.get("sn") or v.get("attach") or v.get("flag")}
+
+
