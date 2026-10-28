@@ -58,6 +58,10 @@ if "updated_at" not in _columns:
     _conn.execute("UPDATE images SET updated_at=created_at")
 if "content_sha" not in _columns:
     _conn.execute("ALTER TABLE images ADD COLUMN content_sha TEXT")
+# cert-level photo pool (app.pool): group_id '' plus the assigned group ('' = not placed, '-' = no group) and its evidence
+for _name, _type in (("pool_group", "TEXT"), ("pool_info", "TEXT"), ("pool_path", "TEXT"), ("pool_seq", "REAL")):
+    if _name not in _columns:
+        _conn.execute(f"ALTER TABLE images ADD COLUMN {_name} {_type}")
 NOW_SQL = "((julianday('now') - 2440587.5) * 86400.0)"
 # updated_at is maintained by triggers so every UPDATE (status, ai, key_main, purge…) is seen by `since` polling.
 _conn.executescript(
@@ -117,10 +121,19 @@ def kv_set(key: str, value: Any) -> None:
 
 
 def kv_update(key: str, update: Callable[[Any], Any], default: Any = None) -> Any:
-    """Read-modify-write one kv entry atomically (concurrent writers would otherwise drop each other's changes)."""
+    """Read-modify-write one kv entry atomically, also across processes (blue/green overlap during a deploy)."""
     with _lock:
-        value = update(kv_get(key, default))
-        kv_set(key, value)
+        _conn.commit()
+        _conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = _conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            value = update(json.loads(row["value"]) if row else default)
+            _conn.execute("INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, json.dumps(value, ensure_ascii=False)))
+            _conn.commit()
+        except BaseException:
+            _conn.rollback()
+            raise
         return value
 
 
@@ -128,9 +141,12 @@ def image_to_dict(row: sqlite3.Row, lite: bool = False) -> dict:
     ai = json.loads(row["ai"]) if row["ai"] else None
     if lite and ai:
         ai["has_text"] = bool(ai.pop("text", ""))
-    return {
+    from . import pool
+
+    group_id, ai, pool_view = pool.effective(row, ai)
+    out = {
         "id": row["id"],
-        "group_id": row["group_id"],
+        "group_id": group_id,
         "unit": row["unit"],
         "sha256": row["sha256"],
         "filename": row["filename"],
@@ -146,6 +162,9 @@ def image_to_dict(row: sqlite3.Row, lite: bool = False) -> dict:
         "purged": bool(row["purged"]),
         "created_at": row["created_at"],
     }
+    if pool_view is not None:
+        out["pool"] = pool_view
+    return out
 
 
 def now() -> float:

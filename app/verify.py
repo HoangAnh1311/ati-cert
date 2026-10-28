@@ -12,6 +12,7 @@ import asyncio
 import io
 import logging
 import re
+import time
 from typing import Iterable, Optional
 
 from PIL import Image
@@ -125,29 +126,85 @@ def _marker_near_box(im: Image.Image, box) -> Optional[bool]:
     return None
 
 
+def _spans(line: str) -> list[tuple[int, str]]:
+    """(offset in the normalized line, normalized text) of each printed code and of runs of up to 4 codes separated only by
+    spaces ("SE 0407"): a value matches whole codes, never the inside of a longer code."""
+    tokens = [(m.start(), m.end(), _norm(m.group(0))) for m in re.finditer(r"[0-9A-Za-z][0-9A-Za-z./-]*", line or "")]
+    tokens = [t for t in tokens if t[2]]
+    out = []
+    for a, (start, _, text) in enumerate(tokens):
+        offset = len(_norm(line[:start]))
+        out.append((offset, text))
+        for b in range(a + 1, min(a + 4, len(tokens))):
+            if line[tokens[b - 1][1]:tokens[b][0]].strip():
+                break
+            text += tokens[b][2]
+            out.append((offset, text))
+    return out
+
+
+def _span_hits(target: str, line: str, fold: bool = False) -> list[int]:
+    """Normalized offsets of target as whole code(s) of line, also glued to a marker word in front ("SN-SE0407")."""
+    if not target:
+        return []
+    key = (lambda s: s.translate(LOOKALIKE)) if fold else (lambda s: s)
+    out = []
+    for offset, text in _spans(line):
+        head = text[:len(text) - len(target)]
+        if key(text) == key(target):
+            out.append(offset)
+        elif head and key(text[len(head):]) == key(target) and (_marker_verdict(head) is not None or BARE_NO.match(head)):
+            out.append(offset + len(head))
+    return sorted(set(out))
+
+
+def _span_hit(target: str, line: str, fold: bool = False) -> Optional[int]:
+    hits = _span_hits(target, line, fold)
+    return hits[0] if hits else None
+
+
 def _find(value: str, lines: list[str]) -> Optional[tuple[int, int]]:
-    """(line index, char offset in the normalized line) where value occurs, allowing one OCR slip for long values,
-    then once more with look-alike characters (O/0, I/1, S/5…) folded."""
+    """(line index, char offset in the normalized line) where value is printed as whole code(s), allowing one OCR slip for
+    long values, then once more with look-alike characters (O/0, I/1, S/5…) folded."""
     target = _norm(value)
-    norms = [_norm(line) for line in lines]
-    hit = _find_norm(target, norms)
+    hit = _find_norm(target, lines)
     if hit is None and len(target) >= 4:
-        hit = _find_norm(target.translate(LOOKALIKE), [n.translate(LOOKALIKE) for n in norms])
+        hit = _find_norm(target, lines, fold=True)
     return hit
 
 
-def _find_norm(target: str, norms: list[str]) -> Optional[tuple[int, int]]:
+def _find_norm(target: str, lines: list[str], fold: bool = False) -> Optional[tuple[int, int]]:
     if not target:
         return None
-    limit = 1 if len(target) >= 6 else 0
-    for i, norm in enumerate(norms):
+    for i, line in enumerate(lines):
+        pos = _span_hit(target, line, fold)
+        if pos is not None:
+            return i, pos
+    if len(target) < 6:
+        return None
+    key = target.translate(LOOKALIKE) if fold else target
+    for i, line in enumerate(lines):
+        for offset, text in _spans(line):
+            if _lev_at_most(key, text.translate(LOOKALIKE) if fold else text, 1):
+                return i, offset
+    return None
+
+
+def _find_inside(value: str, lines: list[str]) -> Optional[tuple[int, int]]:
+    """Where value is printed only as part of a longer code (one slip allowed for long values, look-alikes folded):
+    evidence that it was read, never that it is marked."""
+    target = _norm(value).translate(LOOKALIKE)
+    if len(target) < 4:
+        return None
+    for i, line in enumerate(lines):
+        norm = _norm(line).translate(LOOKALIKE)
         pos = norm.find(target)
         if pos >= 0:
             return i, pos
-        if limit:
+        if len(target) >= 6:
             for k in range(0, max(1, len(norm) - len(target) + 2)):
                 for size in (len(target) - 1, len(target), len(target) + 1):
-                    if size > 0 and k + size <= len(norm) and _lev_at_most(target, norm[k:k + size], limit):
+                    if 0 < size and k + size <= len(norm) and _lev_at_most(target, norm[k:k + size], 1):
                         return i, k
     return None
 
@@ -286,22 +343,38 @@ def gs1(text: str) -> dict:
     return {ai: value for ai, value in GS1.findall(text or "")}
 
 
+def _marked_anywhere(sn: str, text: str) -> bool:
+    """The value is printed after a serial marker somewhere ("SN SE0407", "SN SE 0407", or with a look-alike slip "SN SE04O7"),
+    even if a GS1 line repeats it as (10) LOT. Only whole codes count, never a code inside a longer one."""
+    lines = [line for line in re.split(r"[\n|]", text or "") if line.strip()]
+    target = _norm(sn)
+    for i, line in enumerate(lines):
+        for fold in (False, True) if len(target) >= 4 else (False,):
+            if any(_transcript_marker(lines, (i, pos)) for pos in _span_hits(target, line, fold)):
+                return True
+    return False
+
+
 def gs1_fix(result: dict, text: str) -> dict:
-    """In GS1 the serial is (21), never (01) GTIN, (10) LOT, (11)/(17) dates or any other AI value."""
+    """In GS1 the serial is (21), never (01) GTIN, (10) LOT, (11)/(17) dates or any other AI value, unless the label
+    also prints that value after its own serial marker (makers that use one code for SN and LOT)."""
     fields = gs1(text)
     if not fields:
         return result
     out = dict(result)
     marker = re.match(r"\s*\((\d{2,4})\)", out.get("sn_marker") or "")
     other = {_norm(v) for k, v in fields.items() if k != "21"}
-    if out.get("sn") and (_norm(out["sn"]) in other or (marker and marker.group(1) != "21")):
+    glued = {_norm(k + v) for k, v in fields.items() if k != "21"}
+    sn = _norm(out.get("sn"))
+    is_other = sn in other or any(sn == g or (len(sn) >= 12 and _lev_at_most(sn, g, 1)) for g in glued)
+    if out.get("sn") and not _marked_anywhere(out["sn"], text) and (is_other or (marker and marker.group(1) != "21")):
         out["sn"] = fields.get("21", "")
         out["sn_marker"] = "(21)" if out["sn"] else ""
         out["sn_list"] = []
     if fields.get("21") and _norm(out.get("ref")) == _norm(fields["21"]):
         out["ref"] = ""
     date = re.fullmatch(r"(\d{2})(\d{2})\d{2}", fields.get("11", ""))
-    if date and 1 <= int(date.group(2)) <= 12:
+    if date and 1 <= int(date.group(2)) <= 12 and 2000 + int(date.group(1)) <= time.localtime().tm_year:
         out["mfg_date"], out["year"] = date.group(0), "20" + date.group(1)
     return out
 
@@ -362,7 +435,7 @@ def _transcript_marker(lines: list[str], hit: tuple[int, int]) -> Optional[bool]
     for j in range(i - 1, max(-1, i - 6), -1):
         header = _header_columns(lines[j])
         if any(h is not None for h in header):
-            if len(header) == len(values) and len(values) > 1:
+            if len(header) == len(values) and len(values) > 1 and column < len(values):
                 return header[column]
             break
         if len(re.findall(r"\S+", lines[j])) != len(values):
@@ -395,6 +468,8 @@ def _check_sn(sn: str, lines: list[str], marker: Optional[bool]) -> tuple[str, s
     no_marker = f"Bỏ SN {sn}: không có ký hiệu số series (SN, S/N, Serial, (21)…) đứng trước"
     if placeholder(sn):
         return "", f"Bỏ SN {sn}: dãy số mẫu, không phải số series thật", "", None, False
+    if _marked_anywhere(sn, "\n".join(lines)):
+        return sn, "", "", None, True
     hit = _find(sn, lines)
     if hit:
         verdict = _transcript_marker(lines, hit)
@@ -403,6 +478,9 @@ def _check_sn(sn: str, lines: list[str], marker: Optional[bool]) -> tuple[str, s
         if verdict is False:
             return "", no_marker, sn, None, False
         return sn, no_marker, sn, None, None
+    inside = _find_inside(sn, lines)
+    if inside:
+        return sn, no_marker, sn, None, False if _transcript_marker(lines, inside) is False else None
     part = _printed_prefix(sn, lines)
     if part and _transcript_marker(lines, part[:2]):
         return part[2], f"SN AI đọc thừa “{_norm(sn)[len(_norm(part[2])):]}” (mã in gần đó) – đã lấy đúng theo tem: {part[2]}", "", 0.7, True

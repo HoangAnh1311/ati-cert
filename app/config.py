@@ -67,3 +67,13 @@ NORMALIZE_CONCURRENCY = int(os.getenv("GSKT_NORMALIZE_CONCURRENCY", "2"))
 VISION_RETRIES = int(os.getenv("VISION_RETRIES", "5"))
 VISION_RETRY_BASE = float(os.getenv("VISION_RETRY_BASE", "5"))
 VISION_HEALTH_TIMEOUT = float(os.getenv("VISION_HEALTH_TIMEOUT", "15"))
+
+# blue/green deploys (scripts/deploy.sh): only the holder of the worker lease runs the image queue; it renews the lease
+# (and rescans for unfinished work) every WORK_SCAN s, and a successor may take an expired one, or take it at once when
+# the holder's pid is gone
+LEASE_TTL = float(os.getenv("GSKT_LEASE_TTL", "20"))
+WORK_SCAN = float(os.getenv("GSKT_WORK_SCAN", "2"))
+# on SIGTERM: finish running analyses for up to DRAIN_VISION s, then hand the queue over; let own imports finish for up to
+# DRAIN_IMPORT s more, then hand them over too (the successor restarts them from the uploaded file)
+DRAIN_VISION = float(os.getenv("GSKT_DRAIN_VISION_S", "240"))
+DRAIN_IMPORT = float(os.getenv("GSKT_DRAIN_IMPORT_S", "300"))

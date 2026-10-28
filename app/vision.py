@@ -307,20 +307,66 @@ PAPER_QTY = re.compile(r"(?i)(?<!lượng)(?<!lượng )(?<!cách)(?<!cách )[:�
                        r"|[:：]\s*0[.,]\d{1,3}\s*(?:[x×]\s*\d|(?:hộp|lọ|chai|bộ|cái|kit|bình|can)(?![\wà-ỹđ]))"
                        r"|\(\s*mua tại\b|\bsố lot\s*[:：]|máy chính\s*[:：]|\btên thiết bị\W{0,5}đơn vị\b|\bmới 100\s*%")
 
-POINTER_PROMPT = """Ảnh chụp tờ giấy danh mục hàng hoá. Giám định viên thường đặt đầu bút (hoặc ngón tay) chỉ vào đúng một dòng / ô
-để đánh dấu mục sắp chụp tem.
-- pointed: có đầu bút / ngón tay / mũi tên chỉ vào một dòng chữ trên giấy không (true/false). Chỉ cầm bút ở mép giấy, không chạm dòng nào thì false.
-- line: chép nguyên văn dòng chữ ngay tại đầu bút (dòng đầu bút chạm hoặc nằm sát ngay bên trái / bên dưới). Không có thì để trống.
-- stt: số thứ tự (STT) của dòng / mục đó nếu thấy, ví dụ "2.3". Không có thì để trống.
-- key: dòng đó thuộc mục nào trong danh sách sau (chọn theo tên / model trùng với dòng chữ tại đầu bút):
+# The sheet pointer is read in two calls: the tip point on the whole photo (the model places it well), then the row at
+# the tip on a crop with the tip ringed. Asked in one go on the whole photo, the model names the row next to the tip
+# (mostly the one the pen body lies over) on about half of the sheets.
+POINTER_TIP_PROMPT = """Ảnh chụp tờ giấy danh mục hàng hoá (bảng kẻ ô, ảnh có thể xoay ngang hay dọc). Giám định viên có thể đặt một vật
+bất kỳ (đầu bút, ngón tay, thước, que, nắp bút, mũi tên vẽ tay…) để chỉ vào một mục của bảng. Dấu viết tay (dấu tích,
+khoanh tròn, "x2") không phải vật chỉ.
+- pointed: true khi điểm tận cùng của vật chỉ (ngòi bút, đầu ngón tay, mũi tên) nằm trên vùng bảng in của tờ giấy, chạm
+  hoặc sát một dòng / ô. false khi không có vật chỉ, hoặc ảnh chụp toàn cảnh hàng hoá mà bút / ngón tay chỉ tình cờ nằm
+  trên giấy, hoặc vật chỉ nằm ngoài bảng.
+- tip: toạ độ [x, y] của điểm tận cùng đó, thang 0–1000 của ảnh (góc trên trái là 0, 0). pointed = false thì []."""
+
+POINTER_PROMPT = """Ảnh cắt từ tờ giấy danh mục hàng hoá: một bảng kẻ ô. Vòng tròn ĐỎ đánh dấu chỗ được cho là điểm tận cùng của
+vật chỉ (đầu bút / ngón tay…) mà giám định viên đặt vào mục sắp chụp tem. Dấu viết tay (dấu tích, khoanh tròn xanh, "x2")
+không liên quan.
+- pointed: true nếu vòng tròn đỏ nằm trên bảng chữ in và có vật chỉ (bút, ngón tay, thước…) với đầu ngay tại vòng tròn.
+  false nếu không thấy bảng chữ in quanh vòng tròn hoặc đầu vật chỉ không ở đó.
+- line: mỗi mục của bảng là một hàng ngang nằm giữa hai đường kẻ ngang. Tìm hàng có vòng tròn đỏ nằm bên trong (vòng tròn
+  nằm trên đường kẻ thì lấy hàng chứa đầu vật chỉ) và chép nguyên văn dòng chữ IN đầu tiên của hàng đó (tên mục, ví dụ
+  "Đầu bọc Sleeve: 10 cái"), ưu tiên cột ghi tên hàng / cấu hình; không chép dòng phụ như "(Tích hợp theo chính máy)",
+  "Model: …" nếu thấy được dòng tên mục. Không xét hàng bên trên hay bên dưới dù chữ của chúng gần vòng tròn hơn.
+- stt: số thứ tự (STT) in trên hàng đó nếu thấy. Không có thì để trống.
+- key: hàng đó thuộc mục nào trong danh sách sau (chọn theo tên / model trùng với dòng đã chép):
 {candidates}
-  - none: không chỉ vào dòng nào, hoặc dòng đó không thuộc danh sách."""
+  - none: không thuộc mục nào trong danh sách."""
+
+POINTER_CROP = 0.36  # crop side, as a share of the photo's long side, centred on the tip
+
+
+def _tip_schema() -> dict:
+    num = {"type": "number"}
+    return {"type": "object", "properties": {"pointed": {"type": "boolean"}, "tip": {"type": "array", "items": num}},
+            "required": ["pointed", "tip"]}
 
 
 def _pointer_schema(kinds: list[str]) -> dict:
     return {"type": "object", "properties": {"pointed": {"type": "boolean"}, "line": {"type": "string"}, "stt": {"type": "string"},
                                              "key": {"type": "string", "enum": kinds}},
             "required": ["pointed", "line", "stt", "key"]}
+
+
+def _pointer_crop(jpeg: bytes, tip: list) -> bytes:
+    """Square crop around the tip (0–1000 grid) with the tip ringed in red; the photo as is when it cannot be decoded."""
+    import io
+    from PIL import Image, ImageDraw
+    try:
+        im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        x, y = (max(0.0, min(1000.0, float(v))) / 1000 for v in tip)
+    except Exception:
+        return jpeg
+    w, h = im.size
+    side = int(max(w, h) * POINTER_CROP)
+    cx, cy = x * w, y * h
+    x0 = int(min(max(cx - side / 2, 0), max(w - side, 0)))
+    y0 = int(min(max(cy - side / 2, 0), max(h - side, 0)))
+    crop = im.crop((x0, y0, min(x0 + side, w), min(y0 + side, h)))
+    r = max(6, side // 40)
+    ImageDraw.Draw(crop).ellipse((cx - x0 - r, cy - y0 - r, cx - x0 + r, cy - y0 + r), outline=(255, 0, 0), width=max(3, r // 3))
+    buf = io.BytesIO()
+    crop.save(buf, "JPEG", quality=90)
+    return buf.getvalue()
 
 
 GENERIC = {"máy", "bộ", "thiết", "bị", "hệ", "thống", "dùng", "cho", "kèm", "và", "có", "các", "loại", "tích", "hợp", "mua", "tại",
@@ -334,21 +380,41 @@ def name_words(text: str) -> set:
     return {w for w in re.findall(r"[0-9a-zà-ỹđ]+", text) if (len(w) > 1 or w.isdigit()) and w not in GENERIC}
 
 
+def _compact(text: str) -> str:
+    text = unicodedata.normalize("NFD", QTY_TAIL.sub("", unicodedata.normalize("NFC", (text or "").lower())).replace("đ", "d"))
+    return re.sub(r"[^0-9a-z]", "", "".join(c for c in text if not unicodedata.combining(c)))
+
+
 def pointer_key(found: dict, rows: list[dict]) -> str:
-    """Row the pen points at. The model's pick stands unless the copied line clearly names a different row."""
+    """Row the pen points at. The copied line decides when it is (a cut piece of) exactly one row name, or holds a whole
+    row name; the model's pick breaks ties between rows the cut line fits, and stands unless the line names another row."""
     if not found.get("pointed"):
         return ""
-    line = name_words(found.get("line"))
     keys = {r["key"] for r in rows}
+    pick = found.get("key") if found.get("key") in keys else ""
+    cut = _compact(found.get("line"))
+    if len(cut) >= 5:
+        names = {r["key"]: _compact(r["ten"]) for r in rows}
+        fits = [k for k, name in names.items() if name and cut in name]
+        if len(fits) == 1 or pick in fits:
+            return fits[0] if len(fits) == 1 else pick
+        held = sorted((k for k, name in names.items() if len(name) >= 5 and name in cut), key=lambda k: -len(names[k]))
+        if held:
+            return held[0]
+        if fits:
+            return ""
+    line = name_words(found.get("line"))
 
     def overlap(row):
         name = name_words(row["ten"]) | name_words(row.get("model"))
         return len(line & name) / len(name) if name else 0.0
 
     best = max(rows, key=overlap) if line else None
-    pick = found.get("key") if found.get("key") in keys else ""
-    if best and overlap(best) >= 0.6 and (not pick or overlap(next(r for r in rows if r["key"] == pick)) < 0.3):
+    picked = overlap(next(r for r in rows if r["key"] == pick)) if pick and line else None
+    if best and overlap(best) >= 0.6 and (not pick or picked < 0.3 or (overlap(best) >= 0.9 and overlap(best) - picked >= 0.3)):
         return best["key"]
+    if len(line) >= 2 and (not best or overlap(best) < 0.3) and (picked or 0) < 0.3:
+        return ""
     return pick
 
 
@@ -359,24 +425,31 @@ def _candidates(rows: list[dict]) -> str:
     )
 
 
-async def pointer(jpeg: bytes, item: dict, client: httpx.AsyncClient) -> dict:
-    rows = labeled_rows(item)
+async def pointer(jpeg: bytes, item: dict, client: httpx.AsyncClient, rows: Optional[list] = None) -> dict:
+    rows = rows if rows is not None else labeled_rows(item)
     kinds = [r["key"] for r in rows] + ["none"]
-    payload = {
-        "model": config.VISION_MODEL,
-        "temperature": 0,
-        "max_tokens": 300,
-        "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
-            {"type": "text", "text": POINTER_PROMPT.format(candidates=_candidates(rows))}]}],
-        "response_format": {"type": "json_schema", "json_schema": {"name": "pointer", "schema": _pointer_schema(kinds)}},
-    }
-    found = _parse(await _complete(client, payload)) or {}
+
+    def payload(image: bytes, text: str, name: str, schema: dict, tokens: int) -> dict:
+        return {"model": config.VISION_MODEL, "temperature": 0, "max_tokens": tokens,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(image).decode()}},
+                    {"type": "text", "text": text}]}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": schema}}}
+
+    tip = _parse(await _complete(client, payload(jpeg, POINTER_TIP_PROMPT, "pointer_tip", _tip_schema(), 100))) or {}
+    point = tip.get("tip") if isinstance(tip.get("tip"), list) else []
+    if not tip.get("pointed") or len(point) != 2:
+        return {"pointer": "", "pointer_line": "", "pointer_stt": ""}
+    crop = _pointer_crop(jpeg, point)
+    found = _parse(await _complete(client, payload(crop, POINTER_PROMPT.format(candidates=_candidates(rows)), "pointer",
+                                                   _pointer_schema(kinds), 300))) or {}
     return {"pointer": pointer_key(found, rows), "pointer_line": (found.get("line") or "").strip()[:200], "pointer_stt": (found.get("stt") or "").strip()[:20]}
 
 
-async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] = None) -> dict:
-    rows = labeled_rows(item)
+async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] = None, rows: Optional[list] = None) -> dict:
+    """rows: candidate rows to pick from instead of the item's own (a cert-level pool photo: every group's rows)."""
+    pool_rows = rows
+    rows = rows if rows is not None else labeled_rows(item)
     kinds = [r["key"] for r in rows] + ["other", "none"]
     candidates = _candidates(rows)
     prompt = PROMPT.format(
@@ -413,7 +486,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
         if out["photo"] == "tem" and not out["sn"] and PAPER_QTY.search(f"{out['product']}\n{out['text']}"):
             out = {**normalize_result({"photo": "giay_to"}, kinds), "text": out["text"]}
         if out["photo"] == "giay_to" and item:
-            out.update(await pointer(jpeg, item, client))
+            out.update(await pointer(jpeg, item, client, pool_rows))
         return out
     finally:
         if own_client:
