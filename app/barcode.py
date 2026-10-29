@@ -240,3 +240,59 @@ def parse_hibc(text: str, today: Optional[datetime.date] = None) -> Optional[dic
     return _hibc_secondary(body[:-1], today) or None
 
 
+# ---- one symbol -> fields --------------------------------------------------------------------------------------------
+
+def parse(symbol: dict, today: Optional[datetime.date] = None) -> dict:
+    """{kind: gs1|hibc|url|plain|other, gtin, lot, sn, ref, prod_date, exp_date, plain, rejected, raw} of one decoded symbol."""
+    text, sid = symbol.get("text") or "", symbol.get("sid") or ""
+    today = today or datetime.date.today()
+    raw = text.replace(GS, "<GS>")
+    elements = None
+    if sid in GS1_IDS:
+        gtin_only = re.fullmatch(r"DataBar(Omni|Limited|Ltd|Stk|StkOmni)?", symbol.get("format") or "")
+        elements = [("01", text)] if gtin_only else _hri(text) or _elements(text)
+    elif text.startswith("("):
+        elements = _hri(text)
+    elif re.fullmatch(r"01\d{14}\d{2}.+", text):
+        # GS1 data in a symbol without the leading FNC1 (non-GS1 DataMatrix): only when it parses fully into GTIN + LOT/SN/date
+        elements = _elements(text)
+        if not elements or not any(ai in ("10", "21", "11", "17") for ai, _ in elements[1:]):
+            elements = None
+    if elements:
+        return {"kind": "gs1", **_gs1_fields(elements, today), "raw": raw}
+    hibc = parse_hibc(text, today)
+    if hibc:
+        return {"kind": "hibc", **hibc, "raw": raw}
+    url = re.match(r"(?i)https?://", text)
+    if url:
+        found = URL_SN.search(text)
+        return {"kind": "url", **({"plain": found.group(1)} if found else {}), "raw": raw}
+    if PLAIN.fullmatch(text.strip()):
+        return {"kind": "plain", "plain": text.strip(), "raw": raw}
+    return {"kind": "other", "raw": raw}
+
+
+def fields(symbols: Iterable[dict], client_symbols: Optional[Iterable[dict]] = None) -> dict:
+    """Label fields of one photo from its decoded symbols (browser reads of the original first, then the server's).
+    Values are lists of distinct values; `items` keeps each symbol's own fields (which LOT goes with which GTIN)."""
+    today = datetime.date.today()
+    seen, items = set(), []
+    for symbol in list(client_symbols or []) + list(symbols or []):
+        text = (symbol or {}).get("text") or ""
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        items.append(parse(symbol, today))
+    out = {k: [] for k in FIELDS + ("plain", "raw", "rejected")}
+    for item in items:
+        for key in FIELDS + ("plain",):
+            if item.get(key) and item[key] not in out[key]:
+                out[key].append(item[key])
+        out["raw"].append(item["raw"])
+        out["rejected"] += item.get("rejected", [])
+    years = {d[:4] for d in out["prod_date"]}
+    out["year"] = years.pop() if len(years) == 1 else ""
+    out["items"] = items
+    return out
+
+
