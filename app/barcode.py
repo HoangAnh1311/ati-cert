@@ -166,3 +166,77 @@ def _gs1_fields(elements: list, today: datetime.date) -> dict:
     return out
 
 
+# ---- HIBC (Health Industry Bar Code, "+…" with a mod-43 check character) -----------------------------------------------
+
+def _hibc_date(rest: str) -> tuple:
+    """$$ secondary: (expiry ISO date or "", what follows the date)."""
+    if re.match(r"[01]\d{3}", rest):
+        fmt, size = "%m%y", 4
+    elif rest[:1] in HIBC_DATE:
+        size, fmt = HIBC_DATE[rest[0]]
+        rest = rest[1:]
+    else:
+        return "", rest
+    if not size:
+        return "", rest
+    try:
+        date = datetime.datetime.strptime(rest[:size], fmt).date()
+    except ValueError:
+        return "", rest
+    if fmt == "%m%y":
+        date = date.replace(day=calendar.monthrange(date.year, date.month)[1])
+    return date.isoformat(), rest[size:]
+
+
+def _hibc_secondary(s: str, today: datetime.date) -> dict:
+    out = {}
+    s, *supplement = s.split("/")
+    if s.startswith("$$"):
+        rest = s[2:]
+        serial = rest.startswith("+")
+        exp, value = _hibc_date(rest[1:] if serial else rest)
+        if exp:
+            out["exp_date"] = exp
+        if value:
+            out["sn" if serial else "lot"] = value
+    elif s.startswith("$+"):
+        out["sn"] = s[2:]
+    elif s.startswith("$"):
+        out["lot"] = s[1:]
+    elif re.match(r"\d{5}.", s):
+        out["lot"] = s[5:]
+    for part in supplement:
+        m = re.fullmatch(r"(14|16)D(\d{8})", part)
+        if m:
+            try:
+                date = datetime.datetime.strptime(m.group(2), "%Y%m%d").date()
+            except ValueError:
+                continue
+            if m.group(1) == "14":
+                out["exp_date"] = date.isoformat()
+            elif date <= today:
+                out["prod_date"] = date.isoformat()
+    return {k: v for k, v in out.items() if v}
+
+
+def parse_hibc(text: str, today: Optional[datetime.date] = None) -> Optional[dict]:
+    """{ref, lot, sn, exp_date, prod_date} of a HIBC primary / secondary / concatenated symbol, None if not HIBC."""
+    s = (text or "").strip().upper()
+    if len(s) < 4 or s[0] != "+" or any(c not in HIBC_CHARS for c in s):
+        return None
+    if HIBC_CHARS[sum(HIBC_CHARS.index(c) for c in s[:-1]) % 43] != s[-1]:
+        return None
+    today = today or datetime.date.today()
+    body = s[1:-1]
+    if body[:1].isalpha():
+        primary, _, secondary = body.partition("/")
+        m = re.fullmatch(r"([A-Z][0-9A-Z]{3})([0-9A-Z]{1,18})(\d)", primary)
+        if not m:
+            return None
+        out = {"ref": m.group(2)}
+        if secondary:
+            out.update(_hibc_secondary(secondary, today))
+        return out
+    return _hibc_secondary(body[:-1], today) or None
+
+
