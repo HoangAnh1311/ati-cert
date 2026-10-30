@@ -296,3 +296,174 @@ def fields(symbols: Iterable[dict], client_symbols: Optional[Iterable[dict]] = N
     return out
 
 
+# ---- the vision answer + barcode ---------------------------------------------------------------------------------------
+
+# characters a reader mistakes for one another on label print; two different codes of the same length are
+# "look-alike" only when every differing position is one of these pairs (digits never pair with digits)
+CONFUSABLE = {frozenset(p) for group in ("0ODQ", "1IL", "5S", "8B", "2Z", "6G", "GQC", "UV") for p in
+              ((x, y) for x in group for y in group if x != y)}
+
+
+def _alike(a: str, b: str) -> bool:
+    a, b = verify._norm(a), verify._norm(b)
+    return len(a) == len(b) > 0 and all(x == y or frozenset((x, y)) in CONFUSABLE for x, y in zip(a, b))
+
+
+def _find(value: str, decoded: list) -> Optional[str]:
+    """The decoded value the model read (exactly, else up to look-alike characters), None when none."""
+    norm = verify._norm(value)
+    if not norm:
+        return None
+    return next((d for d in decoded if verify._norm(d) == norm), None) or next((d for d in decoded if _alike(d, value)), None)
+
+
+def _seen(value: str, text: str) -> bool:
+    """The transcript shows this value somewhere (up to look-alike characters), e.g. in the human-readable line."""
+    v, t = verify._norm(value), verify._norm(text)
+    return bool(v) and any(_alike(v, t[i:i + len(v)]) for i in range(len(t) - len(v) + 1))
+
+
+def _one_product(f: dict, key: str, values: list) -> bool:
+    """All these values come from symbols of a single product (one GTIN or none), e.g. several units of one box."""
+    gtins = {i.get("gtin") for i in f.get("items", []) if i.get(key) in values}
+    return len(gtins) <= 1
+
+
+MARKERS = {
+    "sn": r"S/?N|SER(?:IAL)?(?:\s*NO)?\.?|SERIAL\s*NUMBER",
+    "lot": r"LOT(?:\s*NO)?\.?|BATCH(?:\s*NO)?\.?",
+    "ref": r"REF|CAT\.?\s*NO\.?|P/N|PART\s*NO\.?",
+}
+
+
+def _printed(field: str, text: str) -> list:
+    """Values the transcript shows right after the field's own marker ("LOT OC503739", "SN: M61747")."""
+    pattern = rf"(?<![0-9A-Z])(?:{MARKERS[field]})(?![A-Z])\s*[:：#.]?\s*([0-9A-Z][0-9A-Z./-]{{2,}})"
+    return [m.group(1) for m in re.finditer(pattern, (text or "").upper())]
+
+
+def reconcile(ai: dict, f: Optional[dict]) -> dict:
+    """SN / LOT / REF / year of a vision answer checked against the photo's symbols; every change is noted in `check`.
+    - A model value equal to a decoded one up to look-alike characters (O/0, S/5, G/Q…) takes the decoded characters.
+    - An empty field is filled only with a decoded value the transcript also shows (the model saw it, did not map it)
+      and when no other value follows that field's marker on the label.
+    - Contradictions: the GS1 serial (21) and the production date (11) win; a LOT / REF that differs from the symbol
+      stays and is noted for review – makers print a LOT box that differs from the (10) of their own DataMatrix, and
+      some (Optikon) encode the serial as (10): a (10) is an SN when the model read it as SN or the transcript shows it
+      after a serial marker.
+    Nothing decoded -> the answer is returned unchanged; `barcode` keeps what the symbols say for the UI."""
+    if not f or not f.get("raw"):
+        return ai
+    out = dict(ai)
+    out["barcode"] = {k: f[k] for k in ("gtin", "sn", "lot", "ref", "year", "raw") if f.get(k)}
+    if ai.get("photo", "tem") not in LABEL_PHOTOS:
+        return out
+    notes, used = [], []
+    text = ai.get("text") or ""
+    anything = f["sn"] + f["lot"] + f["ref"] + f["gtin"] + f["plain"]
+    dates = {d.replace("-", "") for d in f["prod_date"] + f["exp_date"]}
+    dates |= {d[2:] for d in dates}
+
+    def not_a(field: str, value: str) -> str:
+        """What the symbols say this LOT / REF value really is (a date, the GTIN, the other field), "" if nothing."""
+        norm = verify._norm(value)
+        if norm in dates:
+            return "ngày"
+        if any(verify._norm(g).lstrip("0") in norm for g in f["gtin"]) or re.search(r"\(\d{2,4}\)", value):
+            return "GTIN / chuỗi GS1"
+        if field == "ref" and _find(value, f["sn"] + f["lot"]):
+            return "SN / LOT"
+        return ""
+
+    for field in ("lot", "ref"):
+        what = ai.get(field) and not_a(field, ai[field])
+        if what:
+            notes.append(f"Mã vạch: {field.upper()} AI đọc {ai[field]} là {what}, không phải {field.upper()}")
+            used.append(field)
+            ai = {**ai, field: ""}
+
+    def fix(field: str, value: str, pool: list) -> str:
+        hit = _find(value, pool) or _find(value, anything)
+        if hit and verify._norm(hit) != verify._norm(value):
+            notes.append(f"Mã vạch: {field.upper()} {hit} (AI đọc {value})")
+            used.append(field)
+            return hit
+        return value
+
+    def fill(field: str, found: list, key: str) -> list:
+        """SN: a (21) the transcript shows, or a (10) it shows after a serial marker; LOT / REF: only a value the
+        transcript shows after that field's own marker. One product, one LOT / REF, no other value after the marker."""
+        if not found or not _one_product(f, key, found) or (field != "sn" and len(found) > 1):
+            return []
+        printed = _printed(field, text)
+        if field != "sn":
+            found = [v for v in found if _find(v, printed)]
+        found = [v for v in found if _seen(v, text)]
+        if not found or [v for v in printed if not _find(v, found)]:
+            return []
+        notes.append(f"Mã vạch: {field.upper()} {'; '.join(found)} (AI chưa điền)")
+        used.append(field)
+        return found
+
+    def differs(field: str, value: str, decoded: list) -> None:
+        if decoded and not _find(value, anything):
+            notes.append(f"Mã vạch ghi {field.upper()} {'; '.join(decoded)}, khác AI đọc {value} – cần kiểm tra")
+
+    tem = ai.get("photo", "tem") == "tem"
+    if tem:
+        sns = [s for s in (ai.get("sn_list") or []) if s] or ([ai["sn"]] if ai.get("sn") else [])
+    else:
+        sns = [ai["dropped_sn"]] if ai.get("dropped_sn") else []
+    sns = [fix("sn", s, f["sn"] + f["lot"]) for s in sns]
+    taken = {verify._norm(s) for s in sns}
+    serial_lots = [v for v in f["lot"] if verify._norm(v) in taken or verify._marked_anywhere(v, text)]
+    lots = [v for v in f["lot"] if v not in serial_lots]
+    if not sns:
+        sns = fill("sn", f["sn"], "sn") or fill("sn", serial_lots, "lot")
+        if sns and tem:
+            out["sn_marker"] = "(21)" if _find(sns[0], f["sn"]) else "(10)"
+    elif len(sns) == 1 and len(f["sn"]) == 1 and not _find(sns[0], anything):
+        notes.append(f"Mã vạch: SN {f['sn'][0]} (AI đọc {sns[0]})")
+        used.append("sn")
+        sns = list(f["sn"])
+    if sns and tem:
+        out["sn"], out["sn_list"] = sns[0], sns if len(sns) > 1 else []
+    elif sns:
+        # a label the grounding judged SN-less: the serial stays a weak candidate (app.fuse dropped_sn), not an SN
+        out["dropped_sn"] = sns[0]
+
+    lot = ai.get("lot") or ""
+    if lot and _find(lot, serial_lots) and _find(lot, sns):
+        notes.append(f"Mã vạch: (10) {_find(lot, serial_lots)} là SN trên tem, không phải LOT")
+        used.append("lot")
+        lot = ""
+    elif lot:
+        lot = fix("lot", lot, lots)
+        differs("lot", lot, lots)
+    elif lots:
+        lot = "".join(fill("lot", lots, "lot"))
+    out["lot"] = lot
+
+    ref = ai.get("ref") or ""
+    if ref:
+        ref = fix("ref", ref, f["ref"])
+        differs("ref", ref, f["ref"])
+    elif f["ref"]:
+        ref = "".join(fill("ref", f["ref"], "ref"))
+    out["ref"] = ref
+
+    if f.get("year") and f["year"] != (ai.get("year") or ""):
+        if ai.get("year"):
+            notes.append(f"Mã vạch (11): năm sản xuất {f['year']} (AI đọc {ai['year']})")
+        used.append("year")
+        days = [d for d in f["prod_date"] if d.startswith(f["year"])]
+        out["year"] = f["year"]
+        if len(days) == 1:
+            out["mfg_date"] = days[0]
+    if notes:
+        out["check"] = "; ".join([c for c in [ai.get("check")] if c] + notes)
+    if used:
+        out["barcode"]["used"] = list(dict.fromkeys(used))
+    return out
+
+
