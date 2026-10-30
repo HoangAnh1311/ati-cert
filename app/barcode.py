@@ -467,3 +467,60 @@ def reconcile(ai: dict, f: Optional[dict]) -> dict:
     return out
 
 
+# ---- server-side decoding ----------------------------------------------------------------------------------------------
+
+def _reader():
+    try:
+        import zxingcpp
+    except ImportError:
+        return None
+    return zxingcpp
+
+
+def _box(position, dx: int, dy: int, scale: int, w: int, h: int) -> list:
+    corners = (position.top_left, position.top_right, position.bottom_left, position.bottom_right)
+    xs = [p.x / scale + dx for p in corners]
+    ys = [p.y / scale + dy for p in corners]
+    return [round(max(0, min(xs)) / w, 4), round(max(0, min(ys)) / h, 4), round(min(w, max(xs)) / w, 4), round(min(h, max(ys)) / h, 4)]
+
+
+def _views(gray):
+    """(image, dx, dy, scale, whole): the photo, a contrast-equalised and a sharpened copy, and 3×3 overlapping
+    half-size tiles, upscaled 2× on a compressed photo (small DataMatrix modules are then ~2 px)."""
+    import cv2
+    h, w = gray.shape
+    yield gray, 0, 0, 1, True
+    yield cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray), 0, 0, 1, True
+    yield cv2.addWeighted(gray, 1.8, cv2.GaussianBlur(gray, (0, 0), 2), -0.8, 0), 0, 0, 1, True
+    th, tw = h // 2, w // 2
+    for scale in (1, 2) if max(h, w) <= UPSCALE_BELOW else (1,):
+        for y in (0, th // 2, th):
+            for x in (0, tw // 2, tw):
+                tile = gray[y:y + th, x:x + tw]
+                yield (cv2.resize(tile, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1 else tile), x, y, scale, False
+
+
+def decode(jpeg: bytes) -> list[dict]:
+    """[{format, text, sid, box}] of the symbols in a photo; text is the plain content (FNC1 separators as GS),
+    sid the symbology identifier ("]d2" GS1 DataMatrix, "]C1" GS1-128, "]Q1" QR…), box fractions of the photo."""
+    zx = _reader()
+    if zx is None or not jpeg:
+        return []
+    import numpy as np
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(io.BytesIO(jpeg)) as im:
+            gray = np.asarray(ImageOps.exif_transpose(im).convert("L"))
+    except Exception:
+        return []
+    h, w = gray.shape
+    formats = zx.BarcodeFormat.NONE
+    for name in FORMATS:
+        formats |= getattr(zx.BarcodeFormat, name)
+    found = {}
+    for view, dx, dy, scale, whole in _views(gray):
+        for r in zx.read_barcodes(view, formats=formats, text_mode=zx.TextMode.Plain, try_downscale=whole):
+            if r.valid and r.text and r.text not in found:
+                found[r.text] = {"format": r.format.name, "text": r.text, "sid": r.symbology_identifier,
+                                 "box": _box(r.position, dx, dy, scale, w, h)}
+    return list(found.values())
