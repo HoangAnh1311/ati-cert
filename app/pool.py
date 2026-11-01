@@ -150,3 +150,97 @@ def vocabularies(groups: list[dict]) -> list[Vocab]:
     return vocabs, shared
 
 
+# ---------- what a photo shows ----------
+
+class Seen:
+    """The printed evidence of one photo: grams of its transcribed text, its code fields, SNs, words."""
+
+    def __init__(self, ai: dict, path: str = ""):
+        ai = ai or {}
+        self.paper = sequence.is_paper(ai) if ai else False
+        text = "\n".join(x for x in (ai.get("text") or "", ai.get("pointer_line") or "") if x)
+        self.grams = _grams(text)
+        self.has_text = bool(text.strip())
+        self.fields = {}
+        for field in ("ref", "lot"):
+            for piece in re.split(r"[;,/\s]+", ai.get(field) or ""):
+                c = _code(piece)
+                if len(c) >= 3:
+                    self.fields[c] = field.upper()
+        model = _code(ai.get("model"))
+        self.model = model if len(model) >= 4 else ""
+        self.model_printed = bool(self.model and (not self.has_text or self.model in self.grams or any(
+            self.model in g for g in self.grams if len(g) <= len(self.model) + 4)))
+        sns = [ai.get("sn") or "", *(ai.get("sn_list") or []), ai.get("dropped_sn") or ""]
+        self.sns = {_fold(_code(s)) for s in sns if len(_code(s)) >= 4}
+        self.sn_codes = {_code(s) for s in sns if len(_code(s)) >= 4}
+        self.words = _words(f"{ai.get('text') or ''}\n{ai.get('pointer_line') or ''}\n{ai.get('maker') or ''}")
+        top = str(ai.get("pointer_stt") or "").strip().split(".")[0].lstrip("0")
+        self.stt = top if self.paper and top.isdigit() else ""
+        self.codes = self.grams | set(self.fields) | ({self.model} if self.model_printed else set()) | self.sn_codes
+        tokens = {_code(t) for t in re.findall(r"[0-9A-Za-z]+(?:[-.][0-9A-Za-z]+)*", ai.get("text") or "")}
+        # the photo's own identifying codes, to tell whether it fits a run of another group's photos
+        self.own = {c for c in tokens | set(self.fields) | ({self.model} if self.model_printed else set()) | self.sn_codes
+                    if _is_code(c) and len(c) >= 5}
+        self.folder = folder_of(path)
+
+
+def folder_of(path: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", path or "") if p][:-1]
+    dirs = [p for p in parts if not UNIT_DIR.match(p)]
+    return "/".join(dirs)
+
+
+def _hits(seen: Seen, v: Vocab, learned: dict) -> list[tuple[int, str]]:
+    """(level, why) for every piece of `v`'s vocabulary the photo shows."""
+    out = []
+    for sn in seen.sns:
+        if sn in v.sns:
+            out.append((STRONG, v.sns[sn]))
+    for c in seen.codes:
+        if c in v.codes:
+            if c.isdigit() and len(c) < 5 and seen.fields.get(c) is None:
+                continue  # a bare 4-digit number on the text is too common to say anything alone
+            out.append((STRONG, v.codes[c]))
+        elif c in v.names:
+            out.append((MEDIUM, v.names[c]))
+    if not out:
+        for c in seen.grams:
+            if len(c) >= 6 and _is_code(c):
+                near = next((k for k in v.codes if len(k) >= 6 and (c.startswith(k) or k.startswith(c)) and abs(len(c) - len(k)) <= 3), None)
+                if near:
+                    out.append((STRONG, v.codes[near]))
+                    break
+    for c in seen.sn_codes | set(seen.fields) | ({seen.model} if seen.model_printed else set()):
+        if c in learned.get(v.gid, {}):
+            out.append((STRONG, f"mã {c} giống ảnh đã xếp vào {v.label}"))
+    words = seen.words & v.words
+    if len(words) >= TUNE["words_min"]:
+        out.append((MEDIUM, "chữ “" + ", ".join(sorted(words)[:4]) + "”"))
+    if TUNE["stt"] and seen.stt and seen.stt == v.stt:
+        out.append((MEDIUM, f"ảnh giấy yêu cầu chỉ STT {seen.stt}"))
+    return out
+
+
+def _folder_group(folder: str, vocabs: list[Vocab]) -> tuple[Optional[str], str]:
+    """The one group a subfolder name points at: its STT number, its model / codes, or two of its distinctive words."""
+    for name in reversed(folder.split("/")) if folder else []:
+        hits = set()
+        grams = _grams(name)
+        for v in vocabs:
+            if any(c in grams for c in (*v.codes, *v.names)) or len(_words(name) & v.words) >= 2:
+                hits.add(v.gid)
+        m = LEAD_NUM.match(name)
+        if not hits and m:
+            n = m.group(1).lstrip("0")
+            by_stt = {v.gid for v in vocabs if v.stt and v.stt == n}
+            if not any(v.stt for v in vocabs):
+                by_stt = {v.gid for v in vocabs if str(v.idx + 1) == n}
+            hits |= by_stt
+        if len(hits) == 1:
+            return hits.pop(), name
+        if hits:
+            return None, name
+    return None, ""
+
+
