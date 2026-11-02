@@ -261,3 +261,228 @@ def order(images: list[dict]) -> list[dict]:
     return sorted(images, key=lambda i: (i.get("pool_seq") or 0, i.get("created_at") or 0))
 
 
+# ---------- assignment ----------
+
+def _short(why: list[str]) -> str:
+    return "; ".join(dict.fromkeys(why))[:240]
+
+
+def assign(pool: list[dict], groups: list[dict], placed: list[dict] = (), fixed: dict = None) -> dict:
+    """{image_id: {"group", "src", "via", "low", "sugg"}} for the pool photos.
+    pool: the pool photos (image dicts, with ai / pool_path / pool_seq); placed: photos already in a group (group_id set),
+    their codes vouch for that group; fixed: {image_id: group id or SKIP} the user chose (or locked by a reviewed chip).
+    src: user | only | code | words | sheet | folder | seq | "" (tray)."""
+    fixed = dict(fixed or {})
+    gids = [g.get("id") for g in groups]
+    out = {}
+    if not groups:
+        return {i["id"]: _result("", "", [], False, []) for i in pool}
+    vocabs, shared = vocabularies(groups)
+    by_id = {v.gid: v for v in vocabs}
+    label = {v.gid: v.label for v in vocabs}
+    ordered = order(pool)
+    seen = {i["id"]: Seen(i.get("ai") if i.get("status") == "done" else None, i.get("pool_path") or "") for i in ordered}
+    done = {i["id"] for i in ordered if i.get("status") == "done" and i.get("ai")}
+    for i in ordered:
+        f = fixed.get(i["id"])
+        if f is not None and (f == SKIP or f in gids):
+            out[i["id"]] = _result(f, "user", ["bạn đã chọn"], False, [])
+    if len(groups) == 1:
+        for i in ordered:
+            out.setdefault(i["id"], _result(gids[0], "only", ["chứng thư chỉ có một thiết bị"], False, []) if i["id"] in done
+                           else _result("", "", [], False, []))
+        return out
+
+    learned = defaultdict(dict)
+    listed = {c: v.gid for v in vocabs for c in (*v.codes, *v.names)}
+    expected = {sn for v in vocabs for sn in v.sns}
+
+    def shared_device(s):
+        """The photo shows a code two groups list (a printer both have) and no expected SN of one group."""
+        return bool(s.codes & shared) and not (s.sns & expected)
+
+    def vouching():
+        """(photo, group) pairs whose codes may vouch for their group: photos placed in a group, photos the user put in one,
+        photos placed by a code. A photo that shows a code two groups list (a printer both groups have) vouches for nothing."""
+        pairs = [(p, p.get("group_id")) for p in placed] + [(i, out[i["id"]]["group"]) for i in ordered
+                                                          if i["id"] in out and out[i["id"]]["src"] in ("user", "code")]
+        for img, gid in pairs:
+            if gid in by_id and img.get("ai"):
+                s = seen.get(img.get("id")) or Seen(img["ai"])
+                if not shared_device(s):
+                    yield s, gid
+
+    def learn():
+        owner = defaultdict(set)
+        for s, gid in vouching():
+            for c in s.sn_codes | set(s.fields) | ({s.model} if s.model_printed else set()):
+                if _is_code(c) and len(c) >= 5 and c not in shared:
+                    owner[c].add(gid)
+        learned.clear()
+        for c, owners in owner.items():
+            gid = next(iter(owners))
+            if len(owners) == 1 and listed.get(c, gid) == gid:
+                learned[gid][c] = True
+
+    folders = {}
+    for i in ordered:
+        fo = seen[i["id"]].folder
+        if fo not in folders:
+            folders[fo] = _folder_group(fo, vocabs)
+
+    def evidence(iid):
+        s = seen[iid]
+        levels = {}
+        for v in vocabs:
+            hits = _hits(s, v, learned)
+            if hits:
+                levels[v.gid] = (max(h[0] for h in hits), [h[1] for h in hits])
+        return levels
+
+    state = {}  # iid -> ("S"|"M"|"X"|"", gid, why, sugg)
+    for _ in range(3 if TUNE["learn"] else 1):
+        if TUNE["learn"]:
+            learn()
+        changed = False
+        for i in ordered:
+            iid = i["id"]
+            if iid in out and out[iid]["src"] == "user":
+                continue
+            if iid not in done:
+                state[iid] = ("", None, [], [])
+                continue
+            lv = evidence(iid)
+            strong = [g for g, (l, _) in lv.items() if l == STRONG]
+            medium = [g for g, (l, _) in lv.items() if l == MEDIUM]
+            fg, fname = folders.get(seen[iid].folder, (None, ""))
+            if len(strong) == 1 and (not medium or TUNE["strong_beats_medium"]) and (not fg or fg == strong[0]):
+                st = ("S", strong[0], lv[strong[0]][1], [])
+            elif len(strong) > 1 or (strong and (medium and not TUNE["strong_beats_medium"] or fg and fg != strong[0])):
+                cand = strong + [g for g in medium if g not in strong] + ([fg] if fg and fg not in strong else [])
+                st = ("X", None, [], [(g, _short(lv[g][1]) if g in lv else f"thư mục “{fname}”") for g in cand])
+            elif len(medium) == 1 and (not fg or fg == medium[0]):
+                st = ("M", medium[0], lv[medium[0]][1], [])
+            elif medium:
+                cand = medium + ([fg] if fg and fg not in medium else [])
+                st = ("X", None, [], [(g, _short(lv[g][1]) if g in lv else f"thư mục “{fname}”") for g in cand])
+            elif fg:
+                st = ("F", fg, [f"thư mục “{fname}”"], [])
+            else:
+                st = ("P" if seen[iid].paper else "", None, [], [])
+            changed |= state.get(iid) != st
+            state[iid] = st
+            if st[0] == "S":
+                out[iid] = _result(st[1], "code", st[2], False, [])
+            elif iid in out:
+                del out[iid]
+        if not changed:
+            break
+
+    # what each group's photos show so far: a photo filled in by shooting order must show nothing of another group's
+    prof_codes, prof_words = defaultdict(set), defaultdict(set)
+    for v in vocabs:
+        prof_codes[v.gid] |= set(v.codes) | set(v.names) | set(v.sns) | set(learned.get(v.gid, {}))
+        prof_words[v.gid] |= v.words
+    for img, gid in [(p, p.get("group_id")) for p in placed] + [(i, out[i["id"]]["group"]) for i in ordered if i["id"] in out]:
+        if gid in by_id and img.get("ai"):
+            s = seen.get(img.get("id")) or Seen(img["ai"])
+            if not shared_device(s):
+                prof_codes[gid] |= s.own
+                prof_words[gid] |= s.words
+    for prof in (prof_codes, prof_words):
+        count = defaultdict(int)
+        for vals in prof.values():
+            for c in vals:
+                count[c] += 1
+        for gid in list(prof):
+            prof[gid] = {c for c in prof[gid] if count[c] == 1}
+
+    def fit(s):
+        """The photo against a group's photos: "match" (a code / two words of theirs), "conflict" (a code of another
+        group's), "foreign" (identifying codes none of theirs show: not filled in by shooting order alone)."""
+        def check(gid, codes, words):
+            if shared_device(s):
+                return ""
+            if s.own & (prof_codes[gid] | codes) or len(s.words & (prof_words[gid] | words)) >= 2:
+                return "match"
+            if any(s.own & prof_codes[g] for g in by_id if g != gid):
+                return "conflict"
+            return "foreign" if s.own else ""
+        return check
+
+    # the shooting routine (app.sequence.segment): a request-sheet photo pointing at a group opens its segment; printed
+    # evidence on the labels decides against the pen; the AI's group pick only weighs in last
+    rows = [{**r, "key": f"{g['id']}{SEP}{r['key']}"} for g in groups for r in vision.labeled_rows(g.get("item") or {})]
+    names = defaultdict(set)
+    for r in rows:
+        names[_fold_name(r["ten"])].add(r["key"].split(SEP)[0])
+    steps, kept = [], {}
+    for i in ordered:
+        iid, s = i["id"], seen[i["id"]]
+        if iid in out and out[iid]["group"] == SKIP:
+            continue
+        ai = i.get("ai") or {}
+        st = state.get(iid) or ("", None, [], [])
+        step = sequence.Step(iid, sequence.taken(i), s.folder)
+        steps.append(step)
+        if iid in out and out[iid]["src"] == "user":
+            step.own, step.level = out[iid]["group"], sequence.USER
+            continue
+        if iid not in done:
+            continue
+        sheet, line = sequence.sheet_row(ai, rows) if not s.paper else (False, "")
+        if s.paper or sheet:
+            pointer = str(ai.get("pointer") or "")
+            ptr = pointer.split(SEP)[0] if pointer.split(SEP)[0] in by_id else ""
+            printed = st[1] if st[0] in ("S", "M") else ""
+            step.ptr = ptr or printed or line.split(SEP)[0]
+            step.weak = bool(ptr and printed and ptr != printed) or not (ptr or printed)
+            step.line = pointer if ptr else line
+            step.marker = bool(step.ptr)
+            continue
+        step.codes, step.words, step.serial, step.fit = set(s.own), set(s.words), bool(s.sns), fit(s)
+        kind = str(ai.get("kind") or "")
+        pick = kind.split(SEP)[0] if SEP in kind else ""
+        row = next((r for r in rows if r["key"] == kind), None)
+        step.ai = pick if pick in by_id and row and len(names[_fold_name(row["ten"])]) == 1 else ""
+        if st[0] in ("S", "M", "F"):
+            step.own, step.why = st[1], _short(st[2])
+            step.level = sequence.PRINTED if st[0] == "S" else sequence.WORDS
+            kept[iid] = {"S": "code", "M": "words", "F": "folder"}[st[0]]
+        elif st[0] == "X":
+            kept[iid] = st
+        elif step.ai:
+            step.own, step.level, step.why = step.ai, sequence.AI, "AI đoán (chưa có bằng chứng in trên tem)"
+    placed_by = sequence.segment(steps, lambda g: label.get(g, g))
+    for step in steps:
+        iid, p = step.id, placed_by.get(step.id) or sequence.placement()
+        if iid in out and out[iid]["src"] == "user":
+            continue
+        k = kept.get(iid)
+        if isinstance(k, tuple):
+            out[iid] = _result("", "", [], False, k[3])
+        elif p["target"]:
+            src = k if k and step.own == p["target"] else {"tem": "code", "words": "words", "sheet": "sheet"}.get(p["src"], "seq")
+            out[iid] = _result(p["target"], src, [p["why"]], p["conf"] < 0.75 or src in ("seq", "words"), p["sugg"])
+        else:
+            out[iid] = _result("", "", [p["why"]] if p["why"] else [], False, p["sugg"])
+    for i in ordered:
+        out.setdefault(i["id"], _result("", "", [], False, []))
+        r = out[i["id"]]
+        if not r["group"]:
+            ai_group = ((i.get("ai") or {}).get("kind") or "").split(SEP)[0]
+            if ai_group in by_id and ai_group not in [s["group"] for s in r["sugg"]]:
+                r["sugg"].append({"group": ai_group, "why": "AI đoán (chưa có bằng chứng in trên tem)"})
+            r["sugg"] = r["sugg"][:3]
+    return out
+
+
+def _fold_name(name: str) -> str:
+    return " ".join(sorted(vision.name_words(name)))
+
+
+def _result(group, src, via, low, sugg) -> dict:
+    return {"group": group or "", "src": src, "via": _short(via) if via else "", "low": bool(low),
+            "sugg": [s if isinstance(s, dict) else {"group": s[0], "why": s[1]} for s in sugg]}
+
+
