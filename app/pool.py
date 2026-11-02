@@ -244,3 +244,20 @@ def _folder_group(folder: str, vocabs: list[Vocab]) -> tuple[Optional[str], str]
     return None, ""
 
 
+# ---------- order ----------
+
+def _nat(name: str) -> list:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name or "")]
+
+
+def order(images: list[dict]) -> list[dict]:
+    """Capture order: EXIF time when every photo has one, else the camera's file counter, else the order the files were
+    picked in (pool_seq: drop time + position in the naturally sorted folder listing), else upload order."""
+    if images and all(i.get("taken_src") == "exif" and i.get("taken_at") for i in images):
+        return sorted(images, key=lambda i: (i["taken_at"], _nat(i.get("filename"))))
+    if images and all(sequence.CAMERA_NAME.match(i.get("filename") or "") for i in images) and \
+            len({folder_of(i.get("pool_path") or "") for i in images}) == 1:
+        return sorted(images, key=lambda i: _nat(i.get("filename")))
+    return sorted(images, key=lambda i: (i.get("pool_seq") or 0, i.get("created_at") or 0))
+
+
