@@ -486,3 +486,36 @@ def _result(group, src, via, low, sugg) -> dict:
             "sugg": [s if isinstance(s, dict) else {"group": s[0], "why": s[1]} for s in sugg]}
 
 
+# ---------- vision prompt for a pool photo ----------
+
+def prompt_rows(groups: list[dict]) -> list[dict]:
+    """The candidate rows of every group, keyed "<group id>/<row key>" (mains first, then labelled accessories, capped)."""
+    mains, labelled, rest = [], [], []
+    for n, g in enumerate(groups):
+        item = g.get("item")
+        if not item:
+            continue
+        for r in vision.labeled_rows(item):
+            row = {**r, "key": f"{g['id']}{SEP}{r['key']}"}
+            if r["key"] == "main":
+                row["ten"] = f"Máy chính của {group_label(n)}: {item.get('ten_hang') or ''}".strip()
+                mains.append(row)
+            elif r["model"]:
+                labelled.append(row)
+            else:
+                rest.append(row)
+    return (mains + labelled + rest)[:MAX_ROWS]
+
+
+def vision_context(data: dict, row) -> tuple[dict, Optional[list], str]:
+    """(item, rows, for_group) to read a pool photo with: the group the user put it in, else every group's rows."""
+    groups = data.get("groups") or []
+    info = _info(row)
+    chosen = next((g for g in groups if g.get("id") == info.get("user") and g.get("item")), None)
+    if chosen:
+        return chosen["item"], None, chosen["id"]
+    merged = {"ten_hang": "chưa rõ – một trong các thiết bị trong danh sách dưới đây", "model": "",
+              "phu_kien": [g["item"] for g in groups if g.get("item")] + [a for g in groups if g.get("item") for a in g["item"].get("phu_kien") or []]}
+    return merged, prompt_rows(groups), ""
+
+
