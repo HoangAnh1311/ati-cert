@@ -519,3 +519,144 @@ def vision_context(data: dict, row) -> tuple[dict, Optional[list], str]:
     return merged, prompt_rows(groups), ""
 
 
+# ---------- database glue ----------
+
+def _info(row) -> dict:
+    try:
+        return json.loads(row["pool_info"] or "{}")
+    except (KeyError, IndexError, TypeError, ValueError):
+        return {}
+
+
+def effective(row, ai: Optional[dict]) -> tuple[str, Optional[dict], Optional[dict]]:
+    """(group_id, ai, pool) as the API shows a row: a pool photo appears in its assigned group ('' = tray), its AI row
+    pick remapped to that group's row keys; pool = what the client shows about the assignment."""
+    try:
+        raw_group = row["group_id"]
+        pool_group = row["pool_group"]
+    except (KeyError, IndexError):
+        return row["group_id"], ai, None
+    if raw_group:
+        return raw_group, ai, None
+    info = _info(row)
+    group = pool_group if pool_group and pool_group != SKIP else ""
+    if ai:
+        ai = dict(ai)
+        for field, empty in (("kind", "other"), ("pointer", "")):
+            value = ai.get(field) or ""
+            if SEP in value:
+                g, key = value.split(SEP, 1)
+                ai[f"{field}_pool"] = value
+                ai[field] = key if g == group else empty
+            elif ai.get("for_group") and ai["for_group"] != group and value not in ("", "none", "other"):
+                ai[field] = empty
+    pool = {"src": info.get("src", ""), "via": info.get("via", ""), "low": bool(info.get("low")), "sugg": info.get("sugg") or [],
+            "user": info.get("user"), "skip": pool_group == SKIP, "path": row["pool_path"] or ""}
+    return group, ai, pool
+
+
+_clean: dict = {}
+_refreshing = threading.Lock()
+
+
+def refresh(cert_id: str, force: bool = False) -> int:
+    """Re-assign the cert's pool photos when anything changed since the last pass (photos, AI results, groups, chips);
+    writes only rows whose assignment changed. Returns the number of rows updated."""
+    with _refreshing:
+        return _refresh(cert_id, force)
+
+
+def _refresh(cert_id: str, force: bool) -> int:
+    sig_row = db.query_one("SELECT COUNT(*) AS n, MAX(updated_at) AS t, SUM(group_id='') AS p FROM images WHERE cert_id=?", (cert_id,))
+    cert = db.query_one("SELECT data, updated_at FROM certificates WHERE id=?", (cert_id,))
+    if not cert or not sig_row["p"]:
+        return 0
+    sig = (sig_row["n"], sig_row["t"], cert["updated_at"])
+    if not force and _clean.get(cert_id) == sig:
+        return 0
+    data = json.loads(cert["data"])
+    groups = [g for g in data.get("groups") or [] if g.get("id")]
+    gids = {g["id"] for g in groups}
+    rows = db.query("SELECT * FROM images WHERE cert_id=? AND purged=0", (cert_id,))
+    pool_rows = [r for r in rows if not r["group_id"]]
+    placed = [db.image_to_dict(r) for r in rows if r["group_id"] and r["status"] == "done"]
+    imgs = []
+    fixed = {}
+    locked = _locked(data)
+    for r in pool_rows:
+        d = db.image_to_dict(r)
+        d["ai"] = json.loads(r["ai"]) if r["ai"] else None
+        d["pool_path"], d["pool_seq"] = r["pool_path"], r["pool_seq"]
+        info = _info(r)
+        if info.get("user") is not None and (info["user"] == SKIP or info["user"] in gids):
+            fixed[r["id"]] = info["user"]
+        elif r["pool_group"] in gids and r["id"] in locked.get(r["pool_group"], ()):
+            fixed[r["id"]] = r["pool_group"]
+        imgs.append(d)
+    result = assign(imgs, groups, placed, fixed)
+    n = 0
+    for r in pool_rows:
+        res = result.get(r["id"]) or _result("", "", [], False, [])
+        info = _info(r)
+        user = info.get("user") if info.get("user") is not None and (info["user"] == SKIP or info["user"] in gids) else None
+        new = {"src": res["src"] if user is None else "user", "via": res["via"], "low": res["low"], "sugg": res["sugg"]}
+        if user is not None:
+            new["user"] = user
+        if r["id"] in fixed and user is None:
+            new.update(src=info.get("src") or "code", via=info.get("via") or "", low=False, locked=True)
+        group = res["group"]
+        if r["pool_group"] != group or info != new:
+            db.execute("UPDATE images SET pool_group=?, pool_info=? WHERE id=?", (group, json.dumps(new, ensure_ascii=False), r["id"]))
+            n += 1
+    after = db.query_one("SELECT COUNT(*) AS n, MAX(updated_at) AS t FROM images WHERE cert_id=?", (cert_id,))
+    _clean[cert_id] = (after["n"], after["t"], cert["updated_at"])
+    return n
+
+
+def _locked(data: dict) -> dict:
+    """{group id: image ids} of chips the reviewer confirmed, moved or edited: their photos stay where they are."""
+    chips = data.get("chips") or {}
+    out = defaultdict(set)
+    for g in data.get("groups") or []:
+        ids = [cid for cols in (g.get("cells") or {}).values() for col in cols for cid in col] + list(g.get("tray") or [])
+        for cid in ids:
+            c = chips.get(cid) or {}
+            if c.get("src") != "ai" or c.get("userConfirmed") or c.get("userMoved"):
+                out[g.get("id")].update(c.get("images") or [])
+    return out
+
+
+def set_user(cert_id: str, ids: list[str], group: Optional[str]) -> int:
+    """The user's choice for pool photos: a group id, SKIP, or None to let the assigner decide again."""
+    rows = db.query(f"SELECT * FROM images WHERE cert_id=? AND group_id='' AND id IN ({','.join('?' * len(ids))})", (cert_id, *ids))
+    for r in rows:
+        info = _info(r)
+        if group is None:
+            info.pop("user", None)
+            info["src"] = ""
+        else:
+            info.update(user=group, src="user", via="bạn đã chọn", low=False)
+        db.execute("UPDATE images SET pool_group=?, pool_info=? WHERE id=?",
+                   (group if group is not None else r["pool_group"], json.dumps(info, ensure_ascii=False), r["id"]))
+    refresh(cert_id, force=True)
+    return len(rows)
+
+
+def tray_count(cert_id: str) -> int:
+    refresh(cert_id)
+    row = db.query_one("SELECT COUNT(*) AS n FROM images WHERE cert_id=? AND group_id='' AND purged=0 AND (pool_group IS NULL OR pool_group='')",
+                       (cert_id,))
+    return row["n"] if row else 0
+
+
+def warn(cert_id: str, preview: dict) -> dict:
+    n = tray_count(cert_id)
+    if n:
+        text = f"Còn {n} ảnh chưa xếp vào thiết bị (khay “Chưa xếp thiết bị” ở bước 2) – các ảnh này không được đưa vào chứng thư."
+        preview.setdefault("general", []).append(text)
+    return preview
+
+
+def stamp() -> float:
+    """pool_seq of a drop: its time, so later drops sort after earlier ones."""
+    return time.time()
