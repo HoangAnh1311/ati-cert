@@ -202,3 +202,143 @@ def detect(data: bytes) -> dict:
     return {"kind": "draft" if draft else "request", "signals": signals}
 
 
+# ---------- labels ----------
+
+LABEL_LINE = re.compile(r"^\s*([^:：]{1,80}?)\s*[:：]\s*(.*)$")
+QUALIFIER = re.compile(r"(?i)\(?\s*máy\s+ch[íi]nh\s*\)?")
+FIELD_RULES = [
+    ("chu_so_huu", r"(?:hãng\s*,?\s*(?:nước\s*)?)?chủ\s*s[ởỡ]\s*hữu|hãng,?\s*nước\s*chủ\s*s[ởỡ]\s*hữu"),
+    ("maker", r"hãng(?:\s*sản\s*xuất|\s*sx)?(?:\s*/\s*cơ\s*sở\s*sản\s*xuất)?|nhà\s*sản\s*xuất|cơ\s*sở\s*sản\s*xuất|manufacturer"),
+    ("country", r"nước\s*sản\s*xuất|nước\s*sx|xuất\s*xứ|nước|origin"),
+    ("year", r"năm\s*(?:sản\s*xuất|sx)"),
+    ("sn", r"(?:số\s*)?(?:s\s*/\s*n|sn|serial(?:\s*number)?|seri(?:al)?|số\s*seri(?:al)?)"),
+    ("lot", r"(?:số\s*)?lot(?:\s*no\.?)?|số\s*lô"),
+    ("ref", r"(?:mã\s*)?ref(?:\s*no\.?)?|cat\.?\s*no\.?|mã\s*hàng|part\s*no\.?"),
+    ("product_code", r"mã\s*sản\s*phẩm"),
+    ("model", r"model(?:\s*/\s*ký\s*mã\s*hiệu)?|chủng\s*loại|kiểu"),
+    ("ky_ma_hieu", r"ký\s*mã\s*hiệu|mã\s*hiệu|ký\s*hiệu"),
+    ("nhan_hieu", r"nhãn\s*hiệu|thương\s*hiệu|tên\s*thương\s*mại"),
+]
+FIELD_RULES = [(f, re.compile(rf"(?i)^(?:{p})$")) for f, p in FIELD_RULES]
+APPENDIX_NOTE = re.compile(r"(?i)\bph[ụu]c?\s*l[ụu]c\b")
+HEADER_LINE = re.compile(r"(?i)^(?:(?:[\w\s,]{0,30}\s)?bao\s+gồm\s*:?|(?:[\w\s,]{0,30}\s)?(?:kèm\s+theo|gồm)\s*:|\W*cấu\s+hình[\w\s,]{0,40}:)\s*$")
+# a part of the main unit: built in / integrated, or the "Main unit" line itself; it carries no label of its own
+INTEGRATED = re.compile(r"(?i)\btích\s*hợp\b|\b(?:gắn|lắp)\s+(?:liền|sẵn|cố\s+định)\b|(?<!kèm\s)\b(?:trên|theo|liền|vào)\s+(?:chính\s+máy|máy\s+chính|thân\s+máy)\b|\bbuilt[\s-]*in\b|\bintegrated\b")
+MAIN_BODY = re.compile(r"(?i)^\W*(?:máy\s+chính|thân\s+máy|thiết\s+bị\s+chính|bộ\s+máy\s+chính|thân\s+chính|main\s+(?:unit|body))\W*$")
+
+
+def label_field(label: str) -> Optional[str]:
+    key = re.sub(r"\s+", " ", QUALIFIER.sub(" ", nfc(label).lower())).strip(" :.-")
+    for field, rule in FIELD_RULES:
+        if rule.match(key):
+            return field
+    return None
+
+
+def _split_line(line: str):
+    m = LABEL_LINE.match(line)
+    if not m:
+        return None
+    field = label_field(m.group(1))
+    if not field:
+        return None
+    return field, m.group(1).strip(), m.group(2).strip().lstrip(":：").strip()
+
+
+def _sns(value: str) -> list[str]:
+    return [s for s in (t.strip(" .") for t in re.split(r"[;,\n]|\s+/\s+", value or "")) if s]
+
+
+def _qty(text: str) -> tuple[float, str]:
+    m = re.match(r"^\s*0*(\d+(?:[.,]\d+)?)\s*(.*?)\s*\.?\s*$", nfc(text))
+    if not m:
+        return 0.0, nfc(text).strip()
+    return float(m.group(1).replace(",", ".")), m.group(2).strip()
+
+
+def _num(x: float):
+    x = round(float(x), 9)
+    return int(x) if x.is_integer() else x
+
+
+# docgen's default line labels, in print order; a row printed with exactly these (in this order) needs no custom "muc"
+MAIN_DEFAULT = [(e["f"], e["label"]) for e in docgen._with_codes(docgen.MAIN_MUC)]
+ACC_DEFAULT = [(e["f"], e["label"]) for e in docgen._with_codes(docgen.ACC_MUC)]
+
+
+def _is_default(seen: list, default: list) -> bool:
+    pos = 0
+    for field, label in seen:
+        while pos < len(default) and default[pos][0] != field:
+            pos += 1
+        if pos == len(default) or nfc(default[pos][1]).lower() != nfc(label).lower():
+            return False
+        pos += 1
+    return True
+
+
+def _read_fields(lines: list[str], main: bool) -> dict:
+    """Label lines of one result cell (after the name / description lines) -> fields, the label order (for "muc"),
+    unlabelled extra lines and the trailing "Included equipment:" header."""
+    out = {"fields": {}, "order": [], "extra": [], "header": "", "pairs": [], "at": {}, "multi": set()}
+    lines = list(lines)
+    if lines and HEADER_LINE.match(lines[-1]):
+        out["header"] = lines.pop()
+    for line in lines:
+        hit = _split_line(line)
+        if not hit:
+            out["order"].append(("", line))
+            out["extra"].append(line)
+            continue
+        field, label, value = hit
+        if field in out["fields"] and field in ("lot", "sn"):
+            out["fields"][field] += "; " + value
+            out["multi"].add(field)
+            continue
+        out["at"].setdefault(field, line)
+        if field in out["fields"]:
+            out["order"].append(("", line))
+            out["extra"].append(line)
+            continue
+        out["fields"][field] = value
+        out["order"].append((field, label))
+    f = out["fields"]
+    if "product_code" in f:
+        # "Product code" is docgen's label for the model; next to a separate model / type line it is the product code (REF)
+        target = "model" if not ("model" in f or "ky_ma_hieu" in f) else "ref" if "ref" not in f else None
+        value = f.pop("product_code")
+        out["order"] = [(target or "", lab if target else f"{lab}: {value}") if fld == "product_code" else (fld, lab) for fld, lab in out["order"]]
+        line = out["at"].pop("product_code", None)
+        if target:
+            f[target] = value
+            out["at"][target] = line
+        else:
+            out["extra"].append(value)
+    return out
+
+
+def _title_split(text: str) -> tuple[str, str]:
+    """"Power supply (Supplied with the main unit)" -> ("Power supply", "Supplied with the main unit")."""
+    m = re.match(r"^(.*\S)\s*\(\s*([^()]*?)\s*\)\s*$", text)
+    if m and m.group(1).strip(" -+–"):
+        return m.group(1), m.group(2)
+    return text, ""
+
+
+def _spec(order: list, fields: dict, default: list, printed: set) -> Optional[list]:
+    """Custom "muc" when the draft's labels / order differ from docgen's defaults; lines docgen would not print from a field
+    (product code next to a model, a second LOT…) become fixed text lines."""
+    muc = []
+    for field, label in order:
+        if not field:
+            muc.append({"value": label})
+        elif field in printed:
+            muc.append({"f": field, "label": label})
+        else:
+            muc.append({"value": f"{label}: {fields[field]}"})
+    seen = [(f, lab) for f, lab in order if f]
+    if all(e.get("f") for e in muc) and _is_default(seen, default):
+        return None
+    return muc
+
+
