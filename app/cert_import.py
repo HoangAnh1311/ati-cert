@@ -789,3 +789,71 @@ def _main_value(group: dict, key: str) -> str:
     return nfc(item.get(key)).strip()
 
 
+def _codes_of(item: dict) -> set:
+    out = set()
+    for part in [item, *(item.get("phu_kien") or [])]:
+        for f in ("model", "ref", "ky_ma_hieu"):
+            for v in re.split(r"[;,]", nfc(part.get(f))):
+                if len(_code_key(v)) >= 3:
+                    out.add(_code_key(v))
+    return out
+
+
+def _group_score(a: dict, b: dict) -> float:
+    ia, ib = a.get("item") or {}, b.get("item") or {}
+    main = 0.0
+    for f in ("model", "ky_ma_hieu", "ref"):
+        for g in ("model", "ky_ma_hieu", "ref"):
+            if ia.get(f) and ib.get(g) and _code_key(ia[f]) == _code_key(ib[g]):
+                main = 1.0
+    ca, cb = _codes_of(ia), _codes_of(ib)
+    codes = len(ca & cb) / len(ca | cb) if ca and cb else 0.0
+    return 2 * main + codes + _similar(ia.get("ten_hang"), ib.get("ten_hang")) + 0.2 * (to_number(a.get("units")) == to_number(b.get("units")))
+
+
+def _acc_score(a: dict, b: dict) -> float:
+    name = _near(_acc_value(a, "ten", 1), _acc_value(b, "ten", 1))
+    bare = _near((a.get("ten") or "").lstrip("-+– "), (b.get("ten") or "").lstrip("-+– "))
+    code = any(a.get(f) and b.get(g) and _code_key(a[f]) == _code_key(b[g]) for f in ("model", "ref", "ky_ma_hieu") for g in ("model", "ref", "ky_ma_hieu"))
+    return max(name, bare) + (1.0 if code else 0.0)
+
+
+def _align(xs: list, ys: list, score, threshold: float) -> list[tuple[Optional[int], Optional[int]]]:
+    """Order-keeping alignment (Needleman-Wunsch, gaps free) of two lists by a similarity score."""
+    n, m = len(xs), len(ys)
+    s = [[score(x, y) for y in ys] for x in xs]
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            take = best[i + 1][j + 1] + s[i][j] if s[i][j] >= threshold else -1
+            best[i][j] = max(take, best[i + 1][j], best[i][j + 1])
+    out, i, j = [], 0, 0
+    while i < n and j < m:
+        if s[i][j] >= threshold and best[i][j] == best[i + 1][j + 1] + s[i][j]:
+            out.append((i, j))
+            i, j = i + 1, j + 1
+        elif best[i][j] == best[i + 1][j]:
+            out.append((i, None))
+            i += 1
+        else:
+            out.append((None, j))
+            j += 1
+    out += [(k, None) for k in range(i, n)] + [(None, k) for k in range(j, m)]
+    return out
+
+
+def _match_groups(req: list, draft: list) -> list[tuple[Optional[int], Optional[int]]]:
+    """Request ↔ draft devices by content (order may differ between the files)."""
+    cand = sorted(((_group_score(r, d), i, j) for i, r in enumerate(req) for j, d in enumerate(draft)), reverse=True)
+    used_r, used_d, pairs = set(), set(), []
+    for sc, i, j in cand:
+        if sc < 0.5 or i in used_r or j in used_d:
+            continue
+        used_r.add(i)
+        used_d.add(j)
+        pairs.append((i, j))
+    pairs += [(None, j) for j in range(len(draft)) if j not in used_d]
+    pairs += [(i, None) for i in range(len(req)) if i not in used_r]
+    return sorted(pairs, key=lambda p: (p[1] if p[1] is not None else 1e9, p[0] if p[0] is not None else 0))
+
+
