@@ -699,3 +699,93 @@ def _code_key(text) -> str:
     return re.sub(r"[^0-9A-Z]", "", fold(text).upper())
 
 
+def _look(text) -> str:
+    return _code_key(text).translate(LOOKALIKE)
+
+
+COUNTRY_ALIASES = {"my": "hoa ky", "usa": "hoa ky", "us": "hoa ky", "hoa ky": "hoa ky", "nhat": "nhat ban", "han": "han quoc",
+                   "korea": "han quoc", "south korea": "han quoc", "uk": "anh", "england": "anh", "trung hoa": "trung quoc"}
+
+
+def _country(text) -> str:
+    parts = [p for p in re.split(r"[/;,]|\bhoặc\b", nfc(text)) if p.strip()]
+    keys = []
+    for p in parts:
+        key = fold(vision._normalize_country(p.strip()))
+        keys.append(COUNTRY_ALIASES.get(key, key))
+    return "/".join(sorted(keys))
+
+
+def to_number(value) -> Optional[float]:
+    """'01' -> 1, '1,25' -> 1.25, 2 -> 2.0; None when it is no number."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.match(r"^\s*0*(\d+(?:[.,]\d+)?)", nfc(value))
+    return float(m.group(1).replace(",", ".")) if m else None
+
+
+def same_value(field: str, a, b, strict: bool = False) -> Optional[str]:
+    """None when equal after normalisation, else "wrong" or (strict, codes only) "lookalike"."""
+    if field in ("qty", "units"):
+        x, y = to_number(a), to_number(b)
+        return None if x is not None and y is not None and abs(x - y) < 1e-6 else "wrong"
+    if field in ("model", "ref", "ky_ma_hieu", "lot", "code"):
+        ka, kb = _code_key(a), _code_key(b)
+        if ka == kb:
+            return None
+        sa, sb = {_code_key(v) for v in re.split(r"[;,]", nfc(a))}, {_code_key(v) for v in re.split(r"[;,]", nfc(b))}
+        if sa - {""} == sb - {""}:
+            return None
+        if _look(a) == _look(b):
+            return "lookalike" if strict else None
+        return "wrong"
+    if field in ("maker", "chu_so_huu"):
+        if fold(a) == fold(b) or docgen._same(a, b, "maker"):
+            return None
+        sa, sb = docgen.short_brand(a), docgen.short_brand(b)
+        if sa and fold(sa) == fold(sb):
+            return None
+        if field == "chu_so_huu" and fold(docgen._owner(a)) == fold(docgen._owner(b)):
+            return None
+        return "wrong"
+    if field == "country":
+        return None if _country(a) == _country(b) else "wrong"
+    if field == "don_vi":
+        return None if fold(a) == fold(b) else "wrong"
+    if field == "name":
+        fa, fb = fold(a), fold(b)
+        return None if fa == fb or fa.replace(" ", "") == fb.replace(" ", "") else "wrong"
+    return None if fold(a) == fold(b) else "wrong"
+
+
+MAIN_FIELDS = [("ten_hang", "name", "Tên hàng"), ("model", "model", "Model / chủng loại"), ("ky_ma_hieu", "ky_ma_hieu", "Ký mã hiệu"),
+               ("ref", "ref", "REF / mã sản phẩm"), ("lot", "lot", "LOT"), ("hang_sx", "maker", "Hãng sản xuất"),
+               ("chu_so_huu", "chu_so_huu", "Chủ sở hữu"), ("nuoc_sx", "country", "Nước sản xuất"), ("units", "units", "Số lượng"),
+               ("don_vi", "don_vi", "Đơn vị tính")]
+ACC_FIELDS = [("ten", "name", "Tên"), ("qty", "qty", "Số lượng"), ("don_vi", "don_vi", "Đơn vị tính"), ("model", "model", "Model"),
+              ("ky_ma_hieu", "ky_ma_hieu", "Ký mã hiệu"), ("ref", "ref", "REF"), ("lot", "lot", "LOT"), ("hang", "maker", "Hãng"),
+              ("nuoc", "country", "Nước sản xuất"), ("level", "level", "Cấp (mục con)")]
+
+
+def _acc_value(acc: dict, key: str, units) -> str:
+    if key == "qty":
+        total = (to_number(units) or 0) * (to_number(acc.get("sl_moi_may")) or 0)
+        return f"{_num(total)}"
+    if key == "level":
+        return str(_level(acc.get("ten") or ""))
+    if key == "ten":
+        name = (acc.get("ten") or "").lstrip("-+–• ").strip()
+        return f"{name} ({acc['ghi_chu']})" if (acc.get("ghi_chu") or "").strip() else name
+    value = acc.get(key)
+    if not value:
+        value = (acc.get("_doc") or {}).get(key, "")
+    return nfc(value).strip()
+
+
+def _main_value(group: dict, key: str) -> str:
+    item = group.get("item") or {}
+    if key == "units":
+        return f"{_num(to_number(group.get('units')) or 0)}"
+    return nfc(item.get(key)).strip()
+
+
