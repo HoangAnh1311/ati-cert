@@ -342,3 +342,172 @@ def _spec(order: list, fields: dict, default: list, printed: set) -> Optional[li
     return muc
 
 
+def _main_item(cell: list[tuple[str, bool]], qty: tuple[float, str]) -> tuple[dict, dict, list]:
+    texts = [t for t, _ in cell]
+    name = texts[0] if texts else ""
+    rest = texts[1:]
+    mo_ta = ""
+    if rest and re.fullmatch(r"\(.*\)", rest[0]):
+        mo_ta = rest.pop(0)[1:-1].strip()
+    r = _read_fields(rest, True)
+    f = r["fields"]
+    sn_value = f.get("sn", "")
+    appendix = bool(APPENDIX_NOTE.search(sn_value))
+    item = {
+        "key": f.get("model") or name,
+        "ten_hang": name,
+        "mo_ta": mo_ta,
+        "model": f.get("model", ""),
+        "ky_ma_hieu": f.get("ky_ma_hieu", ""),
+        "ref": f.get("ref", ""),
+        "lot": f.get("lot", ""),
+        "sn_doc": [] if appendix else _sns(sn_value),
+        "nam_sx": f.get("year", ""),
+        "nhan_hieu": f.get("nhan_hieu", ""),
+        "hang_sx": f.get("maker", ""),
+        "chu_so_huu": f.get("chu_so_huu", ""),
+        "nuoc_sx": f.get("country", ""),
+        "don_vi": qty[1] or "cái",
+        "nhan_dien": "",
+        "phu_kien": [],
+    }
+    printed = {"model", "ref", "lot", "sn", "year", "maker", "chu_so_huu", "country", "nhan_hieu"}
+    if not item["model"]:
+        printed.add("ky_ma_hieu")
+    elif item["ky_ma_hieu"]:
+        item["ky_ma_hieu"] = ""
+    muc = _spec(r["order"], f, MAIN_DEFAULT, printed)
+    if muc:
+        item["muc"] = muc
+    if r["header"] and r["header"] != "Cung cấp bao gồm:":
+        item["tieu_de_pk"] = r["header"]
+    return item, {"phu_luc": appendix, "header": r["header"], "at": r["at"], "multi": r["multi"], "lines": texts}, r["extra"]
+
+
+def _acc_item(cell: list[tuple[str, bool]], total: float, unit: str, units: int, index: int) -> tuple[dict, dict]:
+    texts = [t for t, _ in cell]
+    ten, ghi_chu = _title_split(texts[0] if texts else "")
+    rest = texts[1:]
+    dong_them = []
+    while rest and not _split_line(rest[0]) and not HEADER_LINE.match(rest[0]):
+        dong_them.append(rest.pop(0))
+    r = _read_fields(rest, False)
+    f = r["fields"]
+    sn_value = f.get("sn", "")
+    appendix = bool(APPENDIX_NOTE.search(sn_value))
+    integrated = not sn_value and bool(INTEGRATED.search(texts[0] if texts else "") or MAIN_BODY.match(ten))
+    # an SN line, even left blank for the photos to fill, means the row has its own label
+    co_tem = "sn" in f and not integrated
+    acc = {
+        "key": f"a{index}",
+        "ten": ten,
+        "ghi_chu": ghi_chu,
+        "sl_moi_may": _num(total / units) if units else _num(total),
+        "don_vi": unit,
+        "co_tem": co_tem,
+        "cong_thuc": "",
+        "ky_ma_hieu": f.get("ky_ma_hieu", ""),
+        "ref": f.get("ref", ""),
+        "lot": f.get("lot", ""),
+        "sn_doc": [] if appendix else _sns(sn_value),
+        "tem_src": "draft",
+        "model": f.get("model", ""),
+        "hang": f.get("maker", ""),
+        "nuoc": f.get("country", ""),
+        "nam": f.get("year", ""),
+    }
+    if f.get("chu_so_huu"):
+        acc["chu_so_huu"] = f["chu_so_huu"]
+    if integrated:
+        acc["tich_hop"] = True
+    if dong_them:
+        acc["dong_them"] = dong_them
+    if co_tem:
+        acc.update({"truong": list(docgen.FIELD_ORDER), "nhan_dien": ""})
+    printed = {"model", "ref", "lot", "sn", "year", "maker", "country", "chu_so_huu"}
+    if not acc["model"]:
+        printed.add("ky_ma_hieu")
+    elif acc["ky_ma_hieu"]:
+        acc["ky_ma_hieu"] = ""
+    muc = _spec(r["order"], f, ACC_DEFAULT, printed)
+    if muc:
+        acc["muc"] = muc
+    if r["header"]:
+        acc["tieu_de_pk"] = r["header"]
+    return acc, {"phu_luc": appendix, "header": r["header"], "at": r["at"], "multi": r["multi"], "lines": texts}
+
+
+def _level(name: str) -> int:
+    name = name.lstrip()
+    return 3 if name.startswith("+") else 2 if name.startswith(("-", "–")) else 1
+
+
+def _norm_stt(text: str) -> str:
+    text = (text or "").strip().rstrip(".)")
+    return re.sub(r"^0+(?=\d)", "", text) if re.fullmatch(r"\d+", text) else text
+
+
+def _general_rows(rows) -> dict:
+    out = {}
+    names = {"don_vi": r"đơn\s+vị\s+yêu\s+cầu", "ten_hang": r"tên\s+hàng", "so_luong": r"số\s+lượng", "noi_dung": r"nội\s+dung\s+yêu\s+cầu",
+             "dia_diem": r"địa\s+điểm\s+giám\s+định", "thoi_gian": r"thời\s+gian\s+giám\s+định"}
+    for row in rows:
+        texts = [_text(c) for c in row]
+        if len(texts) < 2:
+            continue
+        label = " ".join(t for t in texts[:-1] if t.strip(" :")).strip()
+        for key, pattern in names.items():
+            if key not in out and re.match(rf"(?i)\W*{pattern}", label):
+                out[key] = texts[-1].strip()
+    return out
+
+
+def _appendix_blocks(blocks: list, start: int) -> list[dict]:
+    out = []
+    for b in blocks[start + 1:]:
+        if b[0] == "p":
+            text = " ".join(b[1]).strip()
+            if not out or out[-1]["table"] is not None:
+                out.append({"title": text, "code": "", "table": None, "_start": b[1][0].p})
+            elif not out[-1]["code"]:
+                out[-1]["code"] = text
+        else:
+            if not out:
+                tc = next((c.tc for r in b[1] for c in r if c.tc is not None), None)
+                out.append({"title": "", "code": "", "table": None,
+                            "_start": next(tc.iterancestors(qn("w:tbl")), None) if tc is not None else None})
+            slots, where = {}, out[-1].setdefault("_cells", {})
+            for row in b[1]:
+                cells = [_text(c) for c in row]
+                for k in range(0, len(cells) - 1, 2):
+                    if re.fullmatch(r"\d+", cells[k].strip()):
+                        slots[int(cells[k])] = cells[k + 1].strip()
+                        where[int(cells[k])] = getattr(row[k + 1], "tc", None)
+            if out[-1]["table"] is None:
+                out[-1]["table"] = slots
+            else:
+                out[-1]["table"].update(slots)
+    for entry in out:
+        slots = entry.pop("table") or {}
+        size = max(slots, default=0)
+        entry["slots"] = [slots.get(n, "") for n in range(1, size + 1)]
+    return out
+
+
+def _tokens(text) -> set:
+    return {t for t in re.findall(r"[0-9a-zà-ỹđ]+", nfc(text).lower()) if len(t) > 1 or t.isdigit()}
+
+
+def _similar(a, b) -> float:
+    ta, tb = _tokens(a), _tokens(b)
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+
+
+def _near(a, b) -> float:
+    """Name likeness for aligning rows: token overlap, or one name contained in the other ("AST" in "AST / REF: 60045")."""
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return max(len(ta & tb) / len(ta | tb), 0.6 * len(ta & tb) / min(len(ta), len(tb)))
+
+
