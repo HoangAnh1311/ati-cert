@@ -511,3 +511,191 @@ def _near(a, b) -> float:
     return max(len(ta & tb) / len(ta | tb), 0.6 * len(ta & tb) / min(len(ta), len(tb)))
 
 
+def parse(data, locs: Optional[dict] = None) -> dict:
+    """Read a draft certificate into {"info", "groups", "warnings", "appendix"}; every group is
+    {"stt", "units", "item", "overrides"} like app.main's request import, with item fields as docgen prints them.
+    data: .docx bytes or a w:body element. locs (a dict, filled in): where each row's lines and the appendix serial
+    cells are in that body – {"groups": [{"main": meta, "accs": {key: meta}}], "appendix": [{slot number: w:tc}]}, meta =
+    {"lines": [Line], "at": {field: Line}, "multi": {fields printed on several lines}, "phu_luc": bool}."""
+    blocks = _blocks(data)
+    if locs is not None:
+        locs.update(groups=[], appendix=[])
+    info: dict = {}
+    warnings: list[str] = []
+    result = None
+    general_done = False
+    appendix_at = None
+    for i, b in enumerate(blocks):
+        if b[0] == "p":
+            text = " ".join(b[1])
+            if appendix_at is None and APPENDIX.match(text):
+                appendix_at = i
+                break
+            m = re.match(r"(?i)^\s*số\s*[:：]\s*(.*)$", text)
+            if m and "so" not in info and result is None:
+                info["so"] = m.group(1).strip()
+                continue
+            m = re.match(r"(?i)^\s*ngày\s*[:：]\s*(.*)$", text)
+            if m and "ngay" not in info and result is None:
+                info["ngay"] = m.group(1).strip()
+                continue
+            m = re.match(r"(?i)^\s*theo\s+yêu\s+cầu\s+của\s+(.+?),\s*chúng\s+tôi", text)
+            if m:
+                info["_cong_ty"] = m.group(1).strip()
+                continue
+            body = re.sub(r"^\s*\d+\s*[.)]\s*", "", text)
+            m = re.match(r"(?i)^bao\s+bì\s*[:：]\s*(.*)$", body)
+            if m:
+                info["bao_bi"] = m.group(1).strip()
+                continue
+            m = re.match(r"(?i)^tình\s+trạng\s*[:：]\s*(.*)$", body)
+            if m and result is not None:
+                info["tinh_trang"] = m.group(1).strip()
+                continue
+            if re.match(r"(?i)^số\s+lượng,\s*chủng\s+loại", body) and result is None:
+                info["de_muc_kq"] = body.strip()
+            continue
+        rows = b[1]
+        layout = _result_table(rows)
+        if layout and result is None:
+            result = (rows, layout)
+            if locs is not None:
+                locs["result"] = result
+            continue
+        if any(re.search(r"(?i)giám\s+định\s+viên", _text(c)) for row in rows for c in row):
+            for cell in rows[0]:
+                texts = [t for t, _ in cell]
+                if texts and re.search(r"(?i)giám\s+định\s+viên", texts[0]) and len(texts) > 1:
+                    info["gdv"] = texts[-1]
+                elif texts and re.fullmatch(r"(?i)\W*giám\s+đốc\W*", texts[0]) and len(texts) > 1:
+                    info["giam_doc"] = texts[-1]
+            continue
+        if locs is not None and result is None:
+            for row in rows:
+                if "so_luong" in _general_rows([row]):
+                    locs.setdefault("count", row[-1].tc)
+        for key, value in _general_rows(rows).items():
+            info.setdefault(key, value)
+        general_done = True
+    if result is None:
+        raise ValueError("không thấy bảng kết quả “Tên hàng, chủng loại | Số lượng” trong chứng thư")
+
+    rows, layout = result
+    groups: list[dict] = []
+    marked: list[tuple[int, str, dict]] = []
+    has_stt = layout["stt"] is not None or layout["ref_stt"] is not None
+    for row in rows[layout["header"] + 1:]:
+        if not any(row):
+            continue
+        cells = row if len(row) == layout["n"] else ([[]] * (layout["n"] - len(row)) + row if len(row) < layout["n"] else row[-layout["n"]:])
+        name_cell = cells[layout["name"]] if len(cells) > layout["name"] else []
+        qty_text = _text(cells[-1])
+        if not name_cell:
+            continue
+        stt = _text(cells[layout["stt"]]) if layout["stt"] is not None else ""
+        ref_stt = _text(cells[layout["ref_stt"]]) if layout["ref_stt"] is not None else ""
+        starts = bool(stt.strip() or ref_stt.strip()) if has_stt else (not groups or name_cell[0][1])
+        if starts:
+            total, unit = _qty(qty_text)
+            units = max(1, int(round(total))) if total else 1
+            if total and not float(total).is_integer():
+                warnings.append(f"Danh mục {len(groups) + 1:02d}: số lượng máy chính “{qty_text}” không phải số nguyên.")
+            item, meta, extra = _main_item(name_cell, (total, unit))
+            group = {"stt": _norm_stt(ref_stt or stt) or str(len(groups) + 1), "units": units, "item": item, "overrides": {}}
+            if locs is not None:
+                locs["groups"].append({"main": meta, "accs": {}})
+            if meta["phu_luc"]:
+                group["overrides"]["main"] = {"phu_luc": True}
+                marked.append((len(groups), "main", group))
+            groups.append(group)
+            continue
+        if not groups:
+            warnings.append(f"Bỏ qua dòng “{name_cell[0][0]}” nằm trước danh mục đầu tiên.")
+            continue
+        group = groups[-1]
+        total, unit = _qty(qty_text)
+        acc, meta = _acc_item(name_cell, total, unit, group["units"], len(group["item"]["phu_kien"]) + 1)
+        group["item"]["phu_kien"].append(acc)
+        if locs is not None:
+            locs["groups"][-1]["accs"][acc["key"]] = meta
+        if meta["phu_luc"]:
+            group["overrides"][acc["key"]] = {"phu_luc": True}
+            marked.append((len(groups) - 1, acc["key"], group))
+
+    appendix = _appendix_blocks(blocks, appendix_at) if appendix_at is not None else []
+    cells = [entry.pop("_cells", {}) for entry in appendix]
+    starts = [entry.pop("_start") for entry in appendix]
+    if locs is not None:
+        locs["appendix"] = cells
+        locs["appendix_starts"] = starts
+        locs["appendix_heading"] = appendix_at is not None
+    _attach_appendix(groups, marked, appendix, warnings)
+    for group in groups:
+        phu_kien = group["item"]["phu_kien"]
+        for k, acc in enumerate(phu_kien):
+            nxt = phu_kien[k + 1] if k + 1 < len(phu_kien) else None
+            if acc.get("tieu_de_pk") and not (nxt and _level(nxt["ten"]) > _level(acc["ten"])):
+                warnings.append(f"“{acc['ten']}”: ghi “{acc['tieu_de_pk']}” nhưng các dòng sau không có gạch đầu dòng – giữ nguyên cấp.")
+            if acc.get("tieu_de_pk") == "Cung cấp bao gồm:":
+                del acc["tieu_de_pk"]
+
+    company = info.pop("_cong_ty", "")
+    if company and company != info.get("don_vi", ""):
+        info["cong_ty_yc"] = company
+    if nfc(info.get("so_luong", "")) == docgen._qty(len(groups), "danh mục"):
+        info["so_luong"] = ""
+    return {"kind": "draft", "info": {k: v for k, v in info.items() if not k.startswith("_")}, "groups": groups,
+            "warnings": warnings, "appendix": appendix}
+
+
+def _attach_appendix(groups, marked, appendix, warnings) -> None:
+    """Appendix blocks belong to the rows whose SN reads "See the attached appendix", in document order; when the counts
+    disagree each block goes to the marked row whose name it resembles most."""
+    if not marked and not appendix:
+        return
+    names = []
+    for gi, key, group in marked:
+        item = group["item"]
+        names.append(item["ten_hang"] if key == "main" else next(a["ten"] for a in item["phu_kien"] if a["key"] == key))
+    pairs = list(zip(range(len(marked)), range(len(appendix))))
+    if len(marked) != len(appendix):
+        warnings.append(f"Có {len(marked)} dòng ghi SN “xem phụ lục” nhưng phụ lục có {len(appendix)} bảng – ghép theo tên.")
+        pairs, used = [], set()
+        for b, entry in enumerate(appendix):
+            title = re.sub(r"^\s*[\d.]+\s*", "", entry["title"])
+            best = max(((_similar(title, n), m) for m, n in enumerate(names) if m not in used), default=(0, None))
+            if best[1] is not None and best[0] > 0.3:
+                used.add(best[1])
+                pairs.append((best[1], b))
+    for m, b in pairs:
+        gi, key, group = marked[m]
+        slots = appendix[b]["slots"]
+        target = group["item"] if key == "main" else next(a for a in group["item"]["phu_kien"] if a["key"] == key)
+        target["sn_doc"] = [s for s in slots if s]
+        filled = len(slots) - next((k for k, s in enumerate(reversed(slots)) if s), len(slots))
+        if any(not s for s in slots[:filled]):
+            target["sn_slots"] = slots[:filled]
+        appendix[b]["row"] = {"group": gi, "key": key}
+        title = re.sub(r"^\s*[\d.]+\s*", "", appendix[b]["title"])
+        if title and _similar(title, names[m]) < 0.3:
+            warnings.append(f"Phụ lục “{appendix[b]['title']}” được ghép với dòng “{names[m]}” theo thứ tự – kiểm tra lại.")
+        code = appendix[b]["code"]
+        values = [target.get(k) for k in ("model", "ky_ma_hieu", "ref")]
+        hit = _split_line(code) if code else None
+        if hit and hit[2] and not any(_code_key(hit[2]) == _code_key(v) for v in values if v):
+            warnings.append(f"Phụ lục “{appendix[b]['title']}” ghi “{code}”, dòng chứng thư ghi khác – kiểm tra lại.")
+
+
+# ---------- comparison ----------
+
+def fold(text) -> str:
+    """Case, spacing and diacritics folded: "Japan" -> "japan"."""
+    text = unicodedata.normalize("NFD", nfc(text).replace("đ", "d").replace("Đ", "D"))
+    text = "".join(c for c in text if unicodedata.category(c) != "Mn").lower()
+    return re.sub(r"\s+", " ", re.sub(r"[^0-9a-z]+", " ", text)).strip()
+
+
+def _code_key(text) -> str:
+    return re.sub(r"[^0-9A-Z]", "", fold(text).upper())
+
+
