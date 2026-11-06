@@ -1054,3 +1054,163 @@ def _sn_diff(out, group, row, acc, ai, draft) -> None:
                     "type": "wrong" if missing and extra else "missing" if missing else "extra"})
 
 
+# ---------- pairing files ----------
+
+def pair_score(request_text: str, draft: dict) -> float:
+    """Share of the draft's device identifiers (model / REF / product code codes, then device names and the requesting
+    company) that occur in a request's raw text: ~1 for the request the draft was written from, ~0 for another one."""
+    text = _Text(request_text or "")
+    codes, names = set(), []
+    for g in draft.get("groups") or []:
+        item = g.get("item") or {}
+        codes |= {c for c in _codes_of(item) if len(c) >= 4}
+        names.append(item.get("ten_hang") or "")
+        names += [(a.get("ten") or "").lstrip("-+– ") for a in item.get("phu_kien") or []]
+    code_hit = sum(c in text.codes or c.translate(LOOKALIKE) in text.look for c in codes) / len(codes) if codes else None
+    tokens = [t for n in names for t in fold(n).split() if len(t) > 2]
+    words = set(text.fold.split())
+    name_hit = sum(t in words for t in tokens) / len(tokens) if tokens else 0.0
+    return round(name_hit if code_hit is None else 0.7 * code_hit + 0.3 * name_hit, 3)
+
+
+def cert_text(groups: list) -> str:
+    """Plain text of a certificate's devices (names and codes), to score it against a draft like a request text."""
+    out = []
+    for g in groups or []:
+        item = g.get("item") or {}
+        for part in [item, *(item.get("phu_kien") or [])]:
+            out += [nfc(part.get(k)) for k in ("ten_hang", "ten", "model", "ref", "ky_ma_hieu", "lot") if part.get(k)]
+            out += list(part.get("sn_doc") or [])
+    return "\n".join(out)
+
+
+def plan_pairs(scores: list[list[float]], low: float = 0.35, margin: float = 0.15) -> dict:
+    """scores[r][d]: request r vs draft d. Pairs each draft with its best request; "ambiguous" when a best score is low,
+    a runner-up is close, or two drafts want the same request."""
+    pairs, ambiguous, taken = [], False, {}
+    n_req = len(scores)
+    n_draft = len(scores[0]) if scores else 0
+    for d in range(n_draft):
+        col = sorted(((scores[r][d], r) for r in range(n_req)), reverse=True)
+        if not col:
+            continue
+        best, r = col[0]
+        second = col[1][0] if len(col) > 1 else 0.0
+        if best < low:
+            ambiguous = ambiguous or best > 0.1
+            continue
+        if best - second < margin:
+            ambiguous = True
+        if r in taken:
+            ambiguous = True
+            continue
+        taken[r] = d
+        pairs.append({"request": r, "draft": d, "score": best})
+    return {"pairs": pairs, "ambiguous": ambiguous}
+
+
+# ---------- pair records ----------
+
+def _ensure() -> None:
+    DOC_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _write(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def save_doc(kind: str, filename: str, lines: list[str], **extra) -> str:
+    _ensure()
+    doc_id = uuid.uuid4().hex[:12]
+    _write(DOC_DIR / f"{doc_id}.json", {"id": doc_id, "kind": kind, "filename": filename, "at": time.time(), "lines": lines, **extra})
+    return doc_id
+
+
+def load_doc(doc_id) -> Optional[dict]:
+    if not isinstance(doc_id, str) or not re.fullmatch(r"[0-9a-f]{12}", doc_id):
+        return None
+    try:
+        return json.loads((DOC_DIR / f"{doc_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_pair(cert_id: str, request: dict, draft: dict, result: dict) -> str:
+    _ensure()
+    pair_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    folder = PAIR_DIR / pair_id
+    folder.mkdir()
+    _write(folder / "pair.json", {"id": pair_id, "at": time.time(), "cert": cert_id, "request": request, "draft": draft, **result})
+    return pair_id
+
+
+def purge_pairs(days: Optional[int] = None) -> int:
+    """Remove pair records and per-file records older than the retention period."""
+    if not PAIR_DIR.exists():
+        return 0
+    cutoff = time.time() - (config.RETENTION_DAYS if days is None else days) * 86400
+    removed = 0
+    for path in list(DOC_DIR.glob("*.json")) if DOC_DIR.exists() else []:
+        if path.stat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+            removed += 1
+    for folder in PAIR_DIR.iterdir():
+        if folder.is_dir() and folder != DOC_DIR and folder.stat().st_mtime < cutoff:
+            for f in folder.iterdir():
+                f.unlink(missing_ok=True)
+            folder.rmdir()
+            removed += 1
+    return removed
+
+
+class Recorder(httpx.AsyncBaseTransport):
+    """HTTP transport that keeps a copy of every streamed response body, so the raw LLM answer of a request import can
+    be saved with the pair without touching request_import."""
+
+    def __init__(self):
+        self.inner = httpx.AsyncHTTPTransport()
+        self.bodies: list[bytearray] = []
+
+    async def handle_async_request(self, request):
+        resp = await self.inner.handle_async_request(request)
+        buf = bytearray()
+        self.bodies.append(buf)
+        stream = resp.stream
+
+        class Tee(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                async for chunk in stream:
+                    if len(buf) < 4_000_000:
+                        buf.extend(chunk)
+                    yield chunk
+
+            async def aclose(self):
+                await stream.aclose()
+
+        return httpx.Response(resp.status_code, headers=resp.headers, stream=Tee(), extensions=resp.extensions, request=request)
+
+    async def aclose(self):
+        await self.inner.aclose()
+
+    def answer(self) -> str:
+        """Content of the last streamed chat completion (the attempt whose JSON was used)."""
+        for body in reversed(self.bodies):
+            parts = []
+            for raw in body.decode("utf-8", "replace").splitlines():
+                if not raw.startswith("data:") or raw[5:].strip() == "[DONE]":
+                    continue
+                try:
+                    choice = (json.loads(raw[5:]).get("choices") or [{}])[0]
+                except ValueError:
+                    continue
+                parts.append((choice.get("delta") or {}).get("content") or "")
+            if parts:
+                return "".join(parts)
+        return ""
+
+
+def text_lines(data: bytes) -> list[str]:
+    from . import request_import
+    return [line["text"] for line in request_import.docx_lines(data)]
