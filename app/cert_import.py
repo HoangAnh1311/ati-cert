@@ -857,3 +857,200 @@ def _match_groups(req: list, draft: list) -> list[tuple[Optional[int], Optional[
     return sorted(pairs, key=lambda p: (p[1] if p[1] is not None else 1e9, p[0] if p[0] is not None else 0))
 
 
+class _Text:
+    def __init__(self, text: str):
+        self.fold = fold(text)
+        self.codes = _code_key(text)
+        self.look = self.codes.translate(LOOKALIKE)
+
+    def has(self, field: str, value: str) -> bool:
+        if field in ("qty", "units", "level", "don_vi"):
+            return True
+        if field in ("model", "ref", "ky_ma_hieu", "lot", "sn"):
+            parts = [p for p in re.split(r"[;,]", nfc(value)) if _code_key(p)]
+            return bool(parts) and all(_code_key(p) in self.codes or _look(p) in self.look for p in parts)
+        if field == "country":
+            return any(fold(x) in self.fold for x in {value, vision._normalize_country(value)} if fold(x)) or bool(
+                {k for k, v in COUNTRY_ALIASES.items() if v == _country(value)} & set(self.fold.split()))
+        if field in ("maker", "chu_so_huu"):
+            brand = fold(docgen.short_brand(value) or value)
+            return bool(brand) and brand in self.fold
+        tokens = [t for t in fold(value).split() if len(t) > 1]
+        return bool(tokens) and sum(t in self.fold for t in tokens) / len(tokens) >= 0.7
+
+
+CODE_FIELDS = {"model", "ky_ma_hieu", "ref"}
+
+
+def compare(request: dict, draft: dict, request_text: Optional[str] = None, strict: bool = False) -> dict:
+    """Field-by-field differences between an AI reading of a request and the draft certificate (the truth).
+    request / draft: {"groups": [{"units", "item", "stt"?}], "info"?: {...}} as the import returns them (accessory
+    "_doc" values count as read). request_text: the request's raw text (to tell "the request never says it" apart).
+    Returns {"diffs": [...], "summary": {...}, "map": [{"draft": j, "request": i, "acc": {draft key: request key}}]}."""
+    req_groups, draft_groups = request.get("groups") or [], draft.get("groups") or []
+    text = _Text(request_text) if request_text is not None else None
+    diffs, mapping = [], []
+
+    def add(**d):
+        probe = d.pop("_field", d["field"])
+        value = d.pop("_value", d.get("draft"))
+        if text is not None and d["type"] in ("wrong", "missing", "missing_row", "wrong_field") and value:
+            d["absent"] = not text.has(probe, value)
+        diffs.append(d)
+
+    r_info, d_info = request.get("info") or {}, draft.get("info") or {}
+    a, b = nfc(r_info.get("don_vi")).strip(), nfc(d_info.get("don_vi")).strip()
+    if a and b and fold(a) != fold(b):
+        add(group=None, row="Thông tin chung", acc=None, field="don_vi", label="Đơn vị yêu cầu", ai=a, draft=b, type="wrong", _field="name")
+
+    for i, j in _match_groups(req_groups, draft_groups):
+        if j is None:
+            g = req_groups[i]
+            # a device the request lists but this draft does not: the request covers more than one certificate
+            add(group=None, row=f"Yêu cầu STT {g.get('stt') or i + 1}", acc=None, field="row", label="Danh mục",
+                ai=(g.get("item") or {}).get("ten_hang", ""), draft="", type="extra_row", outside=True)
+            continue
+        dg = draft_groups[j]
+        di = dg.get("item") or {}
+        where = f"Danh mục {j + 1:02d}"
+        if i is None:
+            codes = "; ".join(v for v in (di.get("model"), di.get("ky_ma_hieu"), di.get("ref")) if v)
+            add(group=j, row=f"{where} · máy chính", acc=None, field="row", label="Danh mục", ai="", draft=di.get("ten_hang", ""),
+                type="missing_row", _field="model" if codes else "ten_hang", _value=codes or di.get("ten_hang", ""))
+            continue
+        rg = req_groups[i]
+        ri_ = rg.get("item") or {}
+        entry = {"draft": j, "request": i, "acc": {}}
+        mapping.append(entry)
+        row = []
+        for key, field, label in MAIN_FIELDS:
+            _field_diff(row, j, f"{where} · máy chính", None, key, field, label, _main_value(rg, key), _main_value(dg, key), strict)
+        _codes_reconcile(row, MAIN_FIELDS, di)
+        _sn_diff(row, j, f"{where} · máy chính", None, ri_.get("sn_doc"), di.get("sn_doc"))
+        for d in row:
+            add(**d)
+        r_acc, d_acc = ri_.get("phu_kien") or [], di.get("phu_kien") or []
+        for x, y in _align(r_acc, d_acc, _acc_score, 0.34):
+            if y is None:
+                acc = r_acc[x]
+                add(group=j, row=f"{where} · {_acc_value(acc, 'ten', 1)}", acc=None, field="row", label="Thiết bị đi kèm",
+                    ai=_acc_value(acc, "ten", 1), draft="", type="extra_row")
+                continue
+            acc = d_acc[y]
+            name = f"{where} · {_acc_value(acc, 'ten', 1)}"
+            if x is None:
+                add(group=j, row=name, acc=acc.get("key"), field="row", label="Thiết bị đi kèm", ai="",
+                    draft=_acc_value(acc, "ten", 1), type="missing_row", _field="ten", _value=(acc.get("ten") or "").lstrip("-+–• "))
+                continue
+            entry["acc"][acc.get("key")] = r_acc[x].get("key")
+            row = []
+            for key, field, label in ACC_FIELDS:
+                a, b = _acc_value(r_acc[x], key, rg.get("units")), _acc_value(acc, key, dg.get("units"))
+                if key == "ten":
+                    _name_diff(row, j, name, acc.get("key"), r_acc[x], acc)
+                    continue
+                _field_diff(row, j, name, acc.get("key"), key, field, label, a, b, strict)
+            _codes_reconcile(row, ACC_FIELDS, acc)
+            _sn_diff(row, j, name, acc.get("key"), r_acc[x].get("sn_doc"), acc.get("sn_doc"))
+            for d in row:
+                add(**d)
+
+    counted = [d for d in diffs if not d.get("absent") and not d.get("outside") and d["type"] not in ("lookalike", "extra")]
+    by_type, by_field = {}, {}
+    for d in counted:
+        by_type[d["type"]] = by_type.get(d["type"], 0) + 1
+        by_field[d["field"]] = by_field.get(d["field"], 0) + 1
+    summary = {"errors": len(counted), "absent": sum(1 for d in diffs if d.get("absent")), "extra": sum(1 for d in diffs if d["type"] == "extra"),
+               "outside": sum(1 for d in diffs if d.get("outside")), "by_type": by_type, "by_field": by_field,
+               "draft_groups": len(draft_groups), "request_groups": len(req_groups),
+               "draft_rows": sum(1 + len((g.get("item") or {}).get("phu_kien") or []) for g in draft_groups)}
+    return {"diffs": diffs, "summary": summary, "map": mapping}
+
+
+def _field_diff(out, group, row, acc, key, field, label, a, b, strict) -> None:
+    base = {"group": group, "row": row, "acc": acc, "field": key, "label": label, "ai": a, "draft": b, "_field": field}
+    if not a and not b:
+        return
+    if field == "level":
+        if a != b:
+            out.append({**base, "type": "wrong"})
+        return
+    if not b:
+        if field not in ("name", "qty", "units", "don_vi"):
+            out.append({**base, "draft": "", "type": "extra"})
+        return
+    if not a:
+        out.append({**base, "ai": "", "type": "missing"})
+        return
+    kind = same_value(field, a, b, strict)
+    if kind:
+        out.append({**base, "type": kind})
+
+
+def _codes_reconcile(row: list, fields, draft_part: dict) -> None:
+    """A code the draft has under one label (REF) that the AI put under another (model / product code) is one
+    "wrong_field" difference, not a missing REF plus extra model and product code."""
+    labels = {k: lab for k, _, lab in fields}
+    for d in [d for d in row if d["field"] in CODE_FIELDS and d["type"] in ("missing", "wrong") and d["draft"]]:
+        hits = [e for e in row if e is not d and e["field"] in CODE_FIELDS and e["type"] in ("extra", "wrong") and e["ai"]
+                and same_value("code", e["ai"], d["draft"]) is None]
+        if not hits:
+            continue
+        where = hits[0]["field"]
+        d.update(type="wrong_field", ai=f"{labels.get(where, where)}: {hits[0]['ai']}")
+        for e in hits:
+            if e["type"] == "extra":
+                row.remove(e)
+            else:
+                e["ai_moved"] = True
+    known = [draft_part.get(f) for f in CODE_FIELDS if draft_part.get(f)]
+    for d in [d for d in row if d["type"] == "extra" and d["field"] in CODE_FIELDS]:
+        if any(same_value("code", d["ai"], v) is None for v in known):
+            row.remove(d)  # the same code the draft prints under another label
+            continue
+        twins = [e for e in row if e is not d and e["field"] in CODE_FIELDS and e["type"] == "extra" and same_value("code", e["ai"], d["ai"]) is None]
+        for e in twins:
+            row.remove(e)
+
+
+def _paren(text: str) -> tuple[str, str]:
+    core = re.sub(r"\s*\([^()]*\)\s*", " ", text).strip()
+    notes = "; ".join(m.strip() for m in re.findall(r"\(([^()]*)\)", text) if m.strip())
+    return core, notes
+
+
+def _name_diff(out, group, row, acc_key, ai_acc, draft_acc) -> None:
+    """Accessory name: the name itself, then the note in brackets ("Supplied with the main unit") as its own field."""
+    a, b = _acc_value(ai_acc, "ten", 1), _acc_value(draft_acc, "ten", 1)
+    if same_value("name", a, b) is None:
+        return
+    (ca, na), (cb, nb) = _paren(a), _paren(b)
+    base = {"group": group, "row": row, "acc": acc_key}
+    if same_value("name", ca, cb) is not None:
+        out.append({**base, "field": "ten", "label": "Tên", "ai": a, "draft": b, "type": "wrong", "_field": "name", "_value": cb})
+        return
+    if same_value("name", na, nb) is None:
+        return
+    codes = {_code_key(_acc_value(ai_acc, f, 1)) for f in CODE_FIELDS} - {""}
+    if not na and _code_key(nb) in codes:
+        return  # "(LIG-101)" in the draft name, the AI kept it as the code
+    out.append({**base, "field": "ghi_chu", "label": "Ghi chú trong ngoặc", "ai": na, "draft": nb,
+                "type": "missing" if not na else "extra" if not nb else "wrong", "_field": "name", "_value": nb})
+
+
+def _sn_diff(out, group, row, acc, ai, draft) -> None:
+    ai = [s for s in ai or [] if (s or "").strip()]
+    draft = [s for s in draft or [] if (s or "").strip()]
+    if not ai and not draft:
+        return
+    have, want = {_look(s) for s in ai}, {_look(s) for s in draft}
+    missing = [s for s in draft if _look(s) not in have]
+    extra = [s for s in ai if _look(s) not in want]
+    base = {"group": group, "row": row, "acc": acc, "field": "sn_doc", "label": "SN", "_field": "sn"}
+    if not ai:
+        out.append({**base, "ai": "", "draft": "; ".join(draft), "type": "missing"})
+    elif missing or extra:
+        out.append({**base, "ai": "; ".join(extra) or "; ".join(ai), "draft": "; ".join(missing) or "; ".join(draft),
+                    "type": "wrong" if missing and extra else "missing" if missing else "extra"})
+
+
