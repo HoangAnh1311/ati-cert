@@ -558,3 +558,95 @@ def export(cert_id: str, data: dict) -> Optional[bytes]:
     return _save(raw, z, name, root)
 
 
+# ---------- preview: the exported draft as HTML ----------
+
+def _esc(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _on(rpr, tag: str) -> bool:
+    el = rpr.find(qn(tag)) if rpr is not None else None
+    return el is not None and el.get(qn("w:val"), "true") not in ("0", "false", "none")
+
+
+def _para_html(p, changed: set) -> str:
+    parts = []
+    for r in p.iter(qn("w:r")):
+        rpr = r.find(qn("w:rPr"))
+        text = ""
+        for node in r:
+            if node.tag == qn("w:t"):
+                text += node.text or ""
+            elif node.tag == qn("w:tab"):
+                text += "\t"
+            elif node.tag in (qn("w:br"), qn("w:cr")):
+                text += "\n"
+        if not text:
+            continue
+        html = _esc(text).replace("\n", "<br>")
+        if _on(rpr, "w:b"):
+            html = f"<b>{html}</b>"
+        if _on(rpr, "w:i"):
+            html = f"<i>{html}</i>"
+        if _on(rpr, "w:u"):
+            html = f"<u>{html}</u>"
+        if r in changed:
+            html = f'<mark title="Điền từ ảnh / chỉnh sửa trên web">{html}</mark>'
+        parts.append(html)
+    jc = p.find(f"{qn('w:pPr')}/{qn('w:jc')}")
+    align = jc.get(qn("w:val")) if jc is not None else ""
+    cls = ' class="center"' if align == "center" else ' class="right"' if align in ("right", "end") else ""
+    return f"<p{cls}>{''.join(parts) or '&nbsp;'}</p>"
+
+
+def _table_html(tbl, changed: set) -> str:
+    # Word often puts the separator in its own narrow, borderless cell.
+    # In the preview render these as label/value pairs, not a three-column data grid.
+    fields = [tr.findall(qn("w:tc")) for tr in tbl.findall(qn("w:tr"))]
+    if fields and all(len(c) >= 3 and ci._text(ci._cell_lines(c[-2])).strip() in (":", "：") for c in fields):
+        pairs = []
+        for cells in fields:
+            title = " ".join(ci._text(ci._cell_lines(c)) for c in cells[:-2]).strip(" :：")
+            pairs.append(f"<tr><td>{_esc(title)}:</td><td>{_blocks_html(cells[-1], changed)}</td></tr>")
+        return f'<table class="info">{"".join(pairs)}</table>'
+    rows = []
+    for tr in tbl.findall(qn("w:tr")):
+        cells = []
+        for tc in tr.findall(qn("w:tc")):
+            tcpr = tc.find(qn("w:tcPr"))
+            span = tcpr.find(qn("w:gridSpan")) if tcpr is not None else None
+            vmerge = tcpr.find(qn("w:vMerge")) if tcpr is not None else None
+            colspan = f' colspan="{span.get(qn("w:val"))}"' if span is not None and span.get(qn("w:val"), "1") != "1" else ""
+            if vmerge is not None and vmerge.get(qn("w:val"), "continue") == "continue":
+                cells.append(f'<td{colspan} class="merged"></td>')
+                continue
+            cells.append(f"<td{colspan}>{_blocks_html(tc, changed)}</td>")
+        rows.append(f"<tr>{''.join(cells)}</tr>")
+    return f'<table class="draft-table">{"".join(rows)}</table>'
+
+
+def _blocks_html(parent, changed: set) -> str:
+    out = []
+    for el in parent:
+        if el.tag == qn("w:p"):
+            out.append(_para_html(el, changed))
+        elif el.tag == qn("w:tbl"):
+            out.append(_table_html(el, changed))
+        elif el.tag == qn("w:sdt"):
+            content = el.find(qn("w:sdtContent"))
+            if content is not None:
+                out.append(_blocks_html(content, changed))
+    return "".join(out)
+
+
+def preview_html(cert_id: str, data: dict) -> Optional[str]:
+    """The document the export would produce, as HTML (patched runs marked), or None without a stored draft."""
+    base = base_of(cert_id, data)
+    if not base:
+        return None
+    z, name, root = _load(base[1].read_bytes())
+    body = root.find(qn("w:body"))
+    before = {r: "".join(t.text or "" for t in r.iter(qn("w:t"))) for r in body.iter(qn("w:r"))}
+    _work(cert_id, data, body, apply=True)
+    changed = {r for r in body.iter(qn("w:r")) if before.get(r) != "".join(t.text or "" for t in r.iter(qn("w:t")))}
+    return _blocks_html(body, changed)
