@@ -231,3 +231,88 @@ def set_cell(tc, text: str) -> None:
     _set_t(etree.SubElement(run, qn("w:t")), text)
 
 
+# ---------- what changes ----------
+
+def _blank(value) -> bool:
+    return not re.sub(r"[\s.…\-–—_*?/xX]+", "", ci.nfc(value))
+
+
+def _same(field: str, a, b) -> bool:
+    a, b = ci.nfc(a).strip(), ci.nfc(b).strip()
+    if field == "sn":
+        return {ci._look(s) for s in ci._sns(a)} == {ci._look(s) for s in ci._sns(b)}
+    if field in ("model", "ky_ma_hieu", "ref", "lot"):
+        return ci.same_value("code", a, b) is None
+    if field == "year":
+        return sorted(re.findall(r"\d{4}", a)) == sorted(re.findall(r"\d{4}", b)) if re.search(r"\d{4}", a + b) else ci.fold(a) == ci.fold(b)
+    if field == "country":
+        return ci._country(a) == ci._country(b)
+    return ci.fold(a) == ci.fold(b) or ci.fold(docgen.short_brand(a)) == ci.fold(docgen.short_brand(b))
+
+
+def _value(line) -> str:
+    hit = ci._split_line(line)
+    return hit[2] if hit else ""
+
+
+def _row_name(index: int, key: str, part: dict) -> str:
+    return f"Danh mục {index:02d} · " + ("máy chính" if key == "main" else (part.get("ten") or "").lstrip("-+–• ").strip())
+
+
+def _request_group(group: dict) -> bool:
+    source = group.get("source") or {}
+    return bool(source.get("file")) and source.get("kind") in (None, "request")
+
+
+def has_supplement(data: dict) -> bool:
+    groups = data.get("groups") or []
+    return any((g.get("source") or {}).get("kind") == "draft" for g in groups) and any(map(_request_group, groups))
+
+
+def _append_rows(locs, rows, source, number):
+    """Copy cell styles from the draft, not its text, bookmarks, merge continuations or document fields."""
+    original, layout = locs["result"]
+    n, name = layout["n"], layout["name"]
+    body = original[layout["header"] + 1:]
+    template = next((r for r in body if len(r) == n and r[name] and all(c.tc is not None for c in r)), None)
+    if not template:
+        raise ValueError("Không tìm được dòng mẫu trong bảng kết quả.")
+    table = template[name].tc.getparent().getparent()
+    while table is not None and table.tag != qn("w:tbl"):
+        table = table.getparent()
+    if table is None:
+        raise ValueError("Không tìm được bảng kết quả.")
+    for row in rows:
+        main = row["kind"] == "main"
+        tr = etree.SubElement(table, qn("w:tr"))
+        for col, cell in enumerate(template):
+            tc = etree.SubElement(tr, qn("w:tc"))
+            props = cell.tc.find(qn("w:tcPr"))
+            if props is not None:
+                props = copy.deepcopy(props)
+                for merge in props.findall(qn("w:vMerge")):
+                    props.remove(merge)
+                tc.append(props)
+            if col in (layout["stt"], layout["ref_stt"]) and len(rows) > 1:
+                if props is None:
+                    props = etree.SubElement(tc, qn("w:tcPr"))
+                merge = etree.Element(qn("w:vMerge"))
+                merge.set(qn("w:val"), "restart" if main else "continue")
+                after = next((i for i, el in enumerate(props) if el.tag in (
+                    qn("w:tcBorders"), qn("w:shd"), qn("w:tcMar"), qn("w:vAlign"))), len(props))
+                props.insert(after, merge)
+            value = ""
+            if col == n - 1:
+                value = row["qty"]
+            elif main and col == layout["stt"]:
+                value = f"{number:02d}"
+            elif main and col == layout["ref_stt"]:
+                value = str(source.get("stt") or number)
+            lines = row["lines"] if col == name else [(value, None)]
+            protos = cell.tc.findall(qn("w:p"))
+            for i, (text, style) in enumerate(lines):
+                proto = protos[min(int(i > 0), len(protos) - 1)] if protos else etree.Element(qn("w:p"))
+                tc.append(docgen._make_paragraph(proto, text, style))
+        docgen._strip_ids(tr)
+
+
