@@ -316,3 +316,245 @@ def _append_rows(locs, rows, source, number):
         docgen._strip_ids(tr)
 
 
+def _work(cert_id: str, data: dict, body, apply: bool) -> dict:
+    locs: dict = {}
+    parsed = ci.parse(body, locs)
+    prev = docgen.build_preview(data)
+    rows = {(r["group_id"], r["key"]): r for r in prev["rows"]}
+    picks = set(data.get("draft_picks") or [])
+    base = base_of(cert_id, data)
+    doc_id = base[0] if base else None
+    changes, conflicts, notes, edits = [], [], [], []
+
+    def change(cid, row, label, old, new, why, do):
+        changes.append({"id": cid, "row": row, "label": label, "old": old, "new": new, "why": why})
+        edits.append(do)
+
+    def conflict(cid, row, label, draft, photo, pickable=True):
+        conflicts.append({"id": cid, "row": row, "label": label, "draft": draft, "photo": photo, "picked": pickable and cid in picks, "pickable": pickable})
+
+    order = 0
+    original_count = len(parsed["groups"])
+    added = 0
+    # The importer matches appendix tables to marked rows in Word order, not in UI order.
+    positions = {(i, key): (i, j) for i, loc in enumerate(locs["groups"])
+                 for j, key in enumerate(["main", *loc["accs"]])}
+    new_blocks = {}
+    for index, g in enumerate(data.get("groups") or [], start=1):
+        src = g.get("source") or {}
+        name = (g.get("item") or {}).get("ten_hang") or ""
+        if _request_group(g):
+            added += 1
+            number = original_count + added
+            extra = [r for r in prev["rows"] if r["group_id"] == g["id"]]
+            for j, row in enumerate(extra):
+                if row["phu_luc"]:
+                    new_blocks[number - 1, j] = prev["appendix"][row["appendix_index"]]
+            change(f"{g['id']}|add", f"Danh mục {number:02d}", "Bổ sung", "", name, "append",
+                   lambda r=extra, s=src, n=number: _append_rows(locs, r, s, n))
+            continue
+        if src.get("kind") != "draft" or src.get("doc") != doc_id:
+            notes.append(f"Danh mục {index:02d} “{name}” không có trong chứng thư nháp – không được ghi vào file (thêm vào bản nháp rồi tải lại).")
+            continue
+        at = src.get("idx")
+        at = at if isinstance(at, int) else order
+        order += 1
+        if at >= len(locs["groups"]):
+            notes.append(f"Danh mục {index:02d} “{name}”: không tìm thấy dòng tương ứng trong chứng thư nháp.")
+            continue
+        loc, pg = locs["groups"][at], parsed["groups"][at]
+        ov_all = g.get("overrides") or {}
+        item = g.get("item") or {}
+        parts = [("main", "main", item, pg["item"], loc["main"])]
+        orig_accs = {a["key"]: a for a in pg["item"]["phu_kien"]}
+        seen = set()
+        for a in item.get("phu_kien") or []:
+            dk = a.get("dk") or a.get("key")
+            if dk in loc["accs"] and dk not in seen:
+                seen.add(dk)
+                parts.append((a.get("key"), dk, a, orig_accs[dk], loc["accs"][dk]))
+            else:
+                notes.append(f"{_row_name(index, 'acc', a)}: thêm trong app, không có trong chứng thư nháp – không được ghi vào file.")
+        for key, dk, part, orig, meta in parts:
+            row = rows.get((g.get("id"), key))
+            if not row:
+                continue
+            kind = "main" if key == "main" else "acc"
+            where = _row_name(index, key, part)
+            values = row.get("values") or {}
+            ov = ov_all.get(key) or {}
+            for field, label in FIELDS:
+                line = meta["at"].get(field)
+                if line is None or (field == "ky_ma_hieu" and "model" in meta["at"]):
+                    continue
+                old, want = _value(line), (values.get(field) or "").strip()
+                if not want or _same(field, old, want):
+                    continue
+                item_key = ITEM_KEYS[kind][field]
+                user = bool((ov.get(field) or "").strip()) or not _same(field, part.get(item_key, ""), orig.get(item_key, ""))
+                cid = f"{g.get('id')}|{key}|{field}"
+                if not (_blank(old) or user):
+                    conflict(cid, where, label, old, want)
+                if _blank(old) or user or cid in picks:
+                    why = "blank" if _blank(old) else "user" if user else "pick"
+                    change(cid, where, re.split(r"[:：]", line, 1)[0].strip() or label, old, want, why,
+                           lambda line=line, want=want: set_value(line, want))
+            entry = _sn(g, key, dk, at, part, orig, meta, row, prev, parsed, locs, where, picks, change, conflict, notes)
+            if entry:
+                new_blocks[positions[at, dk]] = entry
+    count_cell = locs.get("count")
+    if added and count_cell is not None:
+        old = ci._text(ci._cell_lines(count_cell))
+        match = re.fullmatch(r"(\d+)(\s+danh\s+mục[.]?)", old, re.I)
+        if match and int(match[1]) == original_count:
+            new = str(original_count + added).zfill(len(match[1])) + match[2]
+            change("info|count", "Thông tin chung", "Số lượng", old, new, "append", lambda: set_cell(count_cell, new))
+        else:
+            notes.append("Kiểm tra số lượng chung: giữ nguyên nội dung trong bản nháp.")
+    if apply:
+        for do in edits:
+            do()
+        existing = [(positions[r["group"], r["key"]], start)
+                    for entry, start in zip(parsed["appendix"], locs["appendix_starts"])
+                    if (r := entry.get("row"))]
+        heading = not locs["appendix_heading"]
+        for pos, entry in sorted(new_blocks.items()):
+            anchor = next((start for other, start in existing if other > pos), None)
+            docgen._add_appendix(body, [entry], heading=heading, before=anchor)
+            heading = False
+    return {"changes": changes, "conflicts": conflicts, "notes": notes, "warnings": parsed["warnings"]}
+
+
+def _extend_slots(last, size, want):
+    """Continue an existing serial grid without changing its original column widths or numbering."""
+    tr = next(last.iterancestors(qn("w:tr")))
+    cells = tr.findall(qn("w:tc"))
+    start = cells.index(last) + 1
+    if len(cells) % 2 or start % 2:
+        raise ValueError("Bảng phụ lục không có cặp cột STT và Serial.")
+    for i in range(size, len(want)):
+        if start >= len(cells) or any(ci._cell_lines(c) for c in cells[start:start + 2]):
+            new = etree.Element(qn("w:tr"))
+            for proto in cells:
+                tc = etree.SubElement(new, qn("w:tc"))
+                props = proto.find(qn("w:tcPr"))
+                if props is not None:
+                    tc.append(copy.deepcopy(props))
+                p = proto.find(qn("w:p"))
+                if p is not None:
+                    tc.append(docgen._make_paragraph(p, ""))
+            docgen._strip_ids(new)
+            tr.addnext(new)
+            tr, cells, start = new, new.findall(qn("w:tc")), 0
+        set_cell(cells[start], str(i + 1))
+        set_cell(cells[start + 1], want[i])
+        start += 2
+
+
+def _sn(g, key, dk, at, part, orig, meta, row, prev, parsed, locs, where, picks, change, conflict, notes):
+    values = row.get("values") or {}
+    if row.get("appendix_index") is not None:
+        want = list(prev["appendix"][row["appendix_index"]]["sns"])
+    else:
+        want = ci._sns(values.get("sn") or "")
+    want = [ci.nfc(s).strip() for s in want]
+    base_id = f"{g.get('id')}|{key}|sn"
+    block = next((b for b, entry in enumerate(parsed["appendix"]) if entry.get("row") == {"group": at, "key": dk}), None)
+    if not any(want) and not row["phu_luc"]:
+        return
+    if meta["phu_luc"] and block is not None:
+        cells, slots = locs["appendix"][block], parsed["appendix"][block]["slots"]
+        if cells.get(len(slots)) is not None and any(want[len(slots):]):
+            change(f"{base_id}#extend", where, "Số ô phụ lục", str(len(slots)), str(len(want)), "appendix",
+                   lambda values=want: _extend_slots(cells[len(slots)], len(slots), values))
+            want = want[:len(slots)]
+        missing = 0
+        for n, value in enumerate(want, start=1):
+            if not value:
+                continue
+            tc = cells.get(n)
+            if tc is None:
+                missing += 1
+                continue
+            old = slots[n - 1] if n - 1 < len(slots) else ""
+            if _same("sn", old, value):
+                continue
+            cid = f"{base_id}#{n}"
+            if not _blank(old):
+                conflict(cid, where, f"SN (phụ lục, ô {n})", old, value)
+            if _blank(old) or cid in picks:
+                change(cid, where, f"SN (phụ lục, ô {n})", old, value, "blank" if _blank(old) else "pick", lambda tc=tc, value=value: set_cell(tc, value))
+        if missing:
+            notes.append(f"{where}: phụ lục trong chứng thư nháp thiếu {missing} ô cho SN đọc từ ảnh – thêm ô vào bản nháp.")
+        return
+    joined = "; ".join(s for s in want if s)
+    line = meta["at"].get("sn")
+    multi = "sn" in meta["multi"]
+    old = "; ".join(orig.get("sn_doc") or []) if multi else _value(line) if line is not None else ""
+    keep = False
+    if not meta["phu_luc"] and not _blank(old) and not _same("sn", old, joined):
+        conflict(base_id, where, "SN", old, joined, pickable=not multi)
+        keep = multi or base_id not in picks
+    # Apply the threshold to the serials actually chosen for export. A rejected
+    # photo suggestion must never replace an inspector's list in the appendix.
+    chosen = docgen._doc_slots(orig) if keep else want
+    manual = ((g.get("overrides") or {}).get(key) or {}).get("phu_luc")
+    entry = None
+    if manual or docgen.needs_appendix(chosen):
+        if row["phu_luc"]:
+            entry = {**prev["appendix"][row["appendix_index"]], "sns": chosen, "total": len(chosen)}
+        else:
+            title = part.get("ten_hang") if key == "main" else part.get("ten")
+            entry = docgen._appendix_entry(f"{at + 1}. {title}: {row['qty']}", docgen._code_line(values, key == "main"), chosen)
+        joined = docgen.PHU_LUC_NOTE
+    elif keep:
+        return
+    if line is None:
+        if key == "main" or part.get("co_tem") or entry:
+            lines = [x for x in meta["lines"] if getattr(x, "p", None) is not None]
+            if meta.get("header") and lines and lines[-1] == meta["header"]:
+                lines = lines[:-1]
+            anchor = next((meta["at"][f] for f in ("lot", "ref", "ky_ma_hieu", "model") if f in meta["at"]), lines[-1] if lines else None)
+            if anchor is not None:
+                own = sum(1 for x in lines if x.p is anchor.p) == 1
+                change(base_id, where, "SN (dòng mới)", "", joined, "new_line", lambda a=anchor, own=own: insert_line(a, f"SN: {joined}", own))
+                return entry
+        return
+    if entry:
+        def move_to_appendix():
+            for target in meta["lines"]:
+                hit = ci._split_line(target)
+                if hit and hit[0] == "sn" and not set_value(target, joined):
+                    raise ValueError("Không thể cập nhật dòng SN trong bản nháp.")
+        change(base_id, where, "SN", "", f"{joined} ({sum(bool(s) for s in chosen)} SN)", "appendix", move_to_appendix)
+        return entry
+    if _same("sn", old, joined):
+        return
+    fill = meta["phu_luc"] or _blank(old)
+    if fill or (base_id in picks and not multi):
+        change(base_id, where, "SN", old, joined, "blank" if fill else "pick", lambda line=line: set_value(line, joined))
+
+
+def plan(cert_id: str, data: dict) -> Optional[dict]:
+    """What the export would change in the draft, or None when the certificate has no stored draft (docgen export)."""
+    base = base_of(cert_id, data)
+    if not base:
+        return None
+    raw = base[1].read_bytes()
+    z, name, root = _load(raw)
+    out = _work(cert_id, data, root.find(qn("w:body")), apply=False)
+    return {"base": base[0], **out}
+
+
+def export(cert_id: str, data: dict) -> Optional[bytes]:
+    base = base_of(cert_id, data)
+    if not base:
+        return None
+    raw = base[1].read_bytes()
+    z, name, root = _load(raw)
+    out = _work(cert_id, data, root.find(qn("w:body")), apply=True)
+    if not out["changes"]:
+        return raw
+    return _save(raw, z, name, root)
+
+
