@@ -114,3 +114,120 @@ def _save(data: bytes, z: zipfile.ZipFile, name: str, root) -> bytes:
     return out.getvalue()
 
 
+# ---------- run-level text editing ----------
+
+def _segment(p, seg: int) -> list:
+    """[(node, start, end)] of the text nodes of one manual-line-break segment of paragraph p, offsets in its raw text."""
+    out, index, pos = [], 0, 0
+    for r in p.iter(qn("w:r")):
+        for child in r:
+            if child.tag == qn("w:t"):
+                size = len(child.text or "")
+            elif child.tag in (qn("w:tab"), qn("w:ptab"), qn("w:noBreakHyphen")):
+                size = 1
+            elif child.tag == qn("w:cr") or (child.tag == qn("w:br") and child.get(qn("w:type")) in (None, "textWrapping")):
+                index += 1
+                continue
+            else:
+                continue
+            if index == seg:
+                out.append((child, pos, pos + size))
+                pos += size
+    return out
+
+
+def _raw(nodes) -> str:
+    return "".join((n.text or "") if n.tag == qn("w:t") else ("-" if n.tag == qn("w:noBreakHyphen") else " ") for n, _, _ in nodes)
+
+
+def _set_t(node, text: str) -> None:
+    node.text = text
+    if text != text.strip():
+        node.set(SPACE, "preserve")
+
+
+def set_value(line, value: str) -> bool:
+    """Replace the value after "Label:" in a document line, editing only the text nodes that hold it."""
+    nodes = _segment(line.p, line.seg)
+    raw = _raw(nodes)
+    m = re.match(r"^(\s*[^:：]{1,80}?\s*[:：]\s*)(.*?)\s*$", raw, re.S)
+    if not m:
+        return False
+    a, b = m.end(1), m.end(2)
+    if a == b:
+        value = ("" if m.group(1).endswith((" ", "\u00a0")) else " ") + value
+        # an emptied value run keeps the value's own formatting; else the run holding "Label:"
+        target = next((n for n, s, e in nodes if n.tag == qn("w:t") and s == e == a and n.getparent() is not nodes[0][0].getparent()), None)
+        target = target if target is not None else next((n for n, s, e in reversed(nodes) if n.tag == qn("w:t") and s < a <= e), None)
+        if target is None:
+            return False
+        _, s, _ = next(x for x in nodes if x[0] is target)
+        k = a - s
+        _set_t(target, (target.text or "")[:k] + value + (target.text or "")[k:])
+        return True
+    first = True
+    for n, s, e in nodes:
+        if n.tag != qn("w:t") or e <= a or s >= b:
+            continue
+        lo, hi = max(a, s) - s, min(b, e) - s
+        text = n.text or ""
+        _set_t(n, text[:lo] + (value if first else "") + text[hi:])
+        first = False
+    return not first
+
+
+def _strip(el) -> None:
+    for tag in ("w:bookmarkStart", "w:bookmarkEnd", "w:commentRangeStart", "w:commentRangeEnd", "w:proofErr"):
+        for x in el.iter(qn(tag)):
+            x.getparent().remove(x)
+
+
+def insert_line(after, text: str, own_paragraph: bool) -> None:
+    """A new line right after document line `after`: a manual line break + run inside its paragraph when the row's lines
+    share paragraphs, else a copy of its paragraph (paragraph and run formatting kept) holding only `text`."""
+    nodes = _segment(after.p, after.seg)
+    proto = nodes[-1][0].getparent() if nodes else next(after.p.iter(qn("w:r")), None)
+    if proto is None:
+        return
+    run = etree.SubElement(etree.Element(qn("w:x")), qn("w:r"))
+    rpr = proto.find(qn("w:rPr"))
+    if rpr is not None:
+        run.append(copy.deepcopy(rpr))
+    if own_paragraph:
+        p = copy.deepcopy(after.p)
+        for child in list(p):
+            if child.tag != qn("w:pPr"):
+                p.remove(child)
+        p.append(run)
+        _set_t(etree.SubElement(run, qn("w:t")), text)
+        after.p.addnext(p)
+        return
+    etree.SubElement(run, qn("w:br"))
+    _set_t(etree.SubElement(run, qn("w:t")), text)
+    proto.addnext(run)
+
+
+def set_cell(tc, text: str) -> None:
+    """Put `text` in a table cell (an appendix serial slot), in its first text run, or a new run formatted like the
+    paragraph mark / the neighbouring cell."""
+    ts = list(tc.iter(qn("w:t")))
+    if ts:
+        _set_t(ts[0], text)
+        for t in ts[1:]:
+            t.text = ""
+        return
+    p = tc.find(qn("w:p"))
+    if p is None:
+        p = etree.SubElement(tc, qn("w:p"))
+    run = etree.SubElement(p, qn("w:r"))
+    mark = p.find(qn("w:pPr") + "/" + qn("w:rPr"))
+    near = tc.getprevious()
+    near_rpr = next(near.iter(qn("w:rPr")), None) if near is not None and near.tag == qn("w:tc") else None
+    src = mark if mark is not None else near_rpr
+    if src is not None:
+        rpr = copy.deepcopy(src)
+        rpr.tag = qn("w:rPr")
+        run.append(rpr)
+    _set_t(etree.SubElement(run, qn("w:t")), text)
+
+
