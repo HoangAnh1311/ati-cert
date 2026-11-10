@@ -440,3 +440,111 @@ def _plain_header(rows: list[dict], index: int) -> bool:
     return False
 
 
+# ---------- items and levels ----------
+
+def _cell_items(segs: list[dict], row: dict, cell_id: int, src: dict, items: list, orphans: list) -> None:
+    """Split one bidder cell into items {text, qty, lines, kind, intro, cell, first} appended to `items`."""
+    in_list = False
+    current = items[-1] if items else None
+    for k, seg in enumerate(segs):
+        text = seg["text"]
+        where = {**src, "para": k, "text": text}
+        if ATTR.match(text):
+            if current is None:
+                orphans.append(where)
+            else:
+                current["lines"].append(text)
+            continue
+        if NOTE.match(text):
+            if current is None:
+                orphans.append(where)
+            else:
+                current["lines"].append(_note(text))
+            continue
+        first = k == 0
+        kind = (row["kind"] if first else "") or seg["kind"]
+        if not first and not kind and not in_list and current is not None and current["cell"] == cell_id:
+            kind = current["kind"]
+        name, qty = split_qty(text)
+        name = _inline_notes(name)
+        if not (first or seg["kind"] or qty or in_list or current is None):
+            current["lines"].append(text)
+            continue
+        if qty is None and first and row.get("qty"):
+            m = CELL_QTY.match(row["qty"])
+            if m:
+                qty = _qty_tuple(m.group(1), m.group(2) or row.get("unit") or "")
+        intro = bool(INTRO.search(name))
+        current = {"text": name, "qty": qty, "lines": [], "kind": kind or "none", "intro": intro, "cell": cell_id, "first": first,
+                   "noted": name.endswith(")"), "source": where, "each": bool(EACH.search(name)), "children": []}
+        items.append(current)
+        in_list = in_list or intro
+
+
+def _nest(items: list[dict], warnings: list[str]) -> list[dict]:
+    """Items -> tree by intro lines and list markers (see the module docstring). When the rows after an intro are marked
+    like the intro itself, its group is taken to run up to the next such intro (flagged in `warnings`)."""
+    roots: list[dict] = []
+    # a level: its items, their marker kind (None until the first one), the item that opened it, whether its items
+    # are lines of the opener's own cell (the level then ends with that cell)
+    stack = [{"children": roots, "kind": None, "parent": None, "incell": False}]
+    prev = None
+    for item in items:
+        k = item["kind"]
+        if item["first"]:
+            while len(stack) > 1 and stack[-1]["incell"]:
+                stack.pop()
+        while True:
+            top = stack[-1]
+            parent = top["parent"]
+            same_cell = parent is not None and not item["first"] and item["cell"] == parent["cell"]
+            if top["kind"] is None:
+                if parent is not None and k == parent["kind"] and not same_cell:
+                    if item["intro"]:
+                        stack.pop()
+                        continue
+                    top["guessed"] = True
+                    warnings.append(f"\"{parent['text']}\": các mục con đánh dấu giống nó, tạm coi là đến mục \"… gồm:\" kế tiếp")
+                top["kind"], top["incell"] = k, same_cell
+            elif top.get("guessed") and item["intro"] and k == top["kind"]:
+                stack.pop()
+                continue
+            elif k != top["kind"]:
+                if any(f["kind"] == k for f in stack[:-1]):
+                    stack.pop()
+                    continue
+                stack.append({"children": prev["children"], "kind": k, "parent": prev,
+                              "incell": not item["first"] and item["cell"] == prev["cell"]})
+            break
+        stack[-1]["children"].append(item)
+        if item["intro"]:
+            stack.append({"children": item["children"], "kind": None, "parent": item, "incell": False})
+        prev = item
+    return roots
+
+
+def _node(item: dict, level: int, path: str, machines: Optional[float], factor: float, warnings: list[str]) -> Node:
+    qty: Qty
+    if item["qty"]:
+        n, unit, raw = item["qty"]
+        total = n * factor * (machines or 1)
+        qty = {"n": total, "unit": unit, "raw": f"{_fmt(total)} {unit}".strip(), "per_machine": raw}
+    else:
+        qty = {"n": None, "unit": "", "raw": "", "per_machine": ""}
+        warnings.append(f"\"{item['text']}\": không ghi số lượng – cần điền")
+    node: Node = {"id": path, "text": item["text"], "lines": item["lines"], "qty": qty, "level": level, "intro": item["intro"],
+                  "children": [], "label": {}, "source": item["source"]}
+    # "each … includes:" groups: children are multiplied by the machine count only, never by the group's own count
+    inner = factor
+    if item["each"] and item["qty"]:
+        warnings.append(f"\"{item['text']}\": mục con ghi cho mỗi {item['qty'][1]} – đã nhân theo số máy chính, không nhân {_fmt(item['qty'][0])} {item['qty'][1]}, cần kiểm tra")
+    node["children"] = [_node(c, level + 1, f"{path}/{i}", machines, inner, warnings) for i, c in enumerate(item["children"], start=1)]
+    return node
+
+
+def _renumber(nodes: list[Node], prefix: str) -> None:
+    for i, node in enumerate(nodes, start=1):
+        node["id"] = f"{prefix}/{i}"
+        _renumber(node.get("children", []), node["id"])
+
+
