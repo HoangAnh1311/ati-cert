@@ -548,3 +548,150 @@ def _renumber(nodes: list[Node], prefix: str) -> None:
         _renumber(node.get("children", []), node["id"])
 
 
+# ---------- machines ----------
+
+def _machine_qty(text: str) -> Optional[Qty]:
+    m = MACHINE_QTY.match(text)
+    if not m:
+        return None
+    n, unit = float(m.group(1).replace(",", ".")), m.group(2) or ""
+    written = text[m.start(1):m.end(1)]
+    lead = re.search(r"0*" + re.escape(written) + r"$", text[:m.end(1)])
+    return {"n": n, "unit": unit, "raw": f"{lead.group(0) if lead else written} {unit}".strip(),
+            "per_machine": _squash(text.split(":", 1)[-1])}
+
+
+def _column_qty(row: dict) -> Optional[Qty]:
+    """The machine count from separate "Quantity" / "Unit" columns of its header row."""
+    m = CELL_QTY.match(row.get("qty") or "")
+    if not m or not row.get("qty"):
+        return None
+    unit = _squash(m.group(2) or row.get("unit") or "")
+    n = float(m.group(1).replace(",", "."))
+    return {"n": n, "unit": unit, "raw": f"{m.group(1)} {unit}".strip(), "per_machine": f"{m.group(1)} {unit}".strip()}
+
+
+def _header(row: dict) -> tuple[str, list[str], Qty]:
+    segs = list(row["offer"])
+    if segs and HEADING.match(segs[0]["text"]) and len(segs[0]["text"]) <= 60 and not HEADER_ATTR.match(segs[0]["text"]):
+        segs = segs[1:]
+    title, lines, qty = segs[0]["text"], [], {}
+    for seg in segs[1:]:
+        text = seg["text"]
+        found = _machine_qty(text)
+        if found:
+            qty = found
+        else:
+            lines.append(text)
+    return title, lines, qty or _column_qty(row) or {}
+
+
+def _stt(row: dict, names: dict[str, set], filename: str) -> str:
+    lead = re.match(r"\s*(\d+)(?:\s*\(.*\))?\s*$", row["stt"])
+    if lead:
+        return str(int(lead.group(1)))
+    keys = {_key(s["text"]) for s in (row["req"][:1] + row["offer"][:1])} - {""}
+    found = [stt for stt, ns in names.items() if keys & ns]
+    if len(found) == 1:
+        return str(int(found[0]))
+    m = re.match(r"\D{0,8}?(\d+)", filename.rsplit("/", 1)[-1])
+    return str(int(m.group(1))) if m else ""
+
+
+def _read(filename: str, data: bytes) -> tuple[list[dict], list[Source], list[str]]:
+    """Raw machines of one file: {stt, title, lines, qty, items, source}."""
+    doc = _Doc(data)
+    rows, names = _rows(doc)
+    machines, unplaced, warnings = [], [], []
+    current, section, intro_seen = None, None, False
+    for cell_id, row in enumerate(rows):
+        row["kind"] = _stt_kind(row["stt"])
+        src: Source = {"file": filename, "table": row["table"], "row": row["row"]}
+        if _machine_header(row, current, section) or _plain_header(rows, cell_id):
+            title, lines, qty = _header(row)
+            current = {"stt": _stt(row, names, filename), "title": title, "lines": lines, "qty": qty, "items": [], "config": False,
+                       "source": {**src, "text": _text(row["offer"])}}
+            machines.append(current)
+            section, intro_seen = None, False
+            continue
+        if current is None:
+            continue
+        heading = _is_heading(row)
+        if heading:
+            section = heading
+            current["config"] = current["config"] or heading == "config"
+            continue
+        note = _text(row.get("note")).strip()
+        for head, segs in _chunks(row["offer"]):
+            if head:
+                section = head
+                current["config"] = current["config"] or head == "config"
+                row = {**row, "kind": ""}
+            if section != "config":
+                if len(segs) == 1 and not current["qty"]:
+                    current["qty"] = _machine_qty(segs[0]["text"]) or {}
+                continue
+            if not current["items"] and segs and BARE_INTRO.match(segs[0]["text"]):
+                segs = segs[1:]
+                intro_seen = True
+            if not segs:
+                continue
+            if not intro_seen:
+                intro_seen = True
+                restates = _key(segs[0]["text"]).startswith(_key(current["title"])) and len(_key(current["title"])) >= 12
+                if (restates or INTRO.search(segs[0]["text"]) and not split_qty(segs[0]["text"])[1]) and not row["kind"]:
+                    segs = segs[1:]
+                    if not segs:
+                        continue
+                    row = {**row, "kind": ""}
+            before = len(current["items"])
+            _cell_items(segs, row, cell_id, src, current["items"], unplaced)
+            if note and len(current["items"]) > before:
+                current["items"][before]["lines"].append(note)
+                note = ""
+    # the same STT listed twice in one file (a summary table before the configuration tables): keep the one with content
+    keep = []
+    for m in machines:
+        twin = next((k for k in keep if k["stt"] and k["stt"] == m["stt"]), None)
+        if twin is None:
+            keep.append(m)
+        elif (m["config"] or m["items"]) and not (twin["config"] or twin["items"]):
+            keep[keep.index(twin)] = m
+        elif (m["config"] or m["items"]) and (twin["config"] or twin["items"]):
+            keep.append(m)
+    machines = keep
+    for m in machines:
+        if not m["config"]:
+            warnings.append(f"{filename}: STT {m['stt']} – không thấy phần cấu hình")
+    return machines, unplaced, warnings
+
+
+def _machine(raw: dict, warnings: list[str]) -> Machine:
+    mid = f"m{raw['stt']}" if raw["stt"] else f"m-{_key(raw['title'])[:16]}"
+    count = raw["qty"].get("n")
+    if count is None:
+        warnings.append(f"STT {raw['stt']}: không thấy số lượng máy")
+    tree = _nest(raw["items"], warnings)
+    children = [_node(item, 1, "", count, 1, warnings) for item in tree]
+    main = _main_body(children, raw["title"])
+    if main is not None:
+        children.remove(main)
+        children.insert(0, main)
+        main["main"] = True
+        if not main["qty"].get("raw") and raw["qty"]:
+            main["qty"] = {**raw["qty"], "raw": f"{_fmt(count)} {raw['qty']['unit']}".strip()} if count is not None else dict(raw["qty"])
+            warnings[:] = [w for w in warnings if not w.startswith(f"\"{main['text']}\": không ghi số lượng")]
+    elif not any(MAIN_BODY.match(n["text"]) for n in _walk(children)):
+        children.insert(0, {"text": "Máy chính", "main": True, "lines": [], "level": 1, "intro": False, "children": [], "label": {},
+                            "source": raw["source"], "qty": {**raw["qty"], "raw": f"{_fmt(count)} {raw['qty']['unit']}".strip()}
+                            if raw["qty"] and count is not None else
+                            {"n": None, "unit": "", "raw": "", "per_machine": ""}})
+    _renumber(children, mid)
+    return {"id": mid, "stt": raw["stt"], "title": raw["title"], "lines": raw["lines"], "qty": raw["qty"], "intro": MAIN_INTRO,
+            "children": children, "label": {}, "source": raw["source"]}
+
+
+BODY = re.compile(r"(?i)^\W*(?:(?:thân|khối)\s+(?:máy|tủ|nồi|đèn|bàn|ghế)|(?:máy|tủ|đèn|nồi|thiết\s*bị|bộ\s*máy)\s+chính)(?![^\W\d_])")
+GENERIC = {"máy", "hệ", "thống", "thiết", "bị", "bộ", "các", "loại", "và", "có", "kèm", "với", "cho", "dùng", "tự", "động", "theo", "dõi"}
+
+
