@@ -194,3 +194,98 @@ class _Doc:
         return out
 
 
+def _text(cell) -> str:
+    return " ".join(s["text"] for s in cell or [])
+
+
+def _labels(row) -> list[str]:
+    """Header text per grid column (a spanning cell repeats its text)."""
+    out, last = [], ""
+    for cell in row:
+        last = last if cell is None else _text(cell)
+        out.append(last)
+    return out
+
+
+def _columns(labels: list[str]) -> Optional[dict]:
+    """Column roles from a header row, or None when it is not the header of a configuration table."""
+    low = [_squash(h.lower()) for h in labels]
+    stt_cols = [i for i, h in enumerate(low) if re.fullmatch(r"\W*(?:stt|tt|số\s*tt|số\s*thứ\s*tự)(?:\W*(?:hsmt|hsdt|hđ|hợp\s*đồng|theo\s*\S+))?\W*", h)]
+    # "TT HSMT" / "contract item number" (the tender's numbering) wins over a table's own running "TT"
+    stt = next((i for i in stt_cols if re.search(r"hsmt|hsdt|hđ|hợp\s*đồng|theo", low[i])), stt_cols[0] if stt_cols else None)
+    aside = r"tham\s*chiếu|tài\s*liệu|ghi\s*chú|chứng\s*minh|seri|serial|\bsn\b|số\s*lô|\blot\b"
+    text_cols = [i for i, h in enumerate(low) if h and i != stt and not re.search(aside, h)
+                 and not re.fullmatch(r"\W*(?:số\s*lượng|sl|đvt|đơn\s*vị(?:\s*tính)?)\W*", h)]
+    offer = next((i for i in text_cols if re.search(r"hsdt|đáp\s*ứng|chào|đề\s*xuất|thực\s*tế|nhà\s*thầu", low[i])), None)
+    request = [i for i in text_cols if re.search(r"yêu\s*cầu|hsmt", low[i]) and i != offer]
+    if offer is None:
+        tender = [i for i in text_cols if re.search(r"hsmt|hsdt", low[i])]
+        plain = [i for i in tender if not re.search(r"yêu\s*cầu", low[i])]
+        if len(tender) >= 2 and plain:
+            offer = plain[-1]
+        elif len(text_cols) == 1 and re.search(r"c[ấầ]u\s*hình|nội\s*dung|đáp\s*ứng", low[text_cols[0]]):
+            offer = text_cols[0]
+        else:
+            named = [i for i in text_cols if re.search(r"tên\s*(?:thiết\s*bị|hàng|máy|sản\s*phẩm|vật\s*tư)|danh\s*mục|mô\s*tả|c[ấầ]u\s*hình", low[i])]
+            offer = named[0] if len(named) == 1 else None
+    if stt is None or offer is None:
+        return None
+    find = lambda pattern: next((i for i, h in enumerate(low) if re.fullmatch(pattern, h)), None)
+    return {"n": len(labels), "stt": stt, "offer": offer, "req": next((i for i in request if i != offer), None),
+            "qty": find(r"\W*(?:số\s*lượng|sl)(?:\s*\(.*\))?\W*"), "unit": find(r"\W*(?:đvt|đơn\s*vị(?:\s*tính)?)\W*"),
+            "note": find(r"\W*ghi\s*chú\W*")}
+
+
+def _rows(doc: _Doc) -> tuple[list[dict], dict[str, set]]:
+    """Rows of the configuration tables in reading order {stt, offer, req, qty, unit, table, row}, and the summary-table
+    names per STT (to find the STT of a machine row that has none). Without such a table, body paragraphs are rows."""
+    rows, names = [], {}
+    cols, t_index = None, -1
+    for kind, block in doc.blocks:
+        if kind != "t":
+            continue
+        t_index += 1
+        header = None
+        for i, r in enumerate(block[:3]):
+            found = _columns(_labels(r))
+            if not found and i + 1 < len(block) and len(block[i + 1]) == len(r):
+                # a two-row header ("Contents" spanning "E-HSMT requirement" | "E-HSDT offer"): read both rows per column
+                found = _columns([f"{a} {b}".strip() for a, b in zip(_labels(r), _labels(block[i + 1]))])
+                i = i + 1 if found else i
+            if found:
+                cols, header = found, i
+                break
+        if header is None and not (cols and len(block[0]) == cols["n"]):
+            cols = None
+        for i, r in enumerate(block):
+            first = _text(r[0]).strip() if r else ""
+            if re.fullmatch(r"\d+", first):
+                names.setdefault(first, set()).update(_key(c[0]["text"]) for c in r[1:] if c)
+            if cols is None or (header is not None and i <= header) or len(r) < cols["n"]:
+                continue
+            get = lambda k: (r[cols[k]] or []) if cols.get(k) is not None else []
+            if re.fullmatch(r"\(\d+\)", _text(get("stt")).strip()):
+                continue
+            rows.append({"stt": _text(get("stt")).strip(), "offer": get("offer"), "req": get("req"), "qty": _text(get("qty")).strip(),
+                         "note": get("note"),
+                         "unit": _text(get("unit")).strip(), "table": t_index, "row": i})
+    if not rows:
+        for k, (kind, seg) in enumerate(doc.blocks):
+            if kind != "p":
+                continue
+            last = rows[-1] if rows else None
+            if last and last["offer"][0]["bold"] and (HEADER_ATTR.match(seg["text"]) or MACHINE_QTY.match(seg["text"])):
+                last["offer"].append(seg)
+                continue
+            m = PARA_STT.match(seg["text"])
+            stt = (m.group(1) if m else "") or (seg["label"] if seg["kind"] == "n1" else "")
+            if m:
+                seg = {**seg, "text": seg["text"][m.end():]}
+            rows.append({"stt": stt, "offer": [seg], "req": [], "qty": "", "unit": "", "table": -1, "row": k, "para": True})
+    return rows, names
+
+
+def _key(text: str) -> str:
+    return re.sub(r"[^0-9a-zà-ỹđ]", "", nfc(text).lower())
+
+
