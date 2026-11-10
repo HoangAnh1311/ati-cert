@@ -289,3 +289,154 @@ def _key(text: str) -> str:
     return re.sub(r"[^0-9a-zà-ỹđ]", "", nfc(text).lower())
 
 
+# ---------- lines ----------
+
+def _qty_tuple(num: str, unit: str) -> tuple[float, str, str]:
+    """(count, unit exactly as written – "roll / pack", "Unit" –, as written)."""
+    unit = _squash(unit or "")
+    return float(num.replace(",", ".")), unit, f"{num} {unit}".strip()
+
+
+def _lower_first(text: str) -> str:
+    """The first word in lower case unless it is an acronym ("Integrated" -> "integrated", "USB" stays)."""
+    m = re.search(r"[^\W\d_]", text)
+    if m and text[m.start()].isupper() and text[m.start() + 1:m.start() + 2].islower():
+        return text[:m.start()] + text[m.start()].lower() + text[m.start() + 1:]
+    return text
+
+
+def _note(text: str) -> str:
+    """A note as printed: the source's own words and brackets; a provenance note ("Integrated into the main unit",
+    "Purchased in Vietnam", "Included items …") is not capitalised."""
+    text = text.strip()
+    inner = re.sub(r"^[\s(\[–—-]+", "", text)
+    return _lower_first(text) if PROVENANCE.match(inner) else text
+
+
+def _inline_notes(text: str) -> str:
+    """Provenance notes in brackets inside an item name are not capitalised: "Printer (Purchased in Vietnam)"."""
+    return re.sub(r"[(\[][^()\[\]]+[)\]]", lambda m: _note(m.group(0)), text)
+
+
+def _lead_note(rest: str) -> str:
+    """Text after the quantity: a leading bracket group becomes a note, plain words are bracketed."""
+    if rest[:1] in "([":
+        close = {"(": ")", "[": "]"}[rest[0]]
+        depth, end = 0, len(rest)
+        for k, ch in enumerate(rest):
+            depth += ch == rest[0]
+            depth -= ch == close
+            if depth == 0:
+                end = k + 1
+                break
+        return _note(rest[:end]) + rest[end:]
+    return rest if rest.endswith(":") else _note(rest)
+
+
+def split_qty(text: str) -> tuple[str, Optional[tuple[float, str, str]]]:
+    """(name as printed, quantity) of an item line: "Power cable: 01 unit (Integrated into the main unit)" ->
+    ("Power cable (integrated into the main unit)", (1, "unit", "01 unit")). A count after a dash ("… - 01 set, delivered …")
+    is read but the sentence is kept whole."""
+    m = QTY.search(text)
+    if m:
+        name, rest = text[:m.start()].rstrip(), text[m.end():].strip()
+        if rest[:1] in ",;.":
+            name += rest
+        elif rest:
+            name += " " + _lead_note(rest)
+        return name, _qty_tuple(m.group(1), m.group(2))
+    m = DASH_QTY.search(text)
+    if m:
+        return text, _qty_tuple(m.group(1), m.group(2))
+    m = TAIL_QTY.search(text)
+    if m:
+        return text[:m.start()].rstrip(), _qty_tuple(m.group(1), m.group(2))
+    return text, None
+
+
+def _fmt(n: float) -> str:
+    return f"{int(n):02d}" if float(n).is_integer() else f"{n:g}".replace(".", ",")
+
+
+def _is_heading(row: dict) -> Optional[str]:
+    """"config" / "other" when the row is a section heading, else None."""
+    cells = [row["offer"], row["req"]]
+    text = next((_text(c) for c in cells if c), "")
+    roman = bool(ROMAN.match(row["stt"]))
+    segs = row["offer"] or row["req"]
+    if not text or (not roman and len(segs) != 1):
+        return None
+    head = segs[0]["text"]
+    if len(head) > 80 or QTY.search(head) or MACHINE_QTY.match(head):
+        return None
+    if not (roman or HEADING.match(head)):
+        return None
+    return "config" if CONFIG.search(head) and not NOT_CONFIG.search(head) else "other"
+
+
+def _heading_seg(text: str) -> Optional[str]:
+    """A section heading written as a line inside a cell ("SUPPLIED CONFIGURATION:", "SPECIFICATIONS:")."""
+    if len(text) > 60 or QTY.search(text) or MACHINE_QTY.match(text) or not HEADING.match(text):
+        return None
+    letters = re.sub(r"[^\w]", "", text)
+    if not (text.rstrip().endswith(":") or (letters.isupper() and len(letters) > 3)):
+        return None
+    return "config" if CONFIG.search(text) and not NOT_CONFIG.search(text) else "other"
+
+
+def _chunks(segs: list[dict]) -> list[tuple[Optional[str], list[dict]]]:
+    """A cell split at the section headings written inside it: [(heading kind or None, segments)]."""
+    out: list = [(None, [])]
+    for k, seg in enumerate(segs):
+        head = _heading_seg(seg["text"]) if k > 0 or len(segs) > 1 else None
+        if head:
+            out.append((head, []))
+        else:
+            out[-1][1].append(seg)
+    return [c for c in out if c[0] or c[1]]
+
+
+def _machine_header(row: dict, current: Optional[dict], section: Optional[str]) -> bool:
+    segs = row["offer"]
+    if segs and HEADING.match(segs[0]["text"]) and len(segs[0]["text"]) <= 60 and not HEADER_ATTR.match(segs[0]["text"]):
+        segs = segs[1:]
+    if not segs or QTY.search(segs[0]["text"]) or HEADER_ATTR.match(segs[0]["text"]):
+        return False
+    attrs = sum(1 for s in segs if HEADER_ATTR.match(s["text"]))
+    # a count in the quantity column alone marks a machine only on a numbered row (items of a list have no STT)
+    counted = any(MACHINE_QTY.match(s["text"]) for s in segs[1:]) or (bool(_column_qty(row)) and bool(re.match(r"\s*\d+", row["stt"])))
+    if counted and attrs >= 1:
+        return True
+    return attrs >= 2 and section != "config" and (bool(re.fullmatch(r"\d+", row["stt"])) or current is None)
+
+
+def _plain_header(rows: list[dict], index: int) -> bool:
+    """A set may have no model or maker of its own: only its components do."""
+    row = rows[index]
+    segs = row["offer"]
+    if not segs or not re.fullmatch(r"\d+", row["stt"]):
+        return False
+    title = segs[0]["text"]
+    if (not any(c.isalpha() for c in title) or HEADING.match(title) or ATTR.match(title)
+            or MACHINE_QTY.match(title) or QTY.search(title) or MAIN_BODY.match(title)):
+        return False
+    inline = any(MACHINE_QTY.match(s["text"]) for s in segs[1:])
+    if not inline:
+        # A separate quantity column is also common on accessory rows. Bold is
+        # only supporting evidence here, interchangeable with matching titles.
+        same_name = row["req"] and _key(row["req"][0]["text"]) == _key(title)
+        if not _column_qty(row) or not (same_name or segs[0]["bold"]):
+            return False
+    # General requirements can intervene. Never borrow the next item's
+    # configuration, even if the current title is bold.
+    for i in range(index + 1, len(rows)):
+        following = rows[i]
+        if following["table"] != row["table"] or re.fullmatch(r"\d+", following["stt"]):
+            break
+        if _is_heading(following) == "config":
+            return True
+        if _machine_header(following, row, None):
+            break
+    return False
+
+
