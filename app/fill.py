@@ -242,3 +242,149 @@ def years(ai: dict) -> set:
     return {y for y in out if 1990 <= int(y) <= now}
 
 
+def _printed(value: str, text: str) -> bool:
+    target = _n(value)
+    return bool(target) and any(verify._span_hits(target, line, fold=True) for line in re.split(r"[\n|]", text or ""))
+
+
+def _own_lot(key: str, seg: dict, printed: set) -> bool:
+    """A decoded (10) LOT is the label's LOT unless the label prints a different numbering after its LOT marker (a printed
+    LOT is kept when the barcode is only a look-alike / one-slip variant of it: then the barcode corrects the read)."""
+    if key not in seg["bar"]["lot"]:
+        return False
+    return any(_fold(key) == _fold(p) or verify._lev_at_most(key, p, 2) for p in printed)
+
+
+def _barcodes(photo: dict) -> list[dict]:
+    """The photo's decoded symbols as {ref, lot, sn, year} dicts: app.barcode.fields() output (its per-symbol "items" keep
+    which LOT goes with which REF), the lists barcode.reconcile stores as ai["barcode"], or plain dicts."""
+    found = photo.get("barcode") or (photo.get("ai") or {}).get("barcode") or []
+    out = []
+    for b in [found] if isinstance(found, dict) else found:
+        if not isinstance(b, dict):
+            continue
+        if b.get("items"):
+            out += [{**i, "year": i.get("year") or str(i.get("prod_date") or "")[:4]} for i in b["items"] if isinstance(i, dict)]
+            continue
+        lists = {k: v for k, v in b.items() if k in ("ref", "lot", "sn") and isinstance(v, list)}
+        if not lists:
+            out.append(b)
+            continue
+        if all(len(v) <= 1 for v in lists.values()):
+            out.append({**{k: (v[0] if v else "") for k, v in lists.items()}, "year": b.get("year") or ""})
+        else:
+            out += [{k: value} for k, values in lists.items() for value in values] + [{"year": b.get("year") or ""}]
+    return out
+
+
+def _split(value: str) -> list[str]:
+    return verify.split_sns(value) or ([value] if _n(value) else [])
+
+
+def _not_code(raw: str, text: str, field: str = "") -> bool:
+    """A date ("2026", "2026-01-14", "026-09-30", the GS1 (11)/(17) YYMMDD) or the GTIN / a misread of it ((01) glued in
+    front) is never a REF / LOT / SN; neither is a UPC / EAN (valid check digit) as a REF / LOT."""
+    key = _n(raw)
+    fields = verify.gs1(text)
+    if re.fullmatch(r"(19|20)\d\d((0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01]))?", key) or key in {_n(fields.get(ai)) for ai in ("11", "17", "13", "15")}:
+        return True
+    if re.fullmatch(r"\s*\d{2,4}\s*[-./]\s*\d{1,2}\s*[-./]\s*\d{1,2}\s*", raw or "") or (field in ("ref", "lot") and _gtin(key)):
+        return True
+    if re.fullmatch(r"\d{6}", key) and int(key[2:4]) in range(1, 13) and re.search(rf"20{key[:2]}\D?{key[2:4]}\D?{key[4:]}", text):
+        return True
+    gtins = [_n(v) for ai, v in fields.items() if ai == "01"]
+    return key.isdigit() and len(key) >= 12 and any(verify._lev_at_most(key, g, 3) or verify._lev_at_most(key, "01" + g, 3) for g in gtins)
+
+
+def _model_ok(value: str, text: str) -> bool:
+    """A model counts only when the photo's own label prints it in its model field (after Model / Mod. / Type: / Product code…). A product name or series heading ("YC-200" over "OPHTHALMIC YAG LASER SYSTEM"), a REF / SN the AI put in the
+    model field, a model the request or the candidate list names, and a "Model:" on paperwork are no model."""
+    key = _fold(_n(value))
+    if not key or DOCUMENT.search(text):
+        return False
+    return any(f == "model" and _fold(_n(v)) == key for f, v in marked(text))
+
+
+def _segments(photo: dict, pos: int, request: set = frozenset()) -> list[dict]:
+    """The labels one photo shows, as segments {field: {norm: raw}}; a new REF in the transcript starts a new segment."""
+    ai = photo.get("ai") or {}
+    text = ai.get("text") or ""
+    try:
+        conf = float(ai.get("confidence", 1) if ai.get("confidence") is not None else 1)
+    except (TypeError, ValueError):
+        conf = 0.0
+    base = {"img": photo.get("id") or photo.get("filename"), "pos": pos, "maker": ai.get("maker") or "", "text": text,
+            "clear": conf >= CLEAR and "kiểm tra" not in (ai.get("check") or ""), "bar": defaultdict(set)}
+    new = lambda: {**base, "bar": defaultdict(set), "unmarked_model": set(), **{f: {} for f in ("ref", "lot", "sn", "model")}}  # noqa: E731
+    segs = [new()]
+    paper = bool(DOCUMENT.search(text))
+    for field, value in marked(text):
+        if field == "model" and paper:
+            continue
+        seg = segs[-1]
+        if field == "ref" and seg["ref"] and _fold(_n(value)) not in {_fold(k) for k in seg["ref"]}:
+            seg = new()
+            segs.append(seg)
+        seg[field].setdefault(_n(value), value)
+
+    def home(field: str, value: str, ref: str = "") -> dict:
+        key = _n(value)
+        for seg in segs:
+            if key in seg[field]:
+                return seg
+        for seg in segs:
+            if ref and _n(ref) in seg["ref"]:
+                return seg
+        return segs[0]
+
+    ref = (ai.get("ref") or "").strip()
+    refs = {_n(v) for f, v in marked(text) if f == "ref"}
+    if _n(ref) and (not text.strip() or _n(ref) in refs or (_fold(_n(ref)) in request and _printed(ref, text))):
+        home("ref", ref)["ref"].setdefault(_n(ref), ref)
+    for value in _split(ai.get("lot") or ""):
+        home("lot", value, ref)["lot"].setdefault(_n(value), value)
+    for value in [s for s in ai.get("sn_list") or [] if s] or ([ai["sn"]] if ai.get("sn") else []):
+        home("sn", value, ref)["sn"].setdefault(_n(value), value)
+    model = (ai.get("model") or "").strip()
+    if _n(model) and _model_ok(model, text):
+        home("model", model, ref)["model"].setdefault(_n(model), model)
+    elif _n(model):
+        segs[0]["unmarked_model"].add(model)
+    for code in _barcodes(photo):
+        seg = home("ref", code.get("ref") or "", code.get("ref") or ref) if code.get("ref") else home("ref", ref, ref)
+        for field in ("ref", "lot", "sn"):
+            if _n(code.get(field)):
+                seg[field].setdefault(_n(code[field]), str(code[field]).strip())
+                seg["bar"][field].add(_n(code[field]))
+    printed_lots = {_n(v) for f, v in marked(text, gs1=False) if f == "lot"}
+    for seg in segs:
+        for field in ("ref", "lot", "sn"):
+            for key in [k for k, raw in seg[field].items() if k not in seg["bar"][field] and _not_code(raw, text, field)]:
+                seg[field].pop(key)
+        if seg["lot"].keys() & printed_lots:
+            for key in [k for k in seg["lot"] if k not in printed_lots and not _own_lot(k, seg, printed_lots)]:
+                seg["lot"].pop(key)
+        for field in ("ref", "lot", "sn"):
+            keys = list(seg[field])
+            for key in keys:
+                inner = any(key != other and key in other for other in keys)
+                if inner or (field == "sn" and verify.placeholder(key)) or (field != "ref" and key in seg["ref"]):
+                    seg[field].pop(key, None)
+        for key in list(seg["lot"]):
+            if key in seg["sn"]:
+                seg["lot"].pop(key)
+        codes = {k for f in ("ref", "lot", "sn") for k in seg[f]}
+        for key in [k for k in seg["model"] if k in codes]:
+            seg["model"].pop(key)
+    return [s for s in segs if any(s[f] for f in ("ref", "lot", "sn", "model"))]
+
+
+def is_label(photo: dict) -> bool:
+    """A device label: not a shipping / package label ("Package: 1/6"), a sheet or an overview."""
+    ai = photo.get("ai") or {}
+    text = ai.get("text") or ""
+    if ai.get("photo", "tem") not in sequence.LABEL_PHOTOS or verify._is_shipping(text) or PACKAGE.search(text):
+        return False
+    return not sequence.is_paper(ai)
+
+
