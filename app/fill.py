@@ -499,3 +499,208 @@ def _pairs(segs: list[dict]) -> list[list[dict]]:
     return sorted(with_ref, key=lambda g: min(s["pos"] for s in g)) + ([[s for g in loose for s in g]] if loose else [])
 
 
+# ---------- the row ----------
+
+def _qty(node: dict) -> Optional[int]:
+    n = (node.get("qty") or {}).get("n")
+    try:
+        return int(n) if n and float(n) == int(n) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _suspect(value: str, seg: dict, entries: list[dict], row_maker: str) -> str:
+    """Why a model / REF read looks copied from the request's candidate list: the request line listing it belongs to a
+    maker the row's maker contradicts, or the photo shows another maker of the request (a misread maker that names no
+    maker of the request proves nothing)."""
+    key = _fold(_n(value))
+    owners = [e for e in entries if key in e["codes"]]
+    makers = [e["maker"] for e in owners if e["maker"]]
+    if not owners or len(makers) < len(owners):
+        return ""
+    known = {e["maker"] for e in entries if e["maker"]}
+    if seg["maker"] and not any(same_maker(seg["maker"], m) for m in makers) and any(same_maker(seg["maker"], m) for m in known):
+        return f"hãng trên tem “{seg['maker']}” khác hãng của mã này trong yêu cầu ({makers[0]})"
+    if row_maker and not any(same_maker(row_maker, m) is not False for m in makers):
+        return f"mã này thuộc hãng {makers[0]} trong yêu cầu, dòng này của hãng {row_maker}"
+    return ""
+
+
+def _near_request(key: str, request: set) -> str:
+    """The request code a model / REF read misses by one character (VRID for Virid): a misread, never printed as is."""
+    f = _fold(key)
+    if len(f) < 4 or f in request:
+        return ""
+    return next((c for c in sorted(request) if len(c) >= 4 and verify._lev_at_most(f, c, 1)), "")
+
+
+def _check_count(pairs: list[dict], units: Optional[int], flags: list) -> None:
+    """Distinct serials against the quantity: a surplus first drops lone reads accepted on format alone, then flags."""
+    if not units or not any(p["sn"] for p in pairs):
+        return
+    accepted = [(pair, item) for pair in pairs for item in pair["sn"] if item[1]]
+    if len(accepted) > units:
+        weak = sorted([a for a in accepted if a[1][2] == "c"], key=lambda a: len(a[1][0][a[1][1]]["photos"]))
+        for pair, item in weak[:len(accepted) - units]:
+            pair["sn"][pair["sn"].index(item)] = (item[0], "", "surplus")
+            flags.append(f"SN {_raw(item[0][item[1]])}: chỉ 1 ảnh đọc và dòng đã có nhiều SN hơn số lượng ({units}) – kiểm tra")
+        accepted = [(p, i) for p in pairs for i in p["sn"] if i[1]]
+        if len(accepted) > units:
+            flags.append(f"Đọc được {len(accepted)} SN nhưng số lượng là {units} – có thể chụp nhầm tem khác, kiểm tra")
+    if len(accepted) < units:
+        flags.append(f"Chỉ xác định được {len(accepted)}/{units} SN theo số lượng – kiểm tra các tem còn thiếu")
+
+
+def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[dict] = ()) -> LabelFields:
+    """The values to print for one certificate row from the label photos assigned to it (image dicts with their "ai").
+    row / machine: CertDraft nodes (row is the machine itself for the machine's own label).
+    others: the certificate's other machines, to catch a model / REF copied from them.
+    Returns LabelFields plus "pairs" (when the row has several REF pairs) and "candidates" {field: [values not printed]}."""
+    entries = catalog(machine)
+    for other in others or []:
+        entries += catalog(other)
+    mine = next((e for e in entries if e["node"] is row), entries[0])
+    chain = set(mine["chain"])
+    request = set().union(*[e["codes"] for e in entries if id(e["node"]) in chain])
+    row_maker = mine["maker"]
+
+    flags, candidates = [], defaultdict(list)
+    segs, year_reads = [], []
+    for pos, photo in enumerate(sequence.order([p for p in photos if p.get("ai") and is_label(p)])):
+        found = _segments(photo, pos, request)
+        segs += found
+        img = photo.get("id") or photo.get("filename")
+        bar_years = {str(b.get("year"))[:4] for b in _barcodes(photo) if _year_of(str(b.get("year") or ""))}
+        bar_years = {y for y in bar_years if int(y) <= _this_year()}
+        clear = bool(found) and found[0]["clear"]
+        for y in years(photo["ai"]) | bar_years:
+            year_reads.append((y, {"img": img, "pos": pos, "clear": clear}, y, y in bar_years))
+
+    for seg in segs:
+        for field in ("model", "ref"):
+            for key, raw in list(seg[field].items()):
+                why = _suspect(raw, seg, entries, row_maker)
+                if why:
+                    seg[field].pop(key)
+                    flags.append(f"{'Model' if field == 'model' else 'REF'} {raw}: nghi AI chép từ danh sách – {why}")
+                    candidates[field].append(raw)
+
+    def decide_all(groups: list[list[dict]], siblings: dict) -> list[dict]:
+        out = []
+        for group in groups:
+            pair = {}
+            for field in ("ref", "lot", "sn"):
+                pair[field] = []
+                for cluster in _clusters(_reads(group, field)):
+                    value, rule = _decide(cluster, [s for s in siblings.get(field, []) if s not in cluster], request)
+                    pair[field].append((cluster, value, rule))
+            out.append(pair)
+        return out
+
+    groups = _pairs(segs)
+    first = decide_all(groups, {})
+    confirmed = defaultdict(list)
+    for pair in first:
+        for field, items in pair.items():
+            confirmed[field] += [v for _, v, rule in items if rule in ("a", "b")]
+    decided = decide_all(groups, confirmed)
+
+    sn_values = {v for pair in decided for _, v, _ in pair["sn"] if v}
+    for pair in decided:
+        for key in [k for k in pair["lot"] if k[1] in sn_values]:
+            pair["lot"].remove(key)
+
+    units = _qty(row)
+    # several REF pairs with serials are sub-units of the row: each carries the row's quantity of serials
+    counted = [p for p in decided if p["sn"]]
+    for scope in ([[p] for p in counted] if len(counted) > 1 else [decided]):
+        _check_count(scope, units, flags)
+
+    names = {"ref": "REF", "lot": "LOT", "sn": "SN"}
+    pairs_out = []
+    for pi, pair in enumerate(decided):
+        out = Pair(ref="", lot=[], sn=[])
+        for field in ("ref", "lot", "sn"):
+            items = sorted(pair[field], key=lambda it: min(d["pos"] for d in it[0].values()))
+            for cluster, value, rule in items:
+                near = _near_request(value, request) if value and field == "ref" else ""
+                if near:
+                    flags.append(f"REF {_raw(cluster[value])}: lệch 1 ký tự so với mã trong yêu cầu – kiểm tra")
+                    candidates["ref"].append(_raw(cluster[value]))
+                    continue
+                if value:
+                    if field == "ref":
+                        if out["ref"]:
+                            flags.append(f"REF: một tem đọc ra nhiều REF ({out['ref']}, {_raw(cluster[value])}) – kiểm tra")
+                            candidates["ref"].append(_raw(cluster[value]))
+                            continue
+                        out["ref"] = _raw(cluster[value])
+                    else:
+                        out[field].append(_raw(cluster[value]))
+                    continue
+                candidates[field] += [_raw(d) for d in cluster.values()]
+                if rule == "surplus":
+                    continue
+                seen = ", ".join(f"{_raw(d)} ({len(d['photos'])} ảnh)" for d in sorted(cluster.values(), key=lambda d: -len(d["photos"])))
+                why = "các ảnh đọc khác nhau" if len(cluster) > 1 else "chỉ 1 ảnh đọc, không khớp yêu cầu hay dạng các giá trị cùng dòng"
+                flags.append(f"{names[field]} chưa chắc chắn ({why}): {seen}")
+        orphan = len(decided) > 1 and not any(s["ref"] for g in [groups[pi]] for s in g)
+        if orphan:
+            for field in ("lot", "sn"):
+                for value in out[field]:
+                    flags.append(f"{names[field]} {value}: không rõ thuộc REF nào trong dòng – kiểm tra")
+                    candidates[field].append(value)
+            continue
+        if out["ref"] or out["lot"] or out["sn"]:
+            pairs_out.append(out)
+
+    models = []
+    for cluster in _clusters(_reads(segs, "model")):
+        value, rule = _decide(cluster, [], request)
+        if value and _near_request(value, request):
+            flags.append(f"Model {_raw(cluster[value])}: lệch 1 ký tự so với model trong yêu cầu – kiểm tra")
+            candidates["model"].append(_raw(cluster[value]))
+        elif value:
+            models.append((_raw(cluster[value]), value))
+        else:
+            seen = ", ".join(f"{_raw(d)} ({len(d['photos'])} ảnh)" for d in cluster.values())
+            flags.append(f"Model chưa chắc chắn: {seen}")
+            candidates["model"] += [_raw(d) for d in cluster.values()]
+    if len(models) > 1:
+        listed = [m for m in models if _fold(m[1]) in request]
+        if len(listed) != 1:
+            flags.append(f"Tem có nhiều model khác nhau: {', '.join(m[0] for m in models)} – kiểm tra")
+            candidates["model"] += [m[0] for m in models]
+            models = []
+        else:
+            for m in models:
+                if m is not listed[0]:
+                    flags.append(f"Model {m[0]}: khác model trong yêu cầu – kiểm tra")
+                    candidates["model"].append(m[0])
+            models = listed
+    printed_models = {_fold(m[1]) for m in models}
+    for seg in segs:
+        for raw in sorted(seg["unmarked_model"]):
+            if _fold(_n(raw)) not in printed_models and raw not in candidates["model_unmarked"]:
+                candidates["model_unmarked"].append(raw)
+
+    year_out = []
+    for cluster in _clusters(year_reads):
+        value, rule = _decide(cluster, [], set())
+        if value:
+            year_out.append(value)
+        else:
+            seen = ", ".join(f"{v} ({len(d['photos'])} ảnh)" for v, d in cluster.items())
+            flags.append(f"Năm sản xuất chưa chắc chắn: {seen}")
+            candidates["year"] += list(cluster)
+
+    fields = LabelFields(model=models[0][0] if models else "", ref=pairs_out[0]["ref"] if pairs_out else "",
+                         lot=[v for p in pairs_out for v in p["lot"]], sn=[v for p in pairs_out for v in p["sn"]],
+                         year="; ".join(sorted(year_out)), flags=list(dict.fromkeys(flags)))
+    if len(pairs_out) > 1:
+        fields["pairs"] = pairs_out
+    if candidates:
+        fields["candidates"] = {k: list(dict.fromkeys(v)) for k, v in candidates.items()}
+    return fields
+
+
