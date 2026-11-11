@@ -388,3 +388,114 @@ def is_label(photo: dict) -> bool:
     return not sequence.is_paper(ai)
 
 
+# ---------- consensus ----------
+
+def _fits(value: str, siblings: Iterable[str]) -> bool:
+    """Same length and letter/digit shape as a confirmed sibling, sharing its first half (PS0745 next to PS0744)."""
+    for s in siblings:
+        if s != value and len(s) == len(value) and _shape(s) == _shape(value):
+            common = next((i for i, (a, b) in enumerate(zip(s, value)) if a != b), len(s))
+            if common >= max(2, len(value) // 2):
+                return True
+    return False
+
+
+def _class_ok(value: str, siblings: Iterable[str]) -> Optional[bool]:
+    """False when a look-alike character of value is a digit where every same-length sibling has a letter (or the
+    reverse), unless its neighbours are all of its own class (then the sibling is the odd one: Y2051179 beside Y2O51178);
+    None when no sibling has value's length."""
+    same = [s for s in siblings if len(s) == len(value) and s != value]
+    if not same:
+        return None
+    for i, c in enumerate(value):
+        classes = {s[i].isdigit() for s in same}
+        if c in LOOK and len(classes) == 1 and c.isdigit() != classes.pop():
+            near = {x.isdigit() for x in value[max(0, i - 1):i] + value[i + 1:i + 2]}
+            if near != {c.isdigit()}:
+                return False
+    return True
+
+
+def _decide(variants: dict, siblings: list[str], request: set) -> tuple[str, str]:
+    """(value, rule) for one cluster of reads equal up to look-alike characters; value "" when nothing can be printed.
+    variants: norm -> {"photos": set, "bar": bool, "clear": bool}."""
+    bar = [v for v, d in variants.items() if d["bar"]]
+    if len(bar) == 1:
+        return bar[0], "a"
+    if bar:
+        return "", ""
+    count = {v: len(d["photos"]) for v, d in variants.items()}
+    top = max(count.values())
+    tops = [v for v in variants if count[v] == top]
+    if len(tops) > 1:
+        tops = [v for v in tops if _class_ok(v, siblings)] if any(_class_ok(v, siblings) is not None for v in tops) else tops
+        if len(tops) != 1:
+            return "", ""
+    value = tops[0]
+    if top >= 2:
+        return (value, "b") if _class_ok(value, siblings) is not False else ("", "")
+    clear = variants[value]["clear"]
+    if clear and len(variants) == 1 and (_fold(value) in request or _fits(value, siblings)):
+        return value, "c"
+    if clear and len(variants) > 1 and _class_ok(value, siblings) and _fits(value, siblings):
+        return value, "c"
+    return "", ""
+
+
+def _clusters(reads: list[tuple[str, dict]], length_free: bool = False) -> list[dict]:
+    """Group reads (norm, segment) into look-alike clusters: norm -> {"photos", "bar", "clear", "raw", "pos"}."""
+    out = {}
+    for key, seg, raw, bar in reads:
+        group = out.setdefault(_fold(key), {})
+        d = group.setdefault(key, {"photos": set(), "bar": False, "clear": False, "raw": Counter(), "pos": seg["pos"]})
+        d["photos"].add(seg["img"])
+        d["bar"] = d["bar"] or bar
+        d["clear"] = d["clear"] or seg["clear"] or bar
+        d["raw"][raw] += 1
+        d["pos"] = min(d["pos"], seg["pos"])
+    return list(out.values())
+
+
+def _raw(d: dict) -> str:
+    return max(d["raw"], key=lambda r: (d["raw"][r], len(r)))
+
+
+def _reads(segs: list[dict], field: str) -> list[tuple]:
+    return [(k, s, raw, k in s["bar"][field]) for s in segs for k, raw in s[field].items()]
+
+
+# ---------- pairs ----------
+
+def _pairs(segs: list[dict]) -> list[list[dict]]:
+    """Segments of the same physical label: same REF up to look-alikes, or a shared LOT / SN when the REFs could be one
+    misread (one character apart) or one side has none. REF-less segments join the only pair."""
+    parent = list(range(len(segs)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    folds = [{_fold(k) for k in s["ref"]} for s in segs]
+    for i, a in enumerate(segs):
+        for j in range(i + 1, len(segs)):
+            b = segs[j]
+            if folds[i] & folds[j]:
+                parent[find(j)] = find(i)
+                continue
+            shared = any(len(k) >= 5 and (k in b["lot"] or k in b["sn"]) for k in list(a["lot"]) + list(a["sn"]))
+            close = not folds[i] or not folds[j] or any(verify._lev_at_most(x, y, 1) for x in folds[i] for y in folds[j])
+            if shared and close:
+                parent[find(j)] = find(i)
+    groups = defaultdict(list)
+    for i, s in enumerate(segs):
+        groups[find(i)].append(s)
+    with_ref = [g for g in groups.values() if any(s["ref"] for s in g)]
+    loose = [g for g in groups.values() if not any(s["ref"] for s in g)]
+    if len(with_ref) <= 1:
+        merged = (with_ref[0] if with_ref else []) + [s for g in loose for s in g]
+        return [sorted(merged, key=lambda s: s["pos"])] if merged else []
+    return sorted(with_ref, key=lambda g: min(s["pos"] for s in g)) + ([[s for g in loose for s in g]] if loose else [])
+
+
