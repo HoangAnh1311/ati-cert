@@ -704,3 +704,24 @@ def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[di
     return fields
 
 
+def label_lines(fields: dict, row: dict, main: bool = False) -> list[str]:
+    """The label lines to print under a row, in the inspector's order: Model (if the label prints one) else REF, LOT, SN,
+    Year of manufacture; several REF pairs each print REF / LOT / SN. A Model line the row already shows is not repeated; on the
+    machine row a label REF without model replaces the configuration's Model line (the caller drops that line)."""
+    shown = [m for line in row.get("lines") or [] for m in CODE_LINE.finditer(line)]
+    have_model = {_n(m.group(2)) for m in shown if not re.match(r"(?i)ref", m.group(1))}
+    have_ref = {_n(m.group(2)) for m in shown if re.match(r"(?i)ref", m.group(1))}
+    out = []
+    if fields.get("model") and _n(fields["model"]) not in have_model:
+        out.append(f"Model: {fields['model']}")
+    pairs = fields.get("pairs") or [{"ref": fields.get("ref", ""), "lot": fields.get("lot") or [], "sn": fields.get("sn") or []}]
+    for pair in pairs:
+        if pair.get("ref") and (len(pairs) > 1 or not fields.get("model")) and _n(pair["ref"]) not in have_ref:
+            out.append(f"REF: {pair['ref']}")
+        if pair.get("lot"):
+            out.append("LOT: " + "; ".join(pair["lot"]))
+        if pair.get("sn"):
+            out.append("SN: " + "; ".join(pair["sn"]))
+    if fields.get("year"):
+        out.append(f"Năm sản xuất: {fields['year']}")
+    return out
