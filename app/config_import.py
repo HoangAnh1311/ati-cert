@@ -695,3 +695,91 @@ BODY = re.compile(r"(?i)^\W*(?:(?:thân|khối)\s+(?:máy|tủ|nồi|đèn|bàn|
 GENERIC = {"máy", "hệ", "thống", "thiết", "bị", "bộ", "các", "loại", "và", "có", "kèm", "với", "cho", "dùng", "tự", "động", "theo", "dõi"}
 
 
+def _words(text: str) -> set:
+    return {w for w in re.findall(r"[^\W_]+", nfc(text).lower().split("(")[0] + " " + nfc(text).lower()) if len(w) > 1} - GENERIC
+
+
+def _walk(nodes):
+    for n in nodes:
+        yield n
+        yield from _walk(n.get("children", []))
+
+
+def _main_body(children: list, title: str):
+    """The source line describing the machine body itself – it is printed verbatim as the "Main unit" row: a level-1
+    "Main unit …" / "Main body …" / "Main cabinet …" line, or a first line naming the machine itself (not a group "… includes:")."""
+    found = next((c for c in children if BODY.match(c["text"]) or MAIN_BODY.match(c["text"])), None)
+    if found is not None:
+        return found
+    first = children[0] if children else None
+    if first is None:
+        return None
+    head = first["text"].split("(")[0]
+    # a group ("…, includes:") names the body only when it is a "Device …" line ("Holter monitor (…), includes:")
+    body = r"máy" if first["intro"] or first["children"] else r"máy|hệ\s*thống|thiết\s*bị"
+    if re.match(rf"(?i)^\W*(?:{body})\b", head) and _words(head) & _words(title):
+        return first
+    return None
+
+
+def _sort_key(stt: str):
+    return (0, int(stt)) if stt.isdigit() else (1, stt)
+
+
+def _expand(files: list[tuple[str, bytes]], warnings: list[str]) -> list[tuple[str, bytes]]:
+    """Word files inside .zip uploads are read as if uploaded one by one (in name order); other members are skipped."""
+    out = []
+    for name, data in files:
+        if data[:2] == b"PK" and not name.lower().endswith((".docx", ".docm", ".dotx")):
+            try:
+                with zipfile.ZipFile(BytesIO(data)) as z:
+                    if "[Content_Types].xml" not in z.namelist():
+                        members = sorted(n for n in z.namelist() if n.lower().endswith((".docx", ".doc")) and not n.split("/")[-1].startswith(("~$", "._")))
+                        if not members:
+                            warnings.append(f"{name}: không có file Word nào trong file nén")
+                        out += [(f"{name}/{n}", z.read(n)) for n in members]
+                        continue
+            except zipfile.BadZipFile:
+                pass
+        out.append((name, data))
+    return out
+
+
+def _safe_read(name: str, data: bytes, warnings: list[str]) -> tuple[list[dict], list[Source], list[str]]:
+    try:
+        raws, lost, notes = _read(name, data)
+    except Exception as exc:
+        warnings.append(f"{name}: không đọc được file ({'file .doc cần LibreOffice' if data[:2] != b'PK' else type(exc).__name__}) – hãy lưu lại dạng .docx")
+        return [], [], []
+    if not raws:
+        notes = notes + [f"{name}: không tìm thấy máy nào trong file – kiểm tra lại bố cục"]
+    return raws, lost, notes
+
+
+def machines_in(files: list[tuple[str, bytes]]) -> list[dict]:
+    """Main machines found in the files, sorted by STT: [{stt, title, file}]."""
+    out, ignored = [], []
+    for name, data in _expand(files, ignored):
+        out += [{"stt": m["stt"], "title": m["title"], "file": name} for m in _safe_read(name, data, ignored)[0]]
+    return sorted(out, key=lambda m: _sort_key(m["stt"]))
+
+
+def parse(files: list[tuple[str, bytes]], stts: Optional[list[str]] = None) -> CertDraft:
+    """Configuration files -> CertDraft with the chosen machines (all when `stts` is None), sorted by STT."""
+    wanted = None if stts is None else {str(s).strip().lstrip("0") or "0" for s in stts}
+    machines, unplaced, warnings, used = [], [], [], []
+    for name, data in _expand(files, warnings):
+        raws, lost, notes = _safe_read(name, data, warnings)
+        picked = [m for m in raws if wanted is None or (m["stt"].lstrip("0") or "0") in wanted]
+        if picked or wanted is None:
+            used.append(name)
+            unplaced += lost
+            warnings += notes
+        machines += [_machine(m, warnings) for m in picked]
+    seen = {}
+    for m in machines:
+        if m["stt"] in seen:
+            warnings.append(f"STT {m['stt']} có trong hai file: {seen[m['stt']]} và {m['source'].get('file')}")
+        seen[m["stt"]] = m["source"].get("file")
+    machines.sort(key=lambda m: _sort_key(m["stt"]))
+    return {"machines": machines, "unplaced": unplaced, "warnings": warnings, "files": used}
