@@ -302,3 +302,132 @@ def layout(draft: CertDraft, hd: bool = False) -> dict:
     return {"hd": hd, "rows": rows, "appendix": appendix}
 
 
+# ---------- docx ----------
+
+_RPR_ORDER = ["rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss",
+              "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs",
+              "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout",
+              "specVanish", "oMath"]
+_PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers",
+              "pBdr", "shd", "tabs", "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE",
+              "autoSpaceDN", "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+              "suppressOverlap", "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle",
+              "rPr", "sectPr", "pPrChange"]
+_TCPR_ORDER = ["cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap", "tcMar", "textDirection",
+               "tcFitText", "vAlign", "hideMark", "headers", "cellIns", "cellDel", "cellMerge", "tcPrChange"]
+
+
+def _put(parent, tag: str, order: List[str], attrs: Optional[dict] = None):
+    """Set child w:<tag> of parent (replacing an existing one) at its schema position."""
+    old = parent.find(qn(f"w:{tag}"))
+    if old is not None:
+        parent.remove(old)
+    el = parent.makeelement(qn(f"w:{tag}"), {qn(f"w:{k}"): v for k, v in (attrs or {}).items()})
+    rank = order.index(tag)
+    for i, child in enumerate(parent):
+        name = child.tag.split("}")[-1]
+        if name in order and order.index(name) > rank:
+            parent.insert(i, el)
+            return el
+    parent.append(el)
+    return el
+
+
+def _drop(parent, *tags):
+    for tag in tags:
+        for el in parent.findall(qn(f"w:{tag}")):
+            parent.remove(el)
+
+
+def _rpr_of(p):
+    r = p.find(qn("w:r"))
+    rpr = r.find(qn("w:rPr")) if r is not None else None
+    if rpr is None:
+        ppr = p.find(qn("w:pPr"))
+        rpr = ppr.find(qn("w:rPr")) if ppr is not None else None
+    if rpr is None:
+        return p.makeelement(qn("w:rPr"), {})
+    rpr = copy.deepcopy(rpr)
+    rpr.tag = qn("w:rPr")
+    _drop(rpr, "rStyle", "highlight", "shd", "u", "vanish")
+    return rpr
+
+
+def _ppr_of(p):
+    ppr = p.find(qn("w:pPr"))
+    ppr = copy.deepcopy(ppr) if ppr is not None else p.makeelement(qn("w:pPr"), {})
+    _drop(ppr, "pStyle", "numPr", "ind", "pPrChange", "sectPr")
+    return ppr
+
+
+class _Proto:
+    """Formatting of the template's first machine row, per column: cell properties, paragraph properties, run properties."""
+
+    def __init__(self, tr, ncols):
+        tcs = tr.findall(qn("w:tc"))[:ncols]
+        tcs += [tcs[-1]] * (ncols - len(tcs))
+        self.tcpr = []
+        self.ppr, self.rpr, self.title_ppr, self.title_rpr = [], [], [], []
+        for tc in tcs:
+            tcpr = tc.find(qn("w:tcPr"))
+            tcpr = copy.deepcopy(tcpr) if tcpr is not None else tc.makeelement(qn("w:tcPr"), {})
+            _drop(tcpr, "vMerge", "gridSpan", "hMerge", "cnfStyle", "tcPrChange")
+            self.tcpr.append(tcpr)
+            ps = tc.findall(qn("w:p")) or [tc.makeelement(qn("w:p"), {})]
+            body = ps[1] if len(ps) > 1 else ps[0]
+            self.title_ppr.append(_ppr_of(ps[0]))
+            self.title_rpr.append(_rpr_of(ps[0]))
+            self.ppr.append(_ppr_of(body))
+            rpr = _rpr_of(body)
+            if len(ps) == 1:
+                _drop(rpr, "b")
+            self.rpr.append(rpr)
+
+
+def _run(rpr_proto, text: str, style: str, flagged: bool):
+    rpr = copy.deepcopy(rpr_proto)
+    _drop(rpr, "i", "iCs")
+    if style == "b":
+        _put(rpr, "b", _RPR_ORDER)
+        _put(rpr, "bCs", _RPR_ORDER)
+    else:
+        _drop(rpr, "b")
+    if style == "i":
+        _put(rpr, "i", _RPR_ORDER)
+        _put(rpr, "iCs", _RPR_ORDER)
+    if flagged:
+        _put(rpr, "shd", _RPR_ORDER, {"val": "clear", "color": "auto", "fill": HIGHLIGHT})
+    r = rpr.makeelement(qn("w:r"), {})
+    r.append(rpr)
+    t = r.makeelement(qn("w:t"), {})
+    t.text = docgen._xml_text(text)
+    t.set(SPACE, "preserve")
+    r.append(t)
+    return r
+
+
+def _paragraph(ppr, rpr, segs, indent: int = 0):
+    ppr = copy.deepcopy(ppr)
+    if indent:
+        _put(ppr, "ind", _PPR_ORDER, {"left": str(INDENT * indent)})
+    p = ppr.makeelement(qn("w:p"), {})
+    p.append(ppr)
+    for text, style, flag in segs:
+        if text:
+            p.append(_run(rpr, text, style, bool(flag)))
+    return p
+
+
+def _cell(proto: _Proto, col: int, paragraphs, merge: Optional[str] = None, shade: bool = False):
+    tc = proto.tcpr[col].makeelement(qn("w:tc"), {})
+    tcpr = copy.deepcopy(proto.tcpr[col])
+    if merge:
+        _put(tcpr, "vMerge", _TCPR_ORDER, {"val": "restart"} if merge == "restart" else None)
+    if shade:
+        _put(tcpr, "shd", _TCPR_ORDER, {"val": "clear", "color": "auto", "fill": HIGHLIGHT})
+    tc.append(tcpr)
+    for p in paragraphs or [_paragraph(proto.ppr[col], proto.rpr[col], [])]:
+        tc.append(p)
+    return tc
+
+
