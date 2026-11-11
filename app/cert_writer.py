@@ -204,3 +204,101 @@ def label_lines(lines: List[str], label: LabelFields) -> List[list]:
     return result
 
 
+def _italic_tail(text: str) -> list:
+    at = intro_tail(text)
+    if at < 0:
+        return [(text, "", None)]
+    return [s for s in ((text[:at], "", None), (text[at:], "i", None)) if s[0]]
+
+
+def node_lines(node: Node) -> List[list]:
+    """First line ("- " from level 2), the label-filled lines, and the intro wording (italic) of a row with children."""
+    level = node.get("level") or 1
+    text = (BULLET if level >= 2 else "") + _nfc(node.get("text"))
+    lines = [_nfc(line) for line in node.get("lines") or []]
+    body = label_lines(lines, node.get("label") or {})
+    tail = bool(lines) and intro_tail(lines[-1]) >= 0
+    if tail:
+        last = next(i for i in range(len(body) - 1, -1, -1) if body[i] == [(lines[-1], "", None)])
+        body[last] = _italic_tail(lines[-1])
+    rows = [_italic_tail(text)] + body
+    if (node.get("intro") or node.get("children")) and intro_tail(text) < 0 and not tail:
+        rows.append([(DEFAULT_INTRO, "i", None)])
+    return rows
+
+
+def machine_lines(m: Machine) -> List[list]:
+    lines = [_nfc(line) for line in m.get("lines") or []]
+    return ([[(_nfc(m.get("title")).strip(), "b", None)]] + label_lines(lines, m.get("label") or {})
+            + [[(_nfc(m.get("intro") or DEFAULT_INTRO).strip(), "i", None)]])
+
+
+def _walk(nodes: List[Node]):
+    for n in nodes or []:
+        yield n
+        yield from _walk(n.get("children"))
+
+
+def _children(m: Machine) -> List[Node]:
+    """The machine's rows; the first one is its main-body row ("Main body", "Main unit …" verbatim from the source), so a
+    plain "Main unit" row is added only for a machine without rows."""
+    return list(m.get("children") or []) or [{"id": f"{m.get('id', '')}/1", "text": MAIN_ROW, "level": 1, "qty": dict(m.get("qty") or {})}]
+
+
+def warnings(draft: CertDraft) -> List[str]:
+    """Rows printed without a quantity (left empty and highlighted, never invented)."""
+    out = []
+    for m in draft.get("machines") or []:
+        if not ((m.get("qty") or {}).get("raw") or "").strip():
+            out.append(f"Máy STT {m.get('stt', '')} “{m.get('title', '')}”: không có số lượng.")
+        for n in _walk(_children(m)):
+            if not ((n.get("qty") or {}).get("raw") or "").strip():
+                out.append(f"Máy STT {m.get('stt', '')}, dòng “{n.get('text', '')}”: không có số lượng.")
+    return out
+
+
+QTY = re.compile(r"(\d+)\s*([^\d\s].*)?")
+
+
+def _printed_qty(raw: str) -> str:
+    """A quantity as certificates write it, "1 Set" -> "01 set": two digits, unit not capitalised, the unit word kept."""
+    m = QTY.fullmatch((raw or "").strip())
+    if not m:
+        return raw or ""
+    unit = m.group(2) or ""
+    if unit[:1].isupper() and unit[1:2].islower():
+        unit = unit[0].lower() + unit[1:]
+    return f"{int(m.group(1)):02d} {unit}".strip()
+
+
+def layout(draft: CertDraft, hd: bool = False) -> dict:
+    """{"hd": bool, "rows": [{"id", "kind", "stt", "hd", "merge", "span", "indent", "lines", "qty"}]}."""
+    machines = list(draft.get("machines") or [])
+    hd = hd or any((m.get("stt_hd") or "").strip() for m in machines)
+    rows, appendix = [], []
+
+    def for_print(part, title, main):
+        label = part.get("label") or {}
+        sns = docgen._uniq(label.get("sn") or [])
+        if not docgen.needs_appendix(sns):
+            return part
+        qty = _printed_qty((part.get("qty") or {}).get("raw", ""))
+        caption = f"{title}: {qty}" if qty else title
+        appendix.append(docgen._appendix_entry(caption, docgen._code_line(label, main), sns))
+        return {**part, "label": {**label, "sn": [docgen.PHU_LUC_NOTE]}}
+
+    for index, m in enumerate(machines, start=1):
+        stt = str(index) if hd else (m.get("stt") or "")
+        m = for_print(m, f"{stt or index}. {m.get('title', '')}", True)
+        rows.append({"id": m.get("id", ""), "kind": "machine", "stt": stt, "hd": m.get("stt_hd") or m.get("stt") or "",
+                     "merge": None, "span": 1, "indent": 0, "lines": machine_lines(m), "qty": _printed_qty((m.get("qty") or {}).get("raw", ""))})
+        kids = list(_walk(_children(m)))
+        for i, n in enumerate(kids):
+            n = for_print(n, f"{stt or index}.{i + 1} {n.get('text', '')}", False)
+            level = n.get("level") or 1
+            rows.append({"id": n.get("id", ""), "kind": "node", "level": level, "stt": "", "hd": "",
+                         "merge": "restart" if i == 0 else "continue", "span": len(kids) if i == 0 else 0,
+                         "indent": max(0, level - 2), "lines": node_lines(n), "qty": _printed_qty((n.get("qty") or {}).get("raw", ""))})
+    return {"hd": hd, "rows": rows, "appendix": appendix}
+
+
