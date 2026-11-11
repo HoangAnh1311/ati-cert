@@ -130,3 +130,115 @@ def catalog(machine: dict) -> list[dict]:
     return out
 
 
+# ---------- one photo -> label segments ----------
+
+def _value(field: str, rest: str) -> str:
+    rest = re.sub(r"^\s*/[^:：]{0,25}[:：]", "", rest)
+    rest = LEAD.sub("", rest)
+    if field == "model":
+        stop = min([m.start() for rx in MARKS.values() for m in rx.finditer(rest)] + [len(rest)])
+        words = re.split(r"\s+", re.split(r"\s{2,}|[;,|]", rest[:stop])[0].strip())[:4]
+        value = " ".join(w for w in words if w).strip(" .:-")
+        return value if len(_n(value)) >= 2 and _n(value) not in WORDS else ""
+    m = VALUE.match(rest)
+    value = m.group(0) if m else ""
+    if _n(value) in WORDS or len(_n(value)) < (3 if field == "ref" else 4):
+        return ""
+    if field in ("lot", "sn") and not re.search(r"\d", value):
+        return ""
+    return value
+
+
+def marked(text: str, gs1: bool = True) -> list[tuple[str, str]]:
+    """(field, raw value) in reading order: values after REF / LOT / SN / Model markers (a marker alone on its line takes
+    the next line) and GS1 (10) (21) (240). Codes listed under "Use only with …" name other devices and are skipped."""
+    out = []
+    lines = re.split(r"[\n|]", text or "")
+    skip = set()
+    for k, line in enumerate(lines):
+        if USE_WITH.search(line):
+            skip.add(k)
+            for step in (1, -1):
+                j = k + step
+                while 0 <= j < len(lines) and (BULLET.match(lines[j]) or not lines[j].strip()):
+                    skip.add(j)
+                    j += step
+    for k, line in enumerate(lines):
+        if k in skip:
+            continue
+        hits = []
+        for field, rx in MARKS.items():
+            for m in rx.finditer(line):
+                if field == "sn" and line[m.start():m.end()] == "(21)":
+                    continue
+                value = _value(field, line[m.end():])
+                alone = not LEAD.sub("", line[m.end():]).strip() and not line[:m.start()].strip(" 0123456789xX")
+                for nxt in lines[k + 1:k + 3] if not value and alone else []:
+                    if any(rx2.search(nxt) for rx2 in MARKS.values()):
+                        break
+                    value = _value(field, nxt)
+                    if value and not (field != "sn" and _gtin(_n(value))):
+                        break
+                    value = ""
+                if value:
+                    hits.append((m.start(), field, value))
+        if gs1:
+            for m in verify.GS1.finditer(line):
+                if m.group(1) in GS1_FIELD and len(_n(m.group(2))) >= 3:
+                    hits.append((m.start(), GS1_FIELD[m.group(1)], m.group(2)))
+        out += [(f, v) for _, f, v in sorted(hits)]
+    return out
+
+
+def _gtin(key: str) -> bool:
+    """A UPC / EAN / GTIN: 12-14 digits with a valid GS1 check digit."""
+    if not (key.isdigit() and 12 <= len(key) <= 14):
+        return False
+    body = [int(c) for c in key[:-1]][::-1]
+    return (10 - sum(d * (3 if i % 2 == 0 else 1) for i, d in enumerate(body)) % 10) % 10 == int(key[-1])
+
+
+def _year_of(value: str) -> str:
+    m = re.fullmatch(r"\s*((?:19|20)\d\d)\b.*", value or "")
+    return m.group(1) if m else ""
+
+
+def _symbol_date(ai: dict, text: str) -> str:
+    """The year of a date printed next to the factory symbol, which a transcript cannot show: the AI's mfg_date counts only
+    when the label prints it as a full date (with its month) on a line of its own, it is the label's only unmarked full
+    date (with two, one is the expiry hourglass), and no expiry, LOT or SN reading claims it."""
+    raw = (ai.get("mfg_date") or "").strip()
+    if not FULL_DATE.fullmatch(raw) or raw == (ai.get("exp_date") or "").strip() or STERILE.search(text) or DOCUMENT.search(text):
+        return ""
+    if any(_n(raw) and _n(raw) in _n(ai.get(k) or "") for k in ("lot", "sn")):
+        return ""
+    lines = [line.strip() for line in re.split(r"[\n|]", text)]
+    unmarked = [line for line in lines if FULL_DATE.fullmatch(line)]
+    if len(unmarked) != 1 or _n(unmarked[0]) != _n(raw):
+        return ""
+    at = text.find(unmarked[0])
+    if EXPIRY.search(text[max(0, at - 40):at].rstrip()) or verify.gs1(text).get("17"):
+        return ""
+    m = FULL_DATE.fullmatch(raw)
+    return m.group(1) or m.group(4)
+
+
+def years(ai: dict) -> set:
+    """Manufacturing years the label states explicitly: GS1 (11)YYMMDD, a date after a manufacturing marker (MFG, Mfd, Date
+    of manufacture, NSX, Year of manufacture…), or the date beside the factory symbol (_symbol_date). Expiry dates, LOT / SN values
+    that look like dates, a bare year and undated labels give none; never a future year."""
+    text = ai.get("text") or ""
+    now, out = _this_year(), set()
+    date = re.fullmatch(r"(\d{2})(\d{2})\d{2}", verify.gs1(text).get("11", ""))
+    if date and 1 <= int(date.group(2)) <= 12:
+        out.add("20" + date.group(1))
+    for m in DATE.finditer(text):
+        before = text[max(0, m.start() - 40):m.start()]
+        if MFG.search(before) and not EXPIRY.search(before):
+            out.add(m.group(1) or m.group(3))
+    symbol = _symbol_date(ai, text)
+    if symbol:
+        out.add(symbol)
+    return {y for y in out if 1990 <= int(y) <= now}
+
+
