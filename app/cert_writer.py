@@ -556,3 +556,219 @@ def build(draft: CertDraft, template: Optional[bytes] = None, info: Optional[dic
     return buf.getvalue()
 
 
+# ---------- HTML ----------
+
+PREVIEW_CSS = """.cert-table{border-collapse:collapse;width:100%}.cert-table td,.cert-table th{border:1px solid #444;padding:2px 6px;vertical-align:middle}
+.cert-table td.stt,.cert-table td.qty,.cert-table th{text-align:center}.cert-table .line{margin:1px 0}.cert-table .lvl3{padding-left:1.5em}
+.cert-table .lvl4{padding-left:3em}.cert-table .from-label{color:#0645ad}.cert-table .flagged{color:#c00;background:#ff0;font-weight:bold}"""
+
+
+def _seg_html(text, style, flag) -> str:
+    out = html.escape(text, quote=False)
+    if style == "b":
+        return f"<b>{out}</b>"
+    if style == "i":
+        return f"<i>{out}</i>"
+    if style == "label":
+        if flag:
+            return f'<span class="from-label flagged" title="{html.escape(flag)}">{out}</span>'
+        return f'<span class="from-label">{out}</span>'
+    return out
+
+
+def preview_html(draft: CertDraft) -> str:
+    """The result table of the certificate as HTML: merged STT cells as rowspan, label values in .from-label, flagged
+    values also in .flagged (title = the doubt)."""
+    plan = layout(draft)
+    head = "<th>STT</th>" + ("<th>STT theo HĐ</th>" if plan["hd"] else "") + "<th>Tên hàng, chủng loại</th><th>Số lượng</th>"
+    rows = []
+    for row in plan["rows"]:
+        cells = []
+        stt_cols = [row["stt"]] + ([row["hd"] if row["kind"] == "machine" else ""] if plan["hd"] else [])
+        for value in stt_cols:
+            if row["kind"] == "machine":
+                cells.append(f'<td class="stt">{html.escape(value)}</td>')
+            elif row["span"]:
+                cells.append(f'<td class="stt merged" rowspan="{row["span"]}"></td>')
+        lvl = f" lvl{row['level']}" if row["kind"] == "node" and row["level"] >= 3 else ""
+        lines = "".join(f'<div class="line{lvl}">{"".join(_seg_html(*s) for s in segs) or "&nbsp;"}</div>' for segs in row["lines"])
+        qty = html.escape(row["qty"])
+        missing = "" if row["qty"].strip() else ' flagged no-qty" title="Không có số lượng trong cấu hình'
+        cells.append(f'<td class="name">{lines}</td><td class="qty{missing}">{qty}</td>')
+        kind = "machine" if row["kind"] == "machine" else f"node level{row['level']}"
+        node_id = html.escape(row["id"])
+        rows.append(f'<tr class="{kind}" data-node="{node_id}" data-id="{node_id}">{"".join(cells)}</tr>')
+    appendix = ""
+    if plan["appendix"]:
+        body = etree.Element(qn("w:body"))
+        docgen._add_appendix(body, plan["appendix"])
+        appendix = draft_export._blocks_html(body, set())
+    return (f'<div class="cert-preview"><style>{PREVIEW_CSS}</style><table class="cert-table"><thead><tr data-node="">{head}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>{appendix}</div>')
+
+
+# ---------- reading a finished certificate ----------
+
+def _cell_lines(tc) -> List[tuple]:
+    """[(text, left indent in twips)] of a cell: one per paragraph / manual line break, blank lines dropped."""
+    out = []
+    for p in tc.iter(qn("w:p")):
+        ind = p.find(qn("w:pPr") + "/" + qn("w:ind"))
+        left = 0
+        if ind is not None:
+            raw = ind.get(qn("w:left")) or ind.get(qn("w:start")) or "0"
+            left = int(raw) if re.fullmatch(r"-?\d+", raw) else 0
+        parts = [""]
+        for r in p.iter(qn("w:r")):
+            for child in r:
+                if child.tag == qn("w:t"):
+                    parts[-1] += child.text or ""
+                elif child.tag == qn("w:tab"):
+                    parts[-1] += "\t"
+                elif child.tag == qn("w:noBreakHyphen"):
+                    parts[-1] += "-"
+                elif child.tag == qn("w:cr") or (child.tag == qn("w:br") and child.get(qn("w:type")) in (None, "textWrapping")):
+                    parts.append("")
+        out.extend((_nfc(s).strip(), left) for s in parts if s.strip())
+    return out
+
+
+def _grid_cells(tr) -> dict:
+    """{grid column: tc} of a row (gridSpan aware)."""
+    out, col = {}, 0
+    for tc in tr.findall(qn("w:tc")):
+        span = tc.find(qn("w:tcPr") + "/" + qn("w:gridSpan"))
+        n = int(span.get(qn("w:val"))) if span is not None and (span.get(qn("w:val")) or "").isdigit() else 1
+        out[col] = tc
+        col += n
+    return out
+
+
+def vmerge(tc) -> Optional[str]:
+    vm = tc.find(qn("w:tcPr") + "/" + qn("w:vMerge")) if tc is not None else None
+    return None if vm is None else (vm.get(qn("w:val")) or "continue")
+
+
+def qty_of(raw: str) -> Qty:
+    raw = (raw or "").strip()
+    m = re.match(r"^(\d+(?:[.,]\d+)?)\s*(.*)$", raw)
+    if not m:
+        return {"n": None, "unit": raw, "raw": raw}
+    return {"n": float(m.group(1).replace(",", ".")), "unit": m.group(2).strip(), "raw": raw}
+
+
+def split_label(lines: List[str]) -> tuple:
+    """(lines kept, LabelFields) of a printed row: REF / LOT / SN / year lines move to the label; Model lines stay and
+    their (first) value is the label's model. Label lines with no value stay as written."""
+    kept, label = [], {}
+    refs, lots, sns, years = [], [], [], []
+    for line in lines:
+        key, value = _split_kv(line)
+        field = label_field(key, value) if key is not None else None
+        if field is None or not value:
+            kept.append(line)
+        elif field == "model":
+            kept.append(line)
+            label.setdefault("model", value)
+        elif field == "year":
+            years.append(value)
+        else:
+            {"ref": refs, "lot": lots, "sn": sns}[field].extend(_values(value))
+    if refs:
+        label["ref"] = "; ".join(refs)
+    if lots:
+        label["lot"] = lots
+    if sns:
+        label["sn"] = sns
+    if years:
+        label["year"] = "; ".join(years)
+    return kept, label
+
+
+def _bullet(text: str, left: int) -> tuple:
+    """(level, text without bullet) of a child row's first line."""
+    m = re.match(r"^([-–—+•*])\s*", text)
+    if not m:
+        return 1, text
+    level = 2 + max(0, round(left / INDENT))
+    if m.group(1) == "+":
+        level = max(level, 3)
+    return level, text[m.end():]
+
+
+def read_final(docx: bytes) -> CertDraft:
+    """A finished certificate's result table as a CertDraft (machines in document order, child levels, quantities,
+    label values split out into `label`)."""
+    doc = Document(BytesIO(docx))
+    index, tbl = _result_table(doc.element.body)
+    draft: CertDraft = {"machines": [], "unplaced": [], "warnings": [], "files": []}
+    if tbl is None:
+        draft["warnings"].append("Không tìm thấy bảng kết quả (STT | Tên hàng, chủng loại | Số lượng).")
+        return draft
+    trs = tbl.findall(qn("w:tr"))
+    cols = _columns(trs[0])
+    machine, stack, ids = None, [], set()
+    for r, tr in enumerate(trs[1:], start=1):
+        cells = _grid_cells(tr)
+        name = _cell_lines(cells[cols["name"]]) if cols["name"] in cells else []
+        qty = " ".join(t for t, _ in _cell_lines(cells[cols["qty"]])) if cols["qty"] in cells else ""
+        stt_tc = cells.get(cols["stt"])
+        stt = " ".join(t for t, _ in _cell_lines(stt_tc)) if stt_tc is not None and vmerge(stt_tc) != "continue" else ""
+        hd_tc = cells.get(cols["hd"]) if cols["hd"] is not None else None
+        hd = " ".join(t for t, _ in _cell_lines(hd_tc)) if hd_tc is not None and vmerge(hd_tc) != "continue" else ""
+        if not name and not qty and not stt:
+            continue
+        source = {"table": index, "row": r}
+        texts = [t for t, _ in name]
+        if stt:
+            title, rest = (texts[0] if texts else ""), texts[1:]
+            intro = DEFAULT_INTRO
+            if rest and intro_tail(rest[-1]) == 0:
+                intro = rest.pop()
+            else:
+                draft["warnings"].append(f"Dòng {r}: máy STT {stt} không có dòng “{DEFAULT_INTRO}”.")
+            kept, label = split_label(rest)
+            key = hd or stt
+            mid = f"m{key}"
+            while mid in ids:
+                mid += "'"
+            ids.add(mid)
+            machine = {"id": mid, "stt": key, "title": title, "lines": kept, "qty": qty_of(qty), "intro": intro,
+                       "children": [], "label": label, "source": source}
+            if cols["hd"] is not None:
+                machine["stt_hd"] = hd
+            draft["machines"].append(machine)
+            stack = []
+            continue
+        if machine is None:
+            draft["unplaced"].append({**source, "text": " / ".join(texts)})
+            continue
+        level, text = _bullet(texts[0] if texts else "", name[0][1] if name else 0)
+        rest = texts[1:]
+        intro = False
+        if rest and fold(rest[-1]) == fold(DEFAULT_INTRO):
+            rest.pop()
+            intro = True
+        elif intro_tail(text) >= 0 or (rest and intro_tail(rest[-1]) >= 0):
+            intro = True
+        kept, label = split_label(rest)
+        level = min(level, len(stack) + 1)
+        stack = stack[:level - 1]
+        siblings = stack[-1]["children"] if stack else machine["children"]
+        if stack:
+            stack[-1]["intro"] = True
+        node = {"id": f"{(stack[-1] if stack else machine)['id']}/{len(siblings) + 1}", "text": text, "lines": kept,
+                "qty": qty_of(qty), "level": level, "intro": intro, "children": [], "label": label, "source": source}
+        siblings.append(node)
+        stack.append(node)
+    marked = [part["label"] for m in draft["machines"] for part in [m, *_walk(m["children"])]
+              if any(cert_import.APPENDIX_NOTE.search(s) for s in part["label"].get("sn", []))]
+    if marked:
+        blocks = cert_import._blocks(doc.element.body)
+        start = next((i for i, b in enumerate(blocks) if b[0] == "p" and cert_import.APPENDIX.match(" ".join(b[1]))), None)
+        tables = cert_import._appendix_blocks(blocks, start) if start is not None else []
+        if len(marked) != len(tables):
+            draft["warnings"].append("Số bảng phụ lục không khớp số dòng tham chiếu SN.")
+        for label, entry in zip(marked, tables):
+            label["sn"] = [sn for sn in entry["slots"] if sn]
+    return draft
