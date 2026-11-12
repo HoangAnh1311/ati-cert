@@ -431,3 +431,128 @@ def _cell(proto: _Proto, col: int, paragraphs, merge: Optional[str] = None, shad
     return tc
 
 
+def _columns(header_tr) -> dict:
+    """Grid index of the stt / hd / name / qty columns from the header row texts."""
+    names = [fold("".join(t.text or "" for t in tc.iter(qn("w:t")))) for tc in header_tr.findall(qn("w:tc"))]
+    cols = {"stt": 0, "hd": None, "name": None, "qty": None}
+    for i, n in enumerate(names):
+        if "theo hd" in n or n.endswith(" hd"):
+            cols["hd"] = i
+        elif "ten hang" in n or "chung loai" in n:
+            cols["name"] = i
+        elif "so luong" in n:
+            cols["qty"] = i
+    cols["name"] = cols["name"] if cols["name"] is not None else len(names) - 2
+    cols["qty"] = cols["qty"] if cols["qty"] is not None else len(names) - 1
+    return cols
+
+
+def _result_table(body):
+    for i, tbl in enumerate(body.iter(qn("w:tbl"))):
+        tr = tbl.find(qn("w:tr"))
+        if tr is None:
+            continue
+        head = fold("".join(t.text or "" for t in tr.iter(qn("w:t"))))
+        if head.startswith("stt") and ("ten hang" in head or "chung loai" in head):
+            return i, tbl
+    return None, None
+
+
+def _width(tc, w: int) -> None:
+    tcpr = tc.find(qn("w:tcPr"))
+    if tcpr is None:
+        tcpr = tc.makeelement(qn("w:tcPr"), {})
+        tc.insert(0, tcpr)
+    _put(tcpr, "tcW", _TCPR_ORDER, {"w": str(w), "type": "dxa"})
+
+
+def _add_hd_column(tbl, header_tr, proto: _Proto, name_col: int) -> None:
+    """Insert the "contract item number" column after STT, as wide as STT, the width taken from the name column."""
+    grid = tbl.find(qn("w:tblGrid")).findall(qn("w:gridCol"))
+    width = int(grid[0].get(qn("w:w")) or 0)
+    name_w = max(0, int(grid[name_col].get(qn("w:w")) or 0) - width)
+    grid[name_col].set(qn("w:w"), str(name_w))
+    grid[0].addnext(copy.deepcopy(grid[0]))
+    head = header_tr.findall(qn("w:tc"))
+    new = copy.deepcopy(head[0])
+    ts = list(new.iter(qn("w:t")))
+    for t in ts[1:]:
+        t.getparent().remove(t)
+    if ts:
+        ts[0].text = "STT theo HĐ"
+    head[0].addnext(new)
+    _width(head[name_col], name_w)
+    for lst in (proto.tcpr, proto.ppr, proto.rpr, proto.title_ppr, proto.title_rpr):
+        lst.insert(1, copy.deepcopy(lst[0]))
+    _put(proto.tcpr[name_col + 1], "tcW", _TCPR_ORDER, {"w": str(name_w), "type": "dxa"})
+
+
+def _template_bytes() -> bytes:
+    return TEMPLATE_PATH.read_bytes()
+
+
+def _fill_info(doc, info: dict) -> None:
+    """Certificate number ("so"), date ("ngay") and requesting company ("don_vi") when given; the template's otherwise."""
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        for key, start in (("so", "Số:"), ("ngay", "Ngày:")):
+            if text.startswith(start) and (info.get(key) or "").strip():
+                docgen._set_after_label(p, p.text[: p.text.index(":") + 1] + " ", info[key].strip())
+    if (info.get("don_vi") or "").strip() and doc.tables:
+        for row in doc.tables[0].rows:
+            if fold(" ".join(c.text for c in row.cells[:-1])).startswith("don vi yeu cau"):
+                docgen._set_cell(row.cells[-1], info["don_vi"].strip())
+
+
+def build(draft: CertDraft, template: Optional[bytes] = None, info: Optional[dict] = None) -> bytes:
+    """The certificate .docx: the template (header, general info, page setup, signature kept) with its result table
+    replaced by the draft's machines in the inspector's layout. `info` ({"so", "ngay", "don_vi"}) fills the header."""
+    doc = Document(BytesIO(template if template is not None else _template_bytes()))
+    docgen._drop_comment_parts(doc)
+    _, tbl = _result_table(doc.element.body)
+    if tbl is None:
+        raise ValueError("template has no result table (header row 'STT | Tên hàng, chủng loại | Số lượng')")
+    trs = tbl.findall(qn("w:tr"))
+    header = trs[0]
+    cols = _columns(header)
+    data = [tr for tr in trs[1:] if tr.find(qn("w:trPr") + "/" + qn("w:tblHeader")) is None]
+    proto_tr = next((tr for tr in data if "".join(t.text or "" for t in tr.findall(qn("w:tc"))[0].iter(qn("w:t"))).strip()),
+                    data[0] if data else header)
+    ncols = len(header.findall(qn("w:tc")))
+    proto = _Proto(proto_tr, ncols)
+    for tr in data:
+        tbl.remove(tr)
+    plan = layout(draft, hd=cols["hd"] is not None)
+    if plan["hd"] and cols["hd"] is None:
+        _add_hd_column(tbl, header, proto, cols["name"])
+        cols = {"stt": 0, "hd": 1, "name": cols["name"] + 1, "qty": cols["qty"] + 1}
+        ncols += 1
+    for row in plan["rows"]:
+        tr = tbl.makeelement(qn("w:tr"), {})
+        for col in range(ncols):
+            merge = row["merge"] if col in (cols["stt"], cols["hd"]) else None
+            paras = None
+            if col == cols["name"]:
+                paras = []
+                for i, segs in enumerate(row["lines"]):
+                    title = row["kind"] == "machine" and i == 0
+                    paras.append(_paragraph(proto.title_ppr[col] if title else proto.ppr[col],
+                                            proto.title_rpr[col] if title else proto.rpr[col], segs, row["indent"]))
+            elif col == cols["qty"] and row["qty"]:
+                paras = [_paragraph(proto.ppr[col], proto.rpr[col], [(row["qty"], "", None)])]
+            elif col == cols["stt"] and row["stt"]:
+                paras = [_paragraph(proto.ppr[col], proto.rpr[col], [(row["stt"], "", None)])]
+            elif col == cols["hd"] and row["kind"] == "machine" and row["hd"]:
+                paras = [_paragraph(proto.ppr[col], proto.rpr[col], [(row["hd"], "", None)])]
+            tr.append(_cell(proto, col, paras, merge, shade=col == cols["qty"] and not row["qty"].strip()))
+        tbl.append(tr)
+    _fill_info(doc, info or {})
+    if plan["appendix"]:
+        docgen._add_appendix(doc.element.body, plan["appendix"])
+        for section in doc.sections:
+            docgen._page_total(section.footer._element)
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
