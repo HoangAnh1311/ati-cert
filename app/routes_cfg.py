@@ -173,3 +173,117 @@ async def _read(upload: UploadFile) -> bytes:
     return data
 
 
+@router.post("/api/certs/{cert_id}/cfg/machines")
+async def cfg_machines(cert_id: str, files: list[UploadFile] = File(default=[])):
+    """Add configuration files (a file with the same name replaces the old one) and list the main machines of all of them."""
+    data = _load(cert_id)
+    sources = data.setdefault("cfg_sources", [])
+    folder = _folder(cert_id)
+    errors = []
+    for upload in files[:MAX_FILES]:
+        name = upload.filename or "cau-hinh.docx"
+        if not name.lower().endswith((".docx", ".doc")):
+            errors.append(f"{name}: chỉ hỗ trợ file Word .docx hoặc .doc")
+            continue
+        try:
+            raw = await _read(upload)
+            found = await asyncio.to_thread(config_import.machines_in, [(name, raw)])
+            lines = await asyncio.to_thread(cert_import.text_lines, raw)
+        except HTTPException as exc:
+            errors.append(exc.detail)
+            continue
+        except Exception:
+            log.exception("reading configuration file %s failed", name)
+            errors.append(f"{name}: không đọc được file")
+            continue
+        sha = hashlib.sha256(raw).hexdigest()[:12]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{sha}.docx").write_bytes(await asyncio.to_thread(_blank_media, raw))
+        entry = {"name": name, "sha": sha, "size": len(raw), "at": time.time(), "lines": lines,
+                 "machines": [{"stt": str(m.get("stt", "")), "title": m.get("title", ""), "file": name} for m in found]}
+        sources[:] = [s for s in sources if s["name"] != name] + [entry]
+        if not found:
+            errors.append(f"{name}: không thấy máy chính nào (cột STT có số) trong file")
+    _store(cert_id, data)
+    return {**_state(data), "errors": errors}
+
+
+@router.delete("/api/certs/{cert_id}/cfg/files/{sha}")
+async def cfg_remove_file(cert_id: str, sha: str):
+    data = _load(cert_id)
+    sources = data.get("cfg_sources") or []
+    gone = [s for s in sources if s["sha"] == sha]
+    if not gone:
+        raise HTTPException(404, "Không tìm thấy file cấu hình")
+    data["cfg_sources"] = [s for s in sources if s["sha"] != sha]
+    if not any(s["sha"] == sha for s in data["cfg_sources"]):
+        (_folder(cert_id) / f"{sha}.docx").unlink(missing_ok=True)
+    left = {m["stt"] for s in data["cfg_sources"] for m in s.get("machines") or []}
+    data["cfg_stts"] = [s for s in data.get("cfg_stts") or [] if s in left]
+    _store(cert_id, data)
+    return _state(data)
+
+
+@router.post("/api/certs/{cert_id}/cfg/build")
+async def cfg_build(cert_id: str, payload: dict):
+    """Parse the stored files for the chosen STTs into a new draft (replaces the edited one)."""
+    data = _load(cert_id)
+    stts = [str(s).strip() for s in payload.get("stts") or [] if str(s).strip()]
+    if not stts:
+        raise HTTPException(400, "Chọn ít nhất một máy (STT)")
+    await asyncio.to_thread(_retry_empty_sources, cert_id, data)
+    known = {m["stt"] for s in data.get("cfg_sources") or [] for m in s.get("machines") or []}
+    missing = [s for s in stts if s not in known]
+    if missing:
+        raise HTTPException(400, f"Không có STT {', '.join(missing)} trong các file cấu hình đã tải lên")
+    files = _files(cert_id, data)
+    if not files:
+        raise HTTPException(410, "Mất file cấu hình trên server – tải lại file")
+    try:
+        draft = await asyncio.to_thread(config_import.parse, files, stts)
+    except Exception:
+        log.exception("configuration parse failed for %s", cert_id)
+        raise HTTPException(422, "Không đọc được cấu hình của các file này")
+    data["cfg_stts"], data["cfg_draft"] = stts, draft
+    _store(cert_id, data)
+    return {**_state(data), "html": await asyncio.to_thread(_preview, draft)}
+
+
+@router.get("/api/certs/{cert_id}/cfg/draft")
+async def cfg_get(cert_id: str):
+    data = _load(cert_id)
+    await asyncio.to_thread(_retry_empty_sources, cert_id, data)
+    return {**_state(data), "html": await asyncio.to_thread(_preview, data.get("cfg_draft"))}
+
+
+@router.put("/api/certs/{cert_id}/cfg/draft")
+async def cfg_put(cert_id: str, draft: dict):
+    if not isinstance(draft.get("machines"), list):
+        raise HTTPException(400, "Bản nháp không hợp lệ")
+    data = _load(cert_id)
+    data["cfg_draft"] = draft
+    _store(cert_id, data)
+    return {"ok": True, "html": await asyncio.to_thread(_preview, draft)}
+
+
+@router.get("/api/certs/{cert_id}/cfg/preview")
+async def cfg_preview(cert_id: str):
+    data = _load(cert_id)
+    draft = data.get("cfg_draft")
+    return {"html": await asyncio.to_thread(lambda: _preview(_with_labels(cert_id, data, draft) if draft else draft))}
+
+
+@router.get("/api/certs/{cert_id}/cfg/export")
+async def cfg_export(cert_id: str):
+    data = _load(cert_id)
+    draft = data.get("cfg_draft")
+    if not draft or not draft.get("machines"):
+        raise HTTPException(400, "Chưa có bản nháp từ file cấu hình")
+    try:
+        content = await asyncio.to_thread(lambda: cert_writer.build(_with_labels(cert_id, data, draft), None, data.get("info") or {}))
+    except Exception:
+        log.exception("certificate build failed for %s", cert_id)
+        raise HTTPException(500, "Không tạo được file Word từ bản nháp")
+    so = (data.get("info") or {}).get("so") or cert_id
+    filename = f"Chung thu {re.sub(r'[^0-9A-Za-zÀ-ỹ._-]+', '_', so)}.docx"
+    return Response(content, media_type=DOCX, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})

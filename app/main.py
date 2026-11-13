@@ -3,8 +3,11 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
+import socket
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -17,8 +20,9 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, docgen, fuse, images, matcher, request_import, sequence, vision, verify
+from . import barcode, cert_import, config, draft_export, db, docgen, fuse, images, matcher, pool, request_import, sequence, vision, verify
 from .storage import storage
+from .routes_cfg import router as cfg_router
 
 log = logging.getLogger("gskt")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -161,6 +165,97 @@ inflight: dict = {}
 active: set = set()
 finishing: set = set()
 
+# Blue/green deploys (scripts/deploy.sh) run two instances on one data dir for a while: both serve requests, but only the
+# holder of the "worker" lease analyses images, purges and adopts orphaned imports, so no image is read twice. The holder
+# renews the lease row; a successor takes it when it expires or the holder's pid is gone; a draining holder (SIGTERM)
+# finishes the analyses under way and then releases it.
+INSTANCE = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:6]}"
+db.execute("CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL)")
+lease = {"held": False, "renewed": 0.0, "draining": False}
+claiming = threading.Event()  # set while this instance holds the lease and is not draining (lifespan starts it cleared)
+claiming.set()
+queued: set = set()  # in the queue or with a worker
+again: set = set()  # enqueued while with a worker: queue it once more when the worker is done
+delayed: set = set()  # waiting out a retry backoff
+
+
+def _alive(owner: str) -> bool:
+    """False only when the owner ran on this host and its pid is gone."""
+    host, _, rest = owner.partition(":")
+    pid = rest.split(":")[0]
+    if host != socket.gethostname() or not pid.isdigit():
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _lease_try() -> bool:
+    """Take or renew the worker lease: compare-and-swap on the owner seen, so two contenders cannot both win."""
+    now = time.time()
+    row = db.query_one("SELECT owner, expires FROM leases WHERE name='worker'")
+    if not row:
+        db.execute("INSERT OR IGNORE INTO leases(name, owner, expires) VALUES('worker', ?, ?)", (INSTANCE, now + config.LEASE_TTL))
+    elif row["owner"] == INSTANCE or row["expires"] < now or not _alive(row["owner"]):
+        db.execute("UPDATE leases SET owner=?, expires=? WHERE name='worker' AND owner=?", (INSTANCE, now + config.LEASE_TTL, row["owner"]))
+    row = db.query_one("SELECT owner FROM leases WHERE name='worker'")
+    return bool(row) and row["owner"] == INSTANCE
+
+
+def _lease_tick() -> None:
+    now = time.time()
+    try:
+        held = _lease_try() if lease["held"] or not lease["draining"] else False
+        if held:
+            lease["renewed"] = now
+    except sqlite3.Error:
+        log.warning("worker lease: database error", exc_info=True)
+        held = lease["held"] and now - lease["renewed"] < config.LEASE_TTL / 2
+    if held and not lease["held"]:
+        log.info("worker lease taken by %s: this instance runs the image queue", INSTANCE)
+    elif lease["held"] and not held:
+        log.warning("worker lease lost: stopping image work here")
+        claiming.clear()
+        cancel_inflight(list(inflight))
+    lease["held"] = held
+    if held and not lease["draining"]:
+        claiming.set()
+        scan_work()
+    _beat_imports()
+
+
+async def lease_loop() -> None:
+    while True:
+        await asyncio.sleep(config.WORK_SCAN if lease["held"] else min(0.5, config.WORK_SCAN))
+        _lease_tick()
+
+
+def enqueue(image_id: str) -> None:
+    if image_id in queued:
+        again.add(image_id)
+        return
+    queued.add(image_id)
+    queue.put_nowait(image_id)
+
+
+def _undelay(image_id: str) -> None:
+    delayed.discard(image_id)
+    enqueue(image_id)
+
+
+def scan_work() -> None:
+    """Lease holder: queue every unfinished image nobody here is on (rows uploaded through the other instance, analyses
+    a previous holder handed over), and adopt orphaned imports."""
+    busy = queued | delayed | {i for i, _ in active}
+    for row in db.query("SELECT id FROM images WHERE status IN ('pending', 'analyzing') AND purged=0"):
+        if row["id"] not in busy:
+            enqueue(row["id"])
+    adopt_imports()
+
 
 async def probe_vision() -> bool:
     try:
@@ -221,7 +316,7 @@ def _retry_later(image_id: str, attempt: int, exc: Exception, kind: str) -> None
     if kind == "down":
         log.warning("vision server unreachable (%s), requeueing %s", name, image_id)
         db.execute("UPDATE images SET status='pending' WHERE id=? AND attempt=?", (image_id, attempt))
-        queue.put_nowait(image_id)
+        enqueue(image_id)
         return
     n = tries[(image_id, attempt)] = tries.get((image_id, attempt), 0) + 1
     if n > config.VISION_RETRIES:
@@ -231,7 +326,8 @@ def _retry_later(image_id: str, attempt: int, exc: Exception, kind: str) -> None
     delay = config.VISION_RETRY_BASE * 2 ** (n - 1)
     log.warning("vision %s for %s, retry %d/%d in %.0fs", name, image_id, n, config.VISION_RETRIES, delay)
     if db.execute("UPDATE images SET status='pending' WHERE id=? AND attempt=?", (image_id, attempt)):
-        asyncio.get_running_loop().call_later(delay, queue.put_nowait, image_id)
+        delayed.add(image_id)
+        asyncio.get_running_loop().call_later(delay, _undelay, image_id)
 
 
 async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
@@ -241,6 +337,10 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
     attempt = row["attempt"]
     cert = db.query_one("SELECT data FROM certificates WHERE id=?", (row["cert_id"],))
     group = next((g for g in json.loads(cert["data"])["groups"] if g["id"] == row["group_id"]), None) if cert else None
+    pooled, for_group = None, None
+    if cert and not row["group_id"]:
+        pool_item, pooled, for_group = pool.vision_context(json.loads(cert["data"]), row)
+        group = {"item": pool_item}
     if not group:
         return _set_error(image_id, attempt, "Danh mục đã bị xoá")
     if not row["key_main"]:
@@ -251,7 +351,7 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
         async with gate.slot():
             # re-read inside the slot: the image may have been retried, finished or deleted while this waited
             row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
-            if not row or row["purged"] or row["status"] not in ("pending", "analyzing") or not row["key_main"]:
+            if not claiming.is_set() or not row or row["purged"] or row["status"] not in ("pending", "analyzing") or not row["key_main"]:
                 raise Discarded()
             attempt = row["attempt"]
             if (image_id, attempt) in active:
@@ -260,7 +360,12 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
             active.add(owned)
             db.execute("UPDATE images SET status='analyzing' WHERE id=? AND attempt=?", (image_id, attempt))
             jpeg = await asyncio.to_thread(storage.read, row["key_main"])
-            result = await _cancellable(image_id, vision.analyze(jpeg, item, client))
+            if not claiming.is_set():
+                raise Discarded()
+            reading = vision.analyze(jpeg, item, client) if pooled is None else vision.analyze(jpeg, item, client, rows=pooled)
+            result = await _cancellable(image_id, reading)
+            if for_group is not None:
+                result["for_group"] = for_group
     except BaseException as exc:
         active.discard(owned)
         if not isinstance(exc, Exception):
@@ -272,17 +377,19 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
             return _retry_later(image_id, attempt, exc, kind)
         log.exception("vision failed for %s", image_id)
         return _set_error(image_id, attempt, f"AI chưa đọc được: {type(exc).__name__}")
-    task = asyncio.ensure_future(_finish(image_id, attempt, result, item, jpeg, row["key_main"], client))
+    task = asyncio.ensure_future(_finish(image_id, attempt, result, item, jpeg, row["key_main"], client, pooled is not None))
     finishing.add(task)
     task.add_done_callback(finishing.discard)
 
 
-async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: bytes, key_main: str, client) -> None:
+async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: bytes, key_main: str, client, pooled: bool = False) -> None:
     """OCR grounding and label matching (incl. throttled web lookups) run outside the vision slots."""
     try:
         try:
             result = await _cancellable(image_id, verify.ground(result, jpeg, verify.known_codes(item)))
-            result = await _cancellable(image_id, matcher.refine(result, item, client, gate.slot))
+            result = barcode.reconcile(result, barcode.fields(await asyncio.to_thread(barcode.decode, jpeg)))
+            if not pooled:
+                result = await _cancellable(image_id, matcher.refine(result, item, client, gate.slot))
             result = await _cancellable(image_id, _second_look(image_id, result, jpeg, client))
         except Discarded:
             return
@@ -328,11 +435,18 @@ async def vision_worker(client: httpx.AsyncClient) -> None:
     while True:
         image_id = await queue.get()
         try:
-            await analyze_image(image_id, client)
+            # without the lease the row just stays pending: the holder's scan_work picks it up
+            if claiming.is_set():
+                await analyze_image(image_id, client)
         except Exception:
             log.exception("vision worker failed for %s", image_id)
         finally:
+            queued.discard(image_id)
             queue.task_done()
+            if image_id in again:
+                again.discard(image_id)
+                if claiming.is_set():
+                    enqueue(image_id)
 
 
 def purge_expired() -> None:
@@ -349,15 +463,68 @@ def purge_expired() -> None:
     if rows:
         log.info("purged %d expired images", len(rows))
     db.execute("DELETE FROM deleted_images WHERE deleted_at < ?", (time.time() - TOMBSTONE_DAYS * 86400,))
+    removed = cert_import.purge_pairs()
+    if removed:
+        log.info("purged %d expired request/draft pair records", removed)
+    expired = {r["id"] for r in db.query("SELECT id FROM certificates WHERE status='exported' AND exported_at < ?", (cutoff,))}
+    known = {r["id"] for r in db.query("SELECT id FROM certificates")}
+    if draft_export.purge_bases(expired, known):
+        log.info("purged expired draft documents")
 
 
 async def retention_loop() -> None:
+    last = 0.0
     while True:
-        try:
-            await asyncio.to_thread(purge_expired)
-        except Exception:
-            log.exception("retention job failed")
-        await asyncio.sleep(6 * 3600)
+        if claiming.is_set() and time.time() - last > 6 * 3600:
+            last = time.time()
+            try:
+                await asyncio.to_thread(purge_expired)
+            except Exception:
+                log.exception("retention job failed")
+        await asyncio.sleep(60)
+
+
+async def drain() -> None:
+    """Shutdown (SIGTERM from a deploy or restart; uvicorn has already finished the open requests): stop taking images,
+    finish the analyses under way, hand the queue to the next lease holder, then give own imports up to DRAIN_IMPORT s
+    before handing them over too (released jobs are adopted and restarted by the holder)."""
+    lease["draining"] = True
+    claiming.clear()
+    end = time.monotonic() + config.DRAIN_VISION
+    if active:
+        log.info("draining: finishing %d analyses before handing the queue over", len(active))
+    while active and time.monotonic() < end:
+        await asyncio.sleep(0.1)
+    if active:
+        log.warning("draining: %d analyses still running after %.0f s, handing them over unfinished", len(active), config.DRAIN_VISION)
+        cancel_inflight(list(inflight))
+        for _ in range(50):
+            if not active:
+                break
+            await asyncio.sleep(0.1)
+    if lease["held"]:
+        _release_lease()
+        log.info("worker lease released")
+    end = time.monotonic() + config.DRAIN_IMPORT
+    if import_tasks:
+        log.info("draining: waiting for %d import(s)", len(import_tasks))
+    while import_tasks and time.monotonic() < end:
+        await asyncio.sleep(0.2)
+    left = dict(import_tasks)
+    for task in left.values():
+        task.cancel()
+    await asyncio.gather(*left.values(), return_exceptions=True)
+    for job_id in left:
+        job = _job_load(job_id)
+        if job and job.get("status") == "running" and job.get("owner") == INSTANCE:
+            _job_save(job_id, {**job, "owner": None})
+    if left:
+        log.warning("draining: handed %d unfinished import(s) over: %s", len(left), ", ".join(left))
+
+
+def _release_lease() -> None:
+    db.execute("DELETE FROM leases WHERE name='worker' AND owner=?", (INSTANCE,))
+    lease["held"] = False
 
 
 @asynccontextmanager
@@ -368,13 +535,18 @@ async def lifespan(_app: FastAPI):
         log.error("HEIC/HEIF uploads are DISABLED: pillow-heif is missing (pip install pillow-heif)")
     gate = VisionGate(config.VISION_CONCURRENCY)
     normalize_slots = asyncio.Semaphore(config.NORMALIZE_CONCURRENCY)
-    for row in db.query("SELECT id FROM images WHERE status IN ('pending', 'analyzing') AND purged=0"):
-        queue.put_nowait(row["id"])
+    claiming.clear()
     client = httpx.AsyncClient(timeout=config.VISION_TIMEOUT)
     tasks = [asyncio.create_task(vision_worker(client)) for _ in range(config.VISION_CONCURRENCY)]
     tasks.append(asyncio.create_task(retention_loop()))
-    resume_imports()
+    _prune_imports()
+    # a lone instance takes the free lease at once, queues the unfinished images and resumes imports, as before
+    _lease_tick()
+    if not lease["held"]:
+        log.info("standby: another instance holds the worker lease")
+    tasks.append(asyncio.create_task(lease_loop()))
     yield
+    await drain()
     for task in tasks + list(finishing) + list(import_tasks.values()):
         task.cancel()
     await client.aclose()
@@ -434,7 +606,9 @@ async def me(request: Request):
 async def health():
     pending = db.query_one("SELECT COUNT(*) AS n FROM images WHERE status IN ('pending', 'analyzing') AND purged=0")["n"]
     return {"vision": await vision_ready(), "queue": pending, "retention_days": config.RETENTION_DAYS, "store": config.IMAGE_STORE,
-            "ui": ui_version(), "heic": images.HEIC, "vision_concurrency": gate.limit if gate else None, "imports": len(import_tasks)}
+            "ui": ui_version(), "heic": images.HEIC, "vision_concurrency": gate.limit if gate else None, "imports": len(import_tasks),
+            "role": "draining" if lease["draining"] else "worker" if lease["held"] else "standby",
+            "release": os.getenv("GSKT_RELEASE", ""), "pid": os.getpid()}
 
 
 def ui_version() -> str:
@@ -513,6 +687,7 @@ async def delete_cert(cert_id: str):
     db.execute("DELETE FROM certificates WHERE id=?", (cert_id,))
     db.execute("DELETE FROM deleted_images WHERE cert_id=?", (cert_id,))
     fuse.forget(cert_id)
+    draft_export.delete_bases(cert_id)
     cancel_inflight(ids)
     await asyncio.to_thread(storage.delete_prefix, f"certificates/{cert_id}")
     return {"ok": True}
@@ -520,7 +695,7 @@ async def delete_cert(cert_id: str):
 
 @app.get("/api/certs/{cert_id}/preview")
 async def preview(cert_id: str):
-    return docgen.build_preview(get_cert(cert_id)["data"])
+    return await asyncio.to_thread(pool.warn, cert_id, docgen.build_preview(get_cert(cert_id)["data"]))
 
 
 @app.get("/api/stats/labels")
@@ -541,10 +716,45 @@ async def label_stats():
     }
 
 
+@app.get("/api/certs/{cert_id}/draft-preview")
+async def draft_preview(cert_id: str):
+    """For a certificate made from a draft certificate: the exported document itself, as HTML."""
+    cert = get_cert(cert_id)
+    try:
+        html = await asyncio.to_thread(draft_export.preview_html, cert_id, cert["data"])
+    except Exception:
+        log.exception("draft preview failed for %s", cert_id)
+        html = None
+    return {"html": html}
+
+
+@app.get("/api/certs/{cert_id}/draft-changes")
+async def draft_changes(cert_id: str):
+    """For a certificate made from a draft certificate: what the export will change in the draft (the rest stays as drafted)."""
+    cert = get_cert(cert_id)
+    try:
+        out = await asyncio.to_thread(draft_export.plan, cert_id, cert["data"])
+    except Exception:
+        log.exception("draft change plan failed for %s", cert_id)
+        raise HTTPException(422, "Không đọc được chứng thư nháp đã lưu – xuất theo mẫu chuẩn")
+    return out or {"base": None}
+
+
 @app.post("/api/certs/{cert_id}/export")
 async def export(cert_id: str):
     cert = get_cert(cert_id)
-    content = await asyncio.to_thread(docgen.build_docx, cert["data"])
+    content = None
+    try:
+        content = await asyncio.to_thread(draft_export.export, cert_id, cert["data"])
+    except Exception:
+        if draft_export.has_supplement(cert["data"]):
+            log.exception("draft supplement export failed for %s", cert_id)
+            raise HTTPException(422, "Không thể bổ sung vào bảng kết quả. Kiểm tra lại bản nháp Word.")
+        log.exception("in-place draft export failed for %s, using the template", cert_id)
+    if content is None:
+        if draft_export.has_supplement(cert["data"]):
+            raise HTTPException(422, "Không tìm thấy bản nháp Word. Tải lại bản nháp trước khi xuất.")
+        content = await asyncio.to_thread(docgen.build_docx, cert["data"])
     now = db.now()
     db.execute("UPDATE certificates SET status='exported', exported_at=? WHERE id=?", (now, cert_id))
     try:
@@ -600,7 +810,9 @@ def enrich_from_catalog(item: dict, warnings=None) -> tuple[dict, str]:
 
 
 # Background imports live on disk (<id>.json state + <id>.docx upload) so a web restart resumes them instead of losing them.
-# Both are removed after IMPORT_JOB_TTL by resume_imports() at startup and on each new import.
+# Both are removed after IMPORT_JOB_TTL by _prune_imports() at startup and on each new import. A running job names its
+# owner instance, which writes a heartbeat (and the progress, for polls answered by the other instance); the lease holder
+# restarts jobs whose owner released them, died or went silent (adopt_imports).
 IMPORT_DIR = config.DATA_DIR / "import_jobs"
 IMPORT_JOB_TTL = 86400
 import_tasks: dict[str, asyncio.Task] = {}
@@ -615,15 +827,16 @@ def _job_load(job_id: str) -> Optional[dict]:
 
 
 def _job_save(job_id: str, job: dict) -> None:
-    tmp = IMPORT_DIR / f"{job_id}.json.tmp"
+    tmp = IMPORT_DIR / f"{job_id}.json.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(job, ensure_ascii=False))
     tmp.replace(IMPORT_DIR / f"{job_id}.json")
 
 
-def _start_import(job_id: str, data: bytes, filename: Optional[str]) -> None:
+def _start_import(job_id: str, data: bytes, filename: Optional[str], cert_id: Optional[str] = None, compare: bool = False) -> None:
     async def run():
         try:
-            outcome = {"status": "done", "result": await _import_file(data, filename, lambda f, a: import_progress.__setitem__(job_id, (f, a)))}
+            tick = lambda f, a: import_progress.__setitem__(job_id, (f, a))  # noqa: E731
+            outcome = {"status": "done", "result": await _import_file(data, filename, tick, cert_id=cert_id, compare=compare)}
         except HTTPException as exc:
             outcome = {"status": "error", "code": exc.status_code, "detail": exc.detail}
         except asyncio.CancelledError:
@@ -647,35 +860,109 @@ def _prune_imports() -> None:
             (IMPORT_DIR / f"{state.stem}.docx").unlink(missing_ok=True)
 
 
-def resume_imports() -> None:
-    _prune_imports()
+IMPORT_BEAT_STALE = 60
+
+
+def _beat_imports() -> None:
+    for job_id in list(import_tasks):
+        job = _job_load(job_id)
+        if job and job.get("status") == "running" and job.get("owner") == INSTANCE:
+            fraction, attempt = import_progress.get(job_id, (0.0, 1))
+            _job_save(job_id, {**job, "beat": time.time(), "progress": round(fraction, 2), "attempt": attempt})
+
+
+def adopt_imports() -> None:
+    """Lease holder only (so a job is never adopted twice): restart running jobs nobody runs any more."""
+    if not IMPORT_DIR.exists():
+        return
     for state in IMPORT_DIR.glob("*.json"):
-        job_id, job = state.stem, _job_load(state.stem) or {}
+        job_id = state.stem
+        job = _job_load(job_id) or {}
+        if job_id in import_tasks or job.get("status") != "running":
+            continue
+        owner = job.get("owner")
+        if owner and _alive(owner) and time.time() - job.get("beat", 0) < IMPORT_BEAT_STALE:
+            continue
         upload = IMPORT_DIR / f"{job_id}.docx"
-        if job.get("status") == "running":
-            if upload.exists():
-                log.info("resuming import %s (%s)", job_id, job.get("filename"))
-                _start_import(job_id, upload.read_bytes(), job.get("filename"))
-            else:
-                _job_save(job_id, {**job, "status": "error", "code": 410, "detail": "Mất file tạm khi server khởi động lại – import lại file"})
+        if upload.exists():
+            log.info("resuming import %s (%s)%s", job_id, job.get("filename"), f", left by {owner}" if owner else "")
+            _job_save(job_id, {**job, "owner": INSTANCE, "beat": time.time()})
+            _start_import(job_id, upload.read_bytes(), job.get("filename"), job.get("cert"), bool(job.get("compare")))
+        else:
+            _job_save(job_id, {**job, "status": "error", "code": 410, "detail": "Mất file tạm khi server khởi động lại – import lại file"})
 
 
 @app.post("/api/certs/{cert_id}/import")
-async def import_request(cert_id: str, file: UploadFile = File(...), background: bool = False):
-    """background=1: answer at once with a job id (long files take minutes; proxies cut requests at ~100 s)."""
+async def import_request(cert_id: str, file: UploadFile = File(...), background: bool = False, compare: bool = False):
+    """background=1: answer at once with a job id (long files take minutes; proxies cut requests at ~100 s).
+    The file may be an inspection request (read by the AI) or a draft certificate (read as is, no AI): result["kind"].
+    compare=1: also compare it with the certificate's groups of the other kind (request ↔ draft) -> result["review"]."""
     get_cert(cert_id)
     name = (file.filename or "").lower()
     if not name.endswith((".docx", ".doc")):
         raise HTTPException(415, "Chỉ hỗ trợ file Word .docx hoặc .doc")
     data = await _read_limited(file)
     if not background:
-        return await _import_file(data, file.filename)
+        return await _import_file(data, file.filename, cert_id=cert_id, compare=compare)
     job_id = uuid.uuid4().hex[:12]
     _prune_imports()
     (IMPORT_DIR / f"{job_id}.docx").write_bytes(data)
-    _job_save(job_id, {"status": "running", "at": time.time(), "cert": cert_id, "filename": file.filename})
-    _start_import(job_id, data, file.filename)
+    _job_save(job_id, {"status": "running", "at": time.time(), "cert": cert_id, "filename": file.filename, "compare": compare,
+                       "owner": INSTANCE, "beat": time.time()})
+    _start_import(job_id, data, file.filename, cert_id, compare)
     return {"job": job_id}
+
+
+async def _as_docx(data: bytes, filename: Optional[str]) -> bytes:
+    if data.startswith(b"PK"):
+        return data
+    try:
+        return await asyncio.to_thread(request_import.doc_to_docx, data)
+    except Exception:
+        log.exception("doc conversion failed for %s", filename)
+        raise HTTPException(422, "Không đọc được file .doc này – thử mở bằng Word và lưu lại thành .docx")
+
+
+@app.post("/api/certs/{cert_id}/detect")
+async def detect_files(cert_id: str, files: list[UploadFile] = File(...)):
+    """Kind of each uploaded Word file (request / draft certificate) without the AI, the request ↔ draft pairs of the batch
+    by content, and how well each file matches the open certificate's devices (to offer comparing with it)."""
+    cert = get_cert(cert_id)
+    out, texts, drafts = [], {}, {}
+    for i, file in enumerate(files[:20]):
+        entry = {"name": file.filename, "kind": "request"}
+        try:
+            data = await _as_docx(await _read_limited(file), file.filename)
+            entry["kind"] = (await asyncio.to_thread(cert_import.detect, data))["kind"]
+            texts[i] = "\n".join(await asyncio.to_thread(cert_import.text_lines, data))
+            if entry["kind"] == "draft":
+                drafts[i] = await asyncio.to_thread(cert_import.parse, data)
+                entry.update(so=drafts[i]["info"].get("so", ""), don_vi=drafts[i]["info"].get("don_vi", ""), groups=len(drafts[i]["groups"]))
+        except HTTPException as exc:
+            entry["error"] = exc.detail
+        except Exception:
+            log.exception("detect failed for %s", file.filename)
+            entry["error"] = "Không đọc được file"
+        out.append(entry)
+    req = [i for i, e in enumerate(out) if e["kind"] == "request" and i in texts]
+    dra = list(drafts)
+    scores = [[cert_import.pair_score(texts[r], drafts[d]) for d in dra] for r in req]
+    plan = cert_import.plan_pairs(scores)
+    pairs = [{"request": req[p["request"]], "draft": dra[p["draft"]], "score": p["score"]} for p in plan["pairs"]]
+    groups = cert["data"].get("groups") or []
+    have_draft = [g for g in groups if (g.get("source") or {}).get("kind") == "draft"]
+    have_request = [g for g in groups if g.get("source", {}).get("file") and (g.get("source") or {}).get("kind") != "draft"]
+    for i, e in enumerate(out):
+        if e["kind"] == "draft" and i in drafts and have_request:
+            e["cert_score"] = cert_import.pair_score(cert_import.cert_text(have_request), drafts[i])
+            e["cert_kind"] = "request"
+        elif e["kind"] == "draft" and i in drafts and have_draft:
+            e["cert_score"] = cert_import.pair_score(cert_import.cert_text(have_draft), drafts[i])
+            e["cert_kind"] = "draft"
+        elif e["kind"] == "request" and i in texts and have_draft:
+            e["cert_score"] = cert_import.pair_score(texts[i], {"groups": have_draft})
+    return {"files": out, "pairs": pairs, "ambiguous": plan["ambiguous"], "scores": scores, "requests": req, "drafts": dra,
+            "cert": {"draft": len(have_draft), "request": len(have_request)}}
 
 
 @app.get("/api/import-jobs/{job_id}")
@@ -685,7 +972,7 @@ async def import_job(job_id: str):
         raise HTTPException(404, "Không tìm thấy lượt import – import lại file")
     out = {"status": job["status"], "elapsed": round(time.time() - job["at"])}
     if job["status"] == "running":
-        fraction, attempt = import_progress.get(job_id, (0.0, 1))
+        fraction, attempt = import_progress.get(job_id) or (job.get("progress", 0.0), job.get("attempt", 1))
         out.update(progress=round(fraction, 2), attempt=attempt)
     elif job["status"] == "done":
         out["result"] = job["result"]
@@ -694,24 +981,141 @@ async def import_job(job_id: str):
     return out
 
 
-async def _import_file(data: bytes, filename: Optional[str], progress=None) -> dict:
-    if not data.startswith(b"PK"):
-        try:
-            data = await asyncio.to_thread(request_import.doc_to_docx, data)
-        except Exception:
-            log.exception("doc conversion failed for %s", filename)
-            raise HTTPException(422, "Không đọc được file .doc này – thử mở bằng Word và lưu lại thành .docx")
+def _catalog_hints(item: dict) -> str:
+    """Draft rows keep the draft's own data; a matching catalog model only adds its label-recognition hint."""
+    model = _norm(item.get("model") or item.get("ky_ma_hieu"))
+    match = next((c for c in load_catalog() if model and model in (_norm(c.get("key")), _norm(c.get("model")))), None)
+    if not match:
+        return ""
+    item["nhan_dien"] = item.get("nhan_dien") or match.get("nhan_dien", "")
+    return match["key"]
+
+
+async def _import_draft(data: bytes, filename: Optional[str], cert_id: Optional[str] = None) -> dict:
     try:
-        result = await request_import.extract(data, progress=progress)
+        parsed = await asyncio.to_thread(cert_import.parse, data)
+    except ValueError as exc:
+        raise HTTPException(422, f"Không đọc được chứng thư nháp này ({exc})")
+    except Exception:
+        log.exception("draft parse failed for %s", filename)
+        raise HTTPException(422, "Không đọc được chứng thư nháp này")
+    lines = await asyncio.to_thread(cert_import.text_lines, data)
+    doc_id = await asyncio.to_thread(cert_import.save_doc, "draft", filename or "", lines, parsed=parsed)
+    if cert_id:
+        # the draft is the document the export patches (draft_export); kept like the certificate data, no images
+        await asyncio.to_thread(draft_export.save_base, cert_id, doc_id, data)
+    groups = []
+    for j, g in enumerate(parsed["groups"]):
+        for acc in g["item"]["phu_kien"]:
+            acc["dk"] = acc["key"]
+        groups.append({**g, "draft_index": j, "catalog_key": _catalog_hints(g["item"])})
+    return {"filename": filename, "kind": "draft", "doc": doc_id, "info": parsed["info"], "groups": groups, "warnings": parsed["warnings"]}
+
+
+async def _import_file(data: bytes, filename: Optional[str], progress=None, cert_id: Optional[str] = None, compare: bool = False) -> dict:
+    data = await _as_docx(data, filename)
+    if (await asyncio.to_thread(cert_import.detect, data))["kind"] == "draft":
+        result = await _import_draft(data, filename, cert_id)
+    else:
+        result = await _import_request(data, filename, progress)
+    if compare and cert_id and result["kind"] == "draft":
+        try:
+            remap = await asyncio.to_thread(_remap, cert_id, result)
+        except Exception:
+            log.exception("matching the new draft with the certificate failed for %s", filename)
+            remap = None
+        if remap is not None:
+            result["remap"] = remap
+    if compare and cert_id:
+        try:
+            review = await asyncio.to_thread(_review, cert_id, result)
+        except Exception:
+            log.exception("request/draft comparison failed for %s", filename)
+            review = None
+        if review:
+            result["review"] = review
+    return result
+
+
+def _cert_side(cert_id: str, kind: str):
+    """The certificate's groups of one kind as compare() input (request groups as the AI first read them: ai0), the
+    stored file record behind them when they come from one file, and the cert group ids in the same order."""
+    data = get_cert(cert_id)["data"]
+    groups = [g for g in data.get("groups") or [] if g.get("source", {}).get("file")
+              and ((g.get("source") or {}).get("kind") == "draft") == (kind == "draft")]
+    if not groups:
+        return None, None, []
+    docs = {(g.get("source") or {}).get("doc") for g in groups}
+    record = cert_import.load_doc(next(iter(docs))) if len(docs) == 1 else None
+    if not record or record.get("kind") != kind:
+        record = {"filename": ", ".join(sorted({g["source"]["file"] for g in groups}))}
+    if kind == "draft":
+        side = {"info": data.get("info") or {}, "groups": groups}
+    else:
+        side = {"info": {"don_vi": (record.get("extract") or {}).get("don_vi_yeu_cau", "")},
+                "groups": [{"stt": (g.get("source") or {}).get("stt", ""), **(g.get("ai0") or {"units": g.get("units"), "item": g.get("item")})}
+                           for g in groups]}
+        stored = record.get("groups") or []
+        # the stored reading still has the accessory model / manufacturer / country the AI read for unlabelled parts (ai0 lost them)
+        if len(stored) == len(groups) and all(str(a.get("stt", "")) == str(b["stt"]) for a, b in zip(stored, side["groups"])):
+            side["groups"] = stored
+    return side, record, [g["id"] for g in groups]
+
+
+def _remap(cert_id: str, result: dict) -> Optional[list]:
+    """A newer version of the certificate's draft: which new row is which current row (to keep their photos)."""
+    side, _record, ids = _cert_side(cert_id, "draft")
+    if side is None:
+        return None
+    out = cert_import.compare(side, {"info": result["info"], "groups": result["groups"]})
+    for entry in out["map"]:
+        entry["group_id"] = ids[entry["request"]] if entry["request"] < len(ids) else None
+    return out["map"]
+
+
+def _review(cert_id: str, result: dict) -> Optional[dict]:
+    """Compare a freshly read file with the certificate's file of the other kind; the draft is the truth. Saves the pair."""
+    new_kind = result.get("kind") or "request"
+    other = "request" if new_kind == "draft" else "draft"
+    side, record, ids = _cert_side(cert_id, other)
+    if side is None:
+        return None
+    mine = cert_import.load_doc(result.get("doc")) or {"filename": result.get("filename")}
+    if new_kind == "draft":
+        request, draft = side, {"info": result["info"], "groups": result["groups"]}
+        text = "\n".join(record.get("lines") or []) if record and record.get("lines") else None
+        req_rec, draft_rec = record, mine
+    else:
+        request = {"info": {"don_vi": result["info"].get("don_vi", "")}, "groups": mine.get("groups") or result["groups"]}
+        draft = side
+        text = "\n".join(mine.get("lines") or []) or None
+        req_rec, draft_rec = mine, record
+    out = cert_import.compare(request, draft, request_text=text)
+    pair_id = cert_import.save_pair(cert_id, req_rec, draft_rec, out)
+    for entry in out["map"]:
+        if new_kind == "draft":
+            entry["group_id"] = ids[entry["request"]] if entry["request"] < len(ids) else None
+        else:
+            entry["group_id"] = ids[entry["draft"]] if entry["draft"] < len(ids) else None
+    return {"pair": pair_id, "at": time.time(), "request_file": (req_rec or {}).get("filename", ""), "draft_file": (draft_rec or {}).get("filename", ""),
+            "new": new_kind, "diffs": out["diffs"], "summary": out["summary"], "map": out["map"]}
+
+
+async def _import_request(data: bytes, filename: Optional[str], progress=None) -> dict:
+    tee = cert_import.Recorder()
+    try:
+        async with httpx.AsyncClient(timeout=900, transport=tee) as client:
+            result = await request_import.extract(data, client=client, progress=progress)
     except httpx.HTTPError:
         log.exception("import: AI unreachable")
         raise HTTPException(503, "AI đang khởi động, thử lại sau ít phút")
     except Exception as exc:
         log.exception("import failed")
         raise HTTPException(422, f"Không trích xuất được nội dung file này ({exc})" if isinstance(exc, ValueError) else "Không trích xuất được nội dung file này")
-    groups = []
+    groups, ai_groups = [], []
     warnings = result.setdefault("canh_bao", [])
     for group in result.get("danh_muc", []):
+        ai_groups.append({"stt": group.get("stt", ""), "units": max(1, group.get("so_luong") or 1), "item": request_import.to_item(group)})
         item, catalog_key = enrich_from_catalog(request_import.to_item(group), warnings)
         for acc in item["phu_kien"]:
             if request_import.is_main_body(acc, group):
@@ -722,8 +1126,16 @@ async def _import_file(data: bytes, filename: Optional[str], progress=None) -> d
             "item": item,
             "catalog_key": catalog_key,
         })
+    try:
+        lines = await asyncio.to_thread(cert_import.text_lines, data)
+        doc_id = await asyncio.to_thread(cert_import.save_doc, "request", filename or "", lines, raw=tee.answer(), extract=result, groups=ai_groups)
+    except Exception:
+        log.exception("saving the request record failed for %s", filename)
+        doc_id = None
     return {
         "filename": filename,
+        "kind": "request",
+        "doc": doc_id,
         "info": {"so": result.get("so_chung_thu", ""), "don_vi": result.get("don_vi_yeu_cau", ""), "ngay": result.get("ngay", "")},
         "groups": groups,
         "warnings": warnings,
@@ -736,6 +1148,7 @@ async def _import_file(data: bytes, filename: Optional[str], progress=None) -> d
 async def list_images(cert_id: str, since: Optional[float] = None):
     """Without `since`: the full list (unchanged legacy shape). With `since` (the `now` of the previous reply, 0 at first):
     only rows changed since then plus ids deleted since then, with ai.text left out (GET /api/images/{id} has it)."""
+    await asyncio.to_thread(pool.refresh, cert_id)
     if since is None:
         return [db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? ORDER BY created_at", (cert_id,))]
     now = db.db_now()
@@ -770,6 +1183,17 @@ def _sequence(cert_id: str) -> dict:
             if fused:
                 out[group["id"]]["fuse"] = fused
     return out
+
+
+@app.post("/api/certs/{cert_id}/pool/assign")
+async def assign_pool(cert_id: str, payload: dict):
+    """Place cert-level pool photos: group_id = a group, "-" = belongs to no group, null = let the AI evidence decide."""
+    cert = get_cert(cert_id)
+    ids = [i for i in payload.get("ids", []) if isinstance(i, str)][:2000]
+    group = payload.get("group_id")
+    if group not in (None, pool.SKIP):
+        find_group(cert["data"], str(group))
+    return {"updated": pool.set_user(cert_id, ids, group) if ids else 0}
 
 
 @app.get("/api/images/{image_id}")
@@ -809,11 +1233,14 @@ async def upload_image(
     last_modified: float = Form(0),
     exif_time: float = Form(0),
     is_original: int = Form(0),
+    pool_path: str = Form(""),
+    pool_seq: float = Form(0),
 ):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", group_id) or not -1 <= unit < 1000:
         raise HTTPException(400, "Tham số không hợp lệ")
     cert = get_cert(cert_id)
-    find_group(cert["data"], group_id)
+    if group_id != pool.POOL:
+        find_group(cert["data"], group_id)
     data = await _read_limited(file)
     # the client's sha256 is of the file it picked (the upload may be a recompressed copy), so it is only a dedup key:
     # a duplicate needs the same received bytes, or a legacy row (no content_sha) with the same key
@@ -856,9 +1283,12 @@ async def upload_image(
         db.execute(
             """INSERT INTO images(id, cert_id, group_id, unit, sha256, content_sha, filename, key_main, key_thumb, key_original,
                                   original_size, taken_at, taken_src, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)""",
-            (image_id, cert_id, group_id, unit, sha256, content_sha, filename or file.filename, f"{prefix}.jpg", f"{prefix}_thumb.jpg",
-             original_key, original_size or len(data), taken_at, taken_src, db.now()),
+            (image_id, cert_id, "" if group_id == pool.POOL else group_id, unit, sha256, content_sha, filename or file.filename, f"{prefix}.jpg",
+             f"{prefix}_thumb.jpg", original_key, original_size or len(data), taken_at, taken_src, db.now()),
         )
+        if group_id == pool.POOL:
+            db.execute("UPDATE images SET pool_group='', pool_path=?, pool_seq=? WHERE id=?",
+                       (pool_path[:300], pool_seq or None, image_id))
     except sqlite3.IntegrityError:
         for key in (f"{prefix}.jpg", f"{prefix}_thumb.jpg", original_key):
             if key:
@@ -867,7 +1297,7 @@ async def upload_image(
         if not existing:
             raise HTTPException(404, "Không tìm thấy chứng thư")
         return {**db.image_to_dict(existing), "duplicate": True}
-    queue.put_nowait(image_id)
+    enqueue(image_id)
     return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
 
 
@@ -914,7 +1344,7 @@ async def retry_image(image_id: str):
     db.execute("UPDATE images SET status='pending', error=NULL, attempt=attempt+1 WHERE id=?", (image_id,))
     cancel_inflight([image_id])
     if row["status"] != "pending":
-        queue.put_nowait(image_id)
+        enqueue(image_id)
     return db.image_to_dict(db.query_one("SELECT * FROM images WHERE id=?", (image_id,)))
 
 
@@ -965,4 +1395,5 @@ async def image_file(image_id: str, variant: str):
     return FileResponse(path, headers=headers, media_type=media_type)
 
 
+app.include_router(cfg_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
