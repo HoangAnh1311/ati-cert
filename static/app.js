@@ -723,6 +723,95 @@ async function deleteImportedFile(file) {
   toast(`Đã xoá ${file}. Thông tin chung (số chứng thư, đơn vị…) không bị xoá, sửa tay nếu cần.`);
 }
 
+// ---------------- certificate outline (review right after import) ----------------
+// What the certificate will list, in order: main items (groups) and their sub-items (phu_kien).
+// Levels are stored as the name prefix the importer and docgen use: none = part of the main device (cap 1),
+// "- " = part of the part above (cap 2), "+ " = part of that (cap 3).
+
+const MAX_UNITS = 500;
+const accCap = (a) => (/^\+/.test((a.ten || '').trimStart()) ? 3 : /^[-–]/.test((a.ten || '').trimStart()) ? 2 : 1);
+const setCap = (a, cap) => { a.ten = ['', '- ', '+ '][Math.max(1, Math.min(3, cap)) - 1] + accName(a); };
+
+// the row plus every deeper row right under it
+function accBlock(list, idx) {
+  let end = idx + 1;
+  while (end < list.length && accCap(list[end]) > accCap(list[idx])) end++;
+  return [idx, end];
+}
+
+function moveAccBlock(list, idx, dir) {
+  const cap = accCap(list[idx]);
+  const [from, to] = accBlock(list, idx);
+  if (dir < 0) {
+    let p = from - 1;
+    while (p >= 0 && accCap(list[p]) > cap) p--;
+    if (p < 0 || accCap(list[p]) < cap) return false;
+    list.splice(p, 0, ...list.splice(from, to - from));
+  } else {
+    if (to >= list.length || accCap(list[to]) < cap) return false;
+    const [, end] = accBlock(list, to);
+    const block = list.splice(from, to - from);
+    list.splice(end - block.length, 0, ...block);
+  }
+  return true;
+}
+
+function normalizeCaps(item) {
+  if (item?.phu_kien?.[0]) setCap(item.phu_kien[0], 1);
+}
+
+function olMutate(msg, fn) {
+  const snap = snapshotCert();
+  if (fn() === false) return;
+  for (const g of S.cert.data.groups) { normalizeCaps(g.item); ensureCells(g); }
+  save();
+  renderOutline();
+  renderImportedFiles();
+  undoable(msg, snap, () => { renderOutline(); renderImportedFiles(); });
+}
+
+const newItem = (ten = '') => ({ key: '', ten_hang: ten, mo_ta: '', model: '', ky_ma_hieu: '', nhan_hieu: '', hang_sx: '', chu_so_huu: '', nuoc_sx: '', don_vi: 'cái', nhan_dien: '', phu_kien: [] });
+
+function promoteAcc(g, idx) {
+  const d = S.cert.data;
+  const list = g.item.phu_kien;
+  const [from, to] = accBlock(list, idx);
+  const [acc, ...kids] = list.splice(from, to - from);
+  const doc = acc._doc || {};
+  const item = {
+    ...newItem(accName(acc)), model: acc.model || doc.model || '', hang_sx: acc.hang || doc.hang || '', nuoc_sx: acc.nuoc || doc.nuoc || '',
+    ky_ma_hieu: acc.ky_ma_hieu || '', don_vi: acc.don_vi || 'cái',
+    phu_kien: kids.map((k) => { const c = { ...k, key: uid('a') }; setCap(c, accCap(k) - accCap(acc)); return c; }),
+  };
+  item.key = item.model || item.ten_hang;
+  const units = Math.max(1, Math.round((Number(g.units) || 1) * (Number(acc.sl_moi_may) || 1)));
+  const ng = { id: uid('g'), model_key: item.key, item, units, overrides: {}, cells: {}, tray: [] };
+  if (g.source) ng.source = { file: g.source.file, stt: '', warnings: [] };
+  d.groups.splice(d.groups.indexOf(g) + 1, 0, ng);
+}
+
+function demoteGroup(g, target) {
+  const d = S.cert.data;
+  const ratio = (Number(g.units) || 1) / (Number(target.units) || 1);
+  const per = (n) => Math.round((Number(n) || 0) * ratio * 100) / 100;
+  target.item ||= newItem('');
+  target.item.phu_kien.push(
+    { key: uid('a'), ten: g.item.ten_hang, ghi_chu: '', sl_moi_may: per(1), don_vi: g.item.don_vi || 'cái', co_tem: true,
+      model: g.item.model, hang: g.item.hang_sx, nuoc: g.item.nuoc_sx, ky_ma_hieu: g.item.ky_ma_hieu || '', truong: TEM_FIELDS.slice(), nhan_dien: '', cong_thuc: '' },
+    ...g.item.phu_kien.map((a) => { const c = { ...a, key: uid('a'), sl_moi_may: per(a.sl_moi_may) }; setCap(c, accCap(a) + 1); return c; }),
+  );
+  resetGroupChips(g);
+  d.groups = d.groups.filter((x) => x !== g);
+}
+
+const canIndent = (list, idx) => idx > 0 && accCap(list[idx]) < 3 && accCap(list[idx]) <= accCap(list[idx - 1]);
+
+const codesText = (x) => [x.ref && `REF: ${x.ref}`, x.lot && `LOT: ${x.lot}`].filter(Boolean).join(' · ');
+const snNote = (x, g) => !(x.sn_doc || []).length ? '' : isDraftGroup(g || {})
+  ? `<div class="sn-note small" title="SN ghi trong chứng thư nháp: in vào chứng thư khi ảnh chưa có SN cho dòng này; SN đọc từ ảnh được ưu tiên">SN theo chứng thư nháp: <span class="mono">${esc(x.sn_doc.join('; '))}</span></div>`
+  : `<div class="sn-note small" title="Chỉ để giám sát viên đối chiếu với SN đọc từ ảnh, không in vào chứng thư">Ghi chú – SN theo yêu cầu: <span class="mono">${esc(x.sn_doc.join('; '))}</span></div>`;
+const aiTem = (a) => a.co_tem && a.tem_src === 'ai' ? ' <span class="badge neutral" title="AI tự đánh dấu theo file yêu cầu, chưa ai xác nhận. Mục không tick vẫn được dò tem trong ảnh.">AI</span>' : '';
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
