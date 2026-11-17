@@ -248,3 +248,224 @@ async function saveNow({ strict = false } = {}) {
   }
 }
 
+// ---------------- auth + boot ----------------
+
+function showLogin() {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if ($('#login-form')) return;
+  $('#nav').hidden = true;
+  $('#app').innerHTML = `
+    <div class="card login">
+      <h1>Đăng nhập</h1>
+      <form id="login-form" class="row" style="flex-direction:column;align-items:stretch">
+        <label class="field"><span>Mật khẩu</span><input type="password" id="pw" autocomplete="current-password" autofocus></label>
+        <button type="submit">Đăng nhập</button>
+      </form>
+    </div>`;
+  $('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/login', { method: 'POST', json: { password: $('#pw').value } });
+      boot();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
+
+async function boot() {
+  const me = await api('/api/me');
+  if (!me.logged_in) return showLogin();
+  $('#nav').hidden = false;
+  $('#logout').hidden = !me.auth;
+  S.catalog = await api('/api/catalog');
+  route();
+  if (!healthStarted) { healthStarted = true; pollHealth(); }
+}
+
+let healthStarted = false;
+const UI_VERSION = new URL(document.currentScript?.src || location.href).searchParams.get('v') || '';
+
+async function pollHealth() {
+  try {
+    const h = await api('/api/health');
+    if (h.store) S.store = h.store;
+    if (typeof h.heic === 'boolean') S.heic = h.heic;
+    if (h.ui && UI_VERSION && h.ui !== UI_VERSION) {
+      const busy = S.pending.length || UP.queue.length || UP.active || UP.origQueue.length || UP.origActive || S.importing || S.cert?.appending;
+      if (!busy) {
+        await saveNow();
+        location.reload();
+        return;
+      }
+    }
+    const el = $('#ai-status');
+    const text = h.vision ? `AI sẵn sàng${h.queue ? ` · chờ đọc ${h.queue}` : ''}` : '⚠ AI đang khởi động';
+    if (el.textContent !== text && !h.vision !== el.classList.contains('warn')) announce(text);
+    el.className = 'ai-status ' + (h.vision ? 'ok' : 'warn');
+    el.textContent = text;
+    el.title = h.vision_concurrency ? `AI đọc song song ${h.vision_concurrency} ảnh` : '';
+  } catch (_) { /* ignore */ }
+  setTimeout(pollHealth, 15000);
+}
+
+$('#logout').addEventListener('click', async () => {
+  await api('/api/logout', { method: 'POST' });
+  S.cert = null;
+  showLogin();
+});
+
+window.addEventListener('hashchange', route);
+$('#skip-link').addEventListener('click', (e) => {
+  e.preventDefault();
+  const target = $('#step') ? ($('#step h2, #step h3')?.closest('section, details') || $('#app')) : $('#app');
+  $('#app').focus();
+  target.scrollIntoView();
+});
+window.addEventListener('beforeunload', (e) => {
+  if (UP.queue.length || UP.active || UP.origQueue.length || UP.origActive || S.importing || S.cert?.appending) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function route() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/');
+  try {
+    if (parts[0] === 'cert' && parts[1]) {
+      const view = ['cfg', 'append'].includes(parts[2]) ? parts[2] : '';
+      return await openCert(parts[1], view ? 1 : Number(parts[2] || 1), view);
+    }
+    if (parts[0] === 'catalog') {
+      await saveNow();
+      S.cert = null;
+      renderSide();
+      return renderCatalog(parts[1] ? decodeURIComponent(parts[1]) : null);
+    }
+    if (parts[0] === 'train') {
+      await saveNow();
+      S.cert = null;
+      renderSide();
+      return renderTrain();
+    }
+    await renderList();
+    return renderSide();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// ---------------- certificate list ----------------
+
+async function renderList() {
+  await saveNow();
+  S.cert = null;
+  const certs = await api('/api/certs');
+  const drafts = certs.filter((c) => c.status === 'draft');
+  $('#app').innerHTML = `
+    <div class="page-head">
+      <h1>Chứng thư</h1>
+      <div class="row">
+        <button class="ghost" id="append-cert" ${drafts.length ? '' : 'disabled title="Chưa có bản nháp"'}>Bổ sung vào bản nháp</button>
+        <button id="new-cert">+ Tạo chứng thư mới</button>
+      </div>
+    </div>
+    <div class="card flush" id="cert-card">
+      ${certs.length ? pickBar({ cls: 'm-only' }) : ''}
+      <table class="list cert-list">
+        <thead><tr><th scope="col" class="pick-col">${pickAll('Chọn tất cả chứng thư')}</th><th scope="col">Chứng thư</th><th scope="col">Đơn vị yêu cầu</th><th scope="col">Tiến độ</th><th scope="col">Trạng thái</th><th scope="col"><span class="sr-only">Thao tác</span></th></tr></thead>
+        <tbody>
+          ${certs.map((c) => `
+            <tr data-cert="${c.id}">
+              <td class="pick-col">${pickBox('certs', c.id, `Chọn chứng thư ${c.so ? `số ${c.so}` : c.don_vi || 'chưa có số'}`)}</td>
+              <td data-label="Chứng thư"><a href="#/cert/${c.id}/1" class="cert-name">${c.so ? `Số ${esc(c.so)}` : '<span class="muted">Chưa có số</span>'}</a>
+                <div class="sub" data-sub>${esc([c.ngay, `sửa lúc ${fmtWhen(c.updated_at)}`].filter(Boolean).join(' · '))}</div></td>
+              <td data-label="Đơn vị">${esc(c.don_vi) || '<span class="muted">–</span>'}</td>
+              <td data-label="Tiến độ" data-progress><span class="muted">…</span></td>
+              <td data-label="Trạng thái">${c.status === 'exported'
+                ? `<span class="badge success">✓ Đã xuất ${new Date(c.exported_at * 1000).toLocaleDateString('vi-VN')}</span>`
+                : '<span class="badge neutral">Nháp</span>'}</td>
+              <td class="menu-cell"><div class="menu">
+                <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">⋯</button>
+                <div class="menu-pop" role="menu" hidden>
+                  ${c.status === 'draft' ? `<button type="button" role="menuitem" data-append="${c.id}">Bổ sung yêu cầu giám định</button>` : ''}
+                  <button type="button" role="menuitem" class="danger-text" data-del="${c.id}">Xoá chứng thư…</button></div>
+              </div></td>
+            </tr>`).join('') || '<tr><td colspan="6" class="muted">Chưa có chứng thư nào. Bấm “Tạo chứng thư mới” để bắt đầu.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+  $('#new-cert').addEventListener('click', async () => {
+    const c = await api('/api/certs', { method: 'POST' });
+    location.hash = `#/cert/${c.id}/1`;
+  });
+  const append = (id) => { location.hash = `#/cert/${id}/append`; };
+  $$('[data-append]').forEach((b) => b.addEventListener('click', () => append(b.dataset.append)));
+  $('#append-cert').addEventListener('click', () => {
+    const body = dialog(`<h2>Bổ sung yêu cầu giám định</h2>
+      <label class="field"><span>Chọn bản nháp</span>
+        <select id="append-target" autofocus>
+          <option value="">Chọn chứng thư đang làm…</option>
+          ${drafts.map((c) => `<option value="${c.id}">${esc([c.so || `Chưa có số (${c.id.slice(-6)})`, c.don_vi, fmtWhen(c.updated_at)].filter(Boolean).join(' · '))}</option>`).join('')}
+        </select>
+      </label>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-close>Huỷ</button>
+        <button type="button" id="append-open" disabled>Tiếp tục</button></div>`, 'narrow');
+    const select = $('#append-target', body), next = $('#append-open', body);
+    select.onchange = () => { next.disabled = !select.value; };
+    next.onclick = () => { closeDialog(); append(select.value); };
+  });
+  bindMenus($('#app'));
+  pickCertList(certs);
+  $$('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+    const tr = b.closest('tr');
+    const name = $('.cert-name', tr).textContent.trim();
+    if (!await ask(`Xoá chứng thư “${name}”?`, '<p>Toàn bộ ảnh đã tải lên của chứng thư này cũng bị xoá. <b>Không hoàn tác được.</b></p>', { ok: 'Xoá chứng thư', danger: true })) return;
+    await api(`/api/certs/${b.dataset.del}`, { method: 'DELETE' });
+    renderList();
+  }));
+  mapLimit(certs, 4, async (c) => {
+    const full = await api(`/api/certs/${c.id}`).catch(() => null);
+    const tr = $(`[data-cert="${c.id}"]`);
+    if (!full || !tr || S.cert) return;
+    const file = full.data.groups?.find((g) => g.source?.file)?.source.file;
+    if (!c.so && file) $('.cert-name', tr).innerHTML = `<span class="file-name">📄 ${esc(file)}</span>`;
+    const p = certProgress(full, c.images);
+    $('[data-progress]', tr).innerHTML = `<span class="step-tag">Bước ${p.step}/4</span> ${p.text ? `<span class="${p.cls}">${esc(p.text)}</span>` : ''}`;
+    $('a', tr).href = `#/cert/${c.id}/${p.step}`;
+  });
+}
+
+function certProgress(cert, nImages) {
+  const groups = (cert.data.groups || []).filter((g) => g.item);
+  if (cert.status === 'exported') return { step: 4, text: 'Đã xuất', cls: 'success-text' };
+  if (!groups.length) return { step: 1, text: 'Chưa có thiết bị', cls: 'muted' };
+  if (!nImages) return { step: 2, text: 'Chưa có ảnh', cls: 'muted' };
+  const chips = cert.data.chips || {};
+  let open = 0;
+  for (const g of groups) for (const r of labeledRows(g)) {
+    const n = new Set(((g.cells || {})[r.key] || []).flat().map((id) => normSn(chips[id]?.sn)).filter(Boolean)).size;
+    if (n !== r.need) open++;
+  }
+  return open ? { step: 3, text: `${open} dòng cần xử lý`, cls: 'warning-text' } : { step: 4, text: 'Sẵn sàng xuất', cls: 'success-text' };
+}
+
+function bindMenus(root) {
+  $$('[data-menu]', root).forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = b.nextElementSibling;
+    const open = pop.hidden;
+    $$('.menu-pop').forEach((p) => { p.hidden = true; p.previousElementSibling?.setAttribute('aria-expanded', 'false'); });
+    pop.hidden = !open;
+    b.setAttribute('aria-expanded', String(open));
+    if (open) $('button', pop)?.focus();
+  }));
+}
+document.addEventListener('click', (e) => { if (!e.target.closest('.menu')) $$('.menu-pop').forEach((p) => { p.hidden = true; }); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const pop = $$('.menu-pop').find((p) => !p.hidden);
+  if (pop) { pop.hidden = true; pop.previousElementSibling?.focus(); }
+});
+
