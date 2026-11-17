@@ -469,6 +469,260 @@ document.addEventListener('keydown', (e) => {
   if (pop) { pop.hidden = true; pop.previousElementSibling?.focus(); }
 });
 
+// ---------------- certificate editor ----------------
+
+async function openCert(id, step, view = '') {
+  await cfgSaveNow();
+  if (!S.cert || S.cert.id !== id) {
+    await saveNow();
+    S.cert = await api(`/api/certs/${id}`);
+    S.images = [];
+    S.imgCursor = 0;
+    await fetchImages();
+    const d = S.cert.data;
+    d.groups ||= [];
+    d.chips ||= {};
+    d.placed ||= {};
+    for (const g of d.groups) {
+      // rows the old client switched on by itself and nobody confirmed: turn them back into a question (temSuggestions)
+      for (const a of g.item?.phu_kien || []) {
+        if (a.autoTem && !((g.cells || {})[a.key] || []).flat().some((cid) => d.chips[cid])) { a.co_tem = false; delete a.autoTem; }
+      }
+      ensureCells(g);
+    }
+    histTrack();
+  } else {
+    await saveNow();
+  }
+  S.step = step;
+  S.view = view;
+  $('#app').innerHTML = `
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Bước ${step}/4 · ${STEPS[step - 1]}${view === 'cfg' ? ' · Bản nháp từ file cấu hình' : ''}</div>
+        <h1>${esc(certTitle())} <span id="cert-status">${statusBadge()}</span></h1>
+      </div>
+    </div>
+    <div id="step"></div>`;
+  (view === 'cfg' ? renderCfg : [renderInfo, renderGroups, renderReview, renderPreview][step - 1])?.();
+  renderSide();
+  startPolling();
+}
+
+const STEPS = ['Thông tin chung', 'Thiết bị & ảnh', 'Sắp xếp tem', 'Xem trước & xuất'];
+
+// one line per step: state (done / todo / warn / busy / danger / idle) + short reason, so the user never has to remember where things stand
+function stepStates() {
+  const d = S.cert.data;
+  const groups = d.groups.filter((g) => g.item);
+  const imgs = S.images;
+  const busy = imgs.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
+  const failed = imgs.filter((i) => i.status === 'error').length;
+  let open = 0;
+  for (const g of groups) for (const r of labeledRows(g)) {
+    const n = new Set(((g.cells || {})[r.key] || []).flat().map((cid) => normSn(d.chips[cid]?.sn)).filter(Boolean)).size;
+    if (n !== r.need) open++;
+  }
+  const sorted = groups.length && imgs.length && !open;
+  return [
+    groups.length ? ['done', `${groups.length} thiết bị`] : ['todo', 'Chưa có thiết bị'],
+    !imgs.length ? ['todo', 'Chưa có ảnh'] : busy ? ['busy', `AI đang đọc ${busy} ảnh`] : failed ? ['danger', `${failed} ảnh lỗi`]
+      : trayImgs().length ? ['warn', `${trayImgs().length} ảnh chưa xếp thiết bị`] : ['done', `${imgs.length} ảnh`],
+    !imgs.length ? ['idle', 'Chờ ảnh'] : open ? ['warn', `${open} dòng cần xử lý`] : ['done', 'Đã xếp xong'],
+    S.cert.status === 'exported' ? ['done', 'Đã xuất'] : sorted ? ['todo', 'Sẵn sàng xuất'] : ['idle', 'Chưa sẵn sàng'],
+  ];
+}
+
+const STATE_ICON = { done: '✓', warn: '!', danger: '✕', busy: '…' };
+const STATE_WORD = { done: 'xong', warn: 'cần xử lý', danger: 'có lỗi', busy: 'đang chạy', todo: 'chưa làm', idle: 'chưa tới' };
+let sideFrame = 0;
+function renderSide() {
+  cancelAnimationFrame(sideFrame);
+  sideFrame = requestAnimationFrame(() => {
+    const box = $('#side-cert');
+    const route = location.hash.replace(/^#\/?/, '').split('/')[0] || 'list';
+    $$('#nav [data-nav]').forEach((a) => {
+      const on = a.dataset.nav === (route === 'cert' ? 'list' : route);
+      a.classList.toggle('active', on);
+      on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+    });
+    $('#mobile-ctx').textContent = S.cert ? `Bước ${S.step}/4 · ${STEPS[S.step - 1]}` : route === 'catalog' ? 'Danh mục sản phẩm' : route === 'train' ? 'Dữ liệu train' : 'Chứng thư';
+    if (!S.cert) { box.hidden = true; box.innerHTML = ''; return; }
+    const id = S.cert.id;
+    const states = stepStates();
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="side-cert-head">
+        <span class="side-ico" aria-hidden="true">📝</span>
+        <div class="side-label"><div class="side-cert-title" title="${esc(certTitle())}">${esc(certTitle().replace(/^Chứng thư\s*·\s*/, ''))}</div>${statusBadge()}</div>
+      </div>
+      <ol class="side-steps" aria-label="Các bước của chứng thư">
+        ${STEPS.map((s, i) => {
+          const [state, text] = states[i];
+          const cur = i + 1 === S.step;
+          return `<li><a href="#/cert/${id}/${i + 1}" class="side-step st-${state}${cur ? ' active' : ''}" ${cur ? 'aria-current="step"' : ''} title="${i + 1}. ${s} – ${esc(text)}">
+            <span class="step-dot" aria-hidden="true">${STATE_ICON[state] || i + 1}</span>
+            <span class="side-label"><span class="step-name">${i + 1}. ${s}</span><span class="step-meta">${esc(text)}</span></span>
+            <span class="sr-only">(${STATE_WORD[state]})</span></a></li>`;
+        }).join('')}
+      </ol>`;
+  });
+}
+
+const SIDE_KEY = 'gskt.side.collapsed';
+const narrow = () => matchMedia('(max-width: 900px)').matches;
+function setCollapsed(on) {
+  $('#shell').classList.toggle('side-collapsed', on);
+  const b = $('#side-collapse');
+  b.setAttribute('aria-expanded', String(!on));
+  b.setAttribute('aria-label', on ? 'Mở rộng thanh bên' : 'Thu gọn thanh bên');
+  b.textContent = on ? '»' : '«';
+  localStorage.setItem(SIDE_KEY, on ? '1' : '');
+}
+function setDrawer(open) {
+  $('#shell').classList.toggle('side-open', open);
+  $('#side-backdrop').hidden = !open;
+  $('#side-open').setAttribute('aria-expanded', String(open));
+  if (open) $('#sidebar a, #sidebar button')?.focus();
+}
+setCollapsed(!!localStorage.getItem(SIDE_KEY));
+$('#side-collapse').addEventListener('click', () => (narrow() ? setDrawer(false) : setCollapsed(!$('#shell').classList.contains('side-collapsed'))));
+$('#side-open').addEventListener('click', () => setDrawer(true));
+$('#side-backdrop').addEventListener('click', () => { setDrawer(false); $('#side-open').focus(); });
+$('#sidebar').addEventListener('click', (e) => { if (narrow() && e.target.closest('a')) setDrawer(false); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('#shell').classList.contains('side-open')) { setDrawer(false); $('#side-open').focus(); }
+  if (e.key === '[' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input, textarea, select, [contenteditable]') && !narrow()) {
+    setCollapsed(!$('#shell').classList.contains('side-collapsed'));
+  }
+});
+
+function certTitle() {
+  const d = S.cert.data;
+  const file = d.groups.find((g) => g.source?.file)?.source.file;
+  return d.info.so ? `Chứng thư số ${d.info.so}` : file ? `Chứng thư · ${file.replace(/\.docx?$/i, '')}` : 'Chứng thư mới (chưa có số)';
+}
+const statusBadge = () => (S.cert.status === 'exported' ? '<span class="badge success">✓ Đã xuất</span>' : '<span class="badge neutral">Nháp</span>');
+
+async function fetchImages() {
+  const certId = S.cert.id;
+  const res = await api(`/api/certs/${certId}/images?since=${S.imgCursor}`);
+  if (S.cert?.id !== certId) return false;
+  const sig = (i) => `${i.status}|${i.attempt}|${i.has_original}|${i.has_main}|${i.error || ''}|${i.ai ? 1 : 0}|${poolSig(i)}`;
+  let changed = false;
+  if (res.full) {
+    const before = S.images.map((i) => i.id + sig(i)).join();
+    const known = new Map(S.images.map((i) => [i.id, i]));
+    for (const i of res.images) if (known.has(i.id) && known.get(i.id).group_id !== i.group_id) forgetImage(i.id, true);
+    S.images = res.images.map((i) => keepText(known.get(i.id), i));
+    changed = before !== S.images.map((i) => i.id + sig(i)).join();
+  } else {
+    if (res.deleted.length) {
+      const gone = new Set(res.deleted);
+      const n = S.images.length;
+      S.images = S.images.filter((i) => !gone.has(i.id));
+      changed ||= n !== S.images.length;
+    }
+    for (const row of res.images) {
+      const at = S.images.findIndex((i) => i.id === row.id);
+      if (at < 0) { S.images.push(row); changed = true; continue; }
+      if (sig(S.images[at]) !== sig(row)) changed = true;
+      if (S.images[at].group_id !== row.group_id) forgetImage(row.id, true);
+      S.images[at] = keepText(S.images[at], row);
+    }
+  }
+  S.imgCursor = res.now;
+  if (res.seq) {
+    const next = JSON.stringify(res.seq);
+    if (next !== S.seqSig) { S.seq = res.seq; S.seqSig = next; changed = true; }
+  }
+  return changed;
+}
+
+// Row from the shooting-order pass (server app/sequence.py); falls back to the AI's own pick.
+const seqOf = (img) => S.seq?.[img.group_id]?.kinds?.[img.id];
+function kindOf(img) {
+  const seq = seqOf(img);
+  return seq && seq.kind ? seq.kind : img.ai?.kind;
+}
+// Serials fused across the repeated shots of one label (server app/fuse.py): {sn: [...]} or {attach} for an SN-less shot.
+const fuseOf = (img) => S.seq?.[img.group_id]?.fuse?.[img.id];
+const fuseSig = (img) => [...(fuseOf(img)?.sn || []), ...(fuseOf(img)?.flag || []).map((f) => (f ? '!' : '-'))].join(',');
+const placeSig = (img) => `${img.attempt || 0}|${seqOf(img)?.kind || ''}${fuseSig(img) ? `|${fuseSig(img)}` : ''}`;
+const touched = (chip) => !chip || chip.src !== 'ai' || chip.userConfirmed || chip.userMoved;
+const keepText = (old, row) => (old?.ai?.text && row.ai && !row.ai.text && old.attempt === row.attempt ? { ...row, ai: { ...row.ai, text: old.ai.text } } : row);
+
+const INFO_FIELDS = [
+  ['so', 'Số chứng thư'],
+  ['ngay', 'Ngày chứng thư (dd/mm/yyyy)'],
+  ['don_vi', 'Đơn vị yêu cầu giám định'],
+  ['cong_ty_yc', 'Tên công ty trong câu “Theo yêu cầu của …” (để trống = dùng đơn vị yêu cầu)'],
+  ['ten_hang', 'Tên hàng'],
+  ['so_luong', 'Số lượng (để trống = tự tính theo số thiết bị)'],
+  ['noi_dung', 'Nội dung yêu cầu giám định', true],
+  ['bao_bi', 'Bao bì', true],
+  ['de_muc_kq', 'Đề mục bảng kết quả'],
+  ['tinh_trang', 'Tình trạng', true],
+  ['dia_diem', 'Địa điểm giám định', true],
+  ['thoi_gian', 'Thời gian giám định'],
+  ['gdv', 'Giám định viên'],
+  ['giam_doc', 'Giám đốc'],
+];
+
+const KEY_INFO = ['so', 'ngay', 'don_vi', 'gdv'];
+const autoCount = () => (S.cert.data.groups.length ? `Tự tính: ${pad2(S.cert.data.groups.length)} danh mục` : 'Tự tính sau khi có thiết bị');
+
+function infoPlaceholder(k) {
+  return k === 'so_luong' ? `placeholder="${esc(autoCount())}"` : '';
+}
+
+function infoField([k, label, area], attr = 'data-k') {
+  const info = S.cert.data.info;
+  return `<label class="field ${area ? 'wide' : ''}"><span>${esc(label)}</span>
+    ${area ? `<textarea ${attr}="${k}" rows="2">${esc(info[k])}</textarea>` : `<input ${attr}="${k}" value="${esc(info[k] ?? '')}" ${infoPlaceholder(k)}>`}</label>`;
+}
+
+function noticeList(items, title = 'Cần kiểm tra') {
+  const unique = [...new Set((items || []).filter(Boolean))];
+  return unique.length ? `<details class="notice warnings"><summary>${esc(title)} · ${unique.length}</summary>
+    <ul>${unique.map((s) => `<li>${esc(s)}</li>`).join('')}</ul></details>` : '';
+}
+
+function renderImportedFiles() {
+  const box = $('#import-files');
+  if (!box || !S.cert) return;
+  const files = [...new Set(S.cert.data.groups.filter((g) => g.source?.file).map((g) => g.source.file))];
+  box.innerHTML = files.map((file, i) => {
+    const groups = S.cert.data.groups.filter((g) => g.source?.file === file);
+    const nImg = S.images.filter((img) => groups.some((g) => g.id === img.group_id)).length;
+    return `<div class="file-row">
+      <span class="badge neutral">${groups.some(isDraftGroup) ? 'Chứng thư nháp' : groups[0].source.kind === 'cfg' ? 'Cấu hình' : 'Yêu cầu'}</span>
+      <div class="grow"><b>${esc(file)}</b>
+        <div class="small muted">${groups.length} thiết bị · ${nImg} ảnh</div></div>
+      <button type="button" class="link-btn danger-text" data-del-file="${i}">Xoá file…</button>
+    </div>`;
+  }).join('');
+  $$('[data-del-file]', box).forEach((b) => b.addEventListener('click', () => withBusy(b, 'Đang xoá…', () => deleteImportedFile(files[Number(b.dataset.delFile)]))));
+}
+
+async function deleteImportedFile(file) {
+  const d = S.cert.data;
+  const groups = d.groups.filter((g) => g.source?.file === file);
+  const imgs = S.images.filter((img) => groups.some((g) => g.id === img.group_id));
+  const msg = `<p>Sẽ xoá ${groups.length} thiết bị được tạo từ file này${imgs.length ? ` và <b>${imgs.length} ảnh</b> đã tải lên cho các thiết bị đó` : ''}. Không hoàn tác được.</p>`;
+  if (!await ask(`Xoá file ${file}?`, msg, { ok: 'Xoá file', danger: true })) return;
+  const ids = new Set(groups.map((g) => g.id));
+  dropQueued((p) => ids.has(p.groupId));
+  UP.origQueue = UP.origQueue.filter((j) => !imgs.some((i) => i.id === j.id));
+  groups.forEach(resetGroupChips);
+  d.groups = d.groups.filter((g) => !ids.has(g.id));
+  S.images = S.images.filter((img) => !ids.has(img.group_id));
+  await Promise.all([saveNow(), deleteImagesBulk(imgs)]);
+  $$('#import-log [data-file]').forEach((el) => { if (el.dataset.file === file) el.remove(); });
+  renderImportedFiles();
+  toast(`Đã xoá ${file}. Thông tin chung (số chứng thư, đơn vị…) không bị xoá, sửa tay nếu cần.`);
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
