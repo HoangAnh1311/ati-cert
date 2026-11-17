@@ -16,6 +16,8 @@ Use `py -3` instead of `python3` on Windows. Keep inspection files and credentia
 
 Install dependencies with `.venv/bin/python -m pip install -r requirements.txt`.
 
+Start the local web server with `.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8850`.
+
 ## Source history
 
 This repository was assembled from saved source snapshots, not an original Git log. Commit dates represent reconstructed milestones. The `Assembled-at` trailer records when the history was built.

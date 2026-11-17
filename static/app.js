@@ -469,3 +469,151 @@ document.addEventListener('keydown', (e) => {
   if (pop) { pop.hidden = true; pop.previousElementSibling?.focus(); }
 });
 
+// ---------------- catalog ----------------
+
+const MAIN_FIELDS = [
+  ['key', 'Mã model (duy nhất)'], ['ten_hang', 'Tên hàng (tiếng Việt)'], ['mo_ta', 'Mô tả trong ngoặc'],
+  ['model', 'Mã sản phẩm'], ['nhan_hieu', 'Nhãn hiệu'], ['hang_sx', 'Hãng sản xuất'],
+  ['chu_so_huu', 'Hãng, nước chủ sở hữu'], ['nuoc_sx', 'Nước sản xuất'], ['don_vi', 'Đơn vị tính (máy/cái)'],
+  ['nhan_dien', 'Gợi ý cho AI nhận diện tem máy chính'],
+];
+const SHOW_FIELDS = [['model', 'Model'], ['sn', 'SN'], ['year', 'Năm SX'], ['maker', 'Hãng'], ['country', 'Nước SX']];
+
+function renderCatalog(key) {
+  S.cert = null;
+  if (!S.catEdit) S.catEdit = clone(S.catalog);
+  const list = S.catEdit;
+  S.catKey = key && list.some((c) => c.key === key) ? key : list[0]?.key;
+  const item = list.find((c) => c.key === S.catKey);
+  $('#app').innerHTML = `
+    <div class="row spread" style="margin-bottom:12px">
+      <h1>Danh mục sản phẩm</h1>
+      <div class="row"><button class="ghost" id="cat-reset">Huỷ thay đổi</button><button id="cat-save">Lưu danh mục</button></div>
+    </div>
+    <div class="catalog-layout">
+      <div class="card models" id="cat-models">
+        ${list.length ? pickBar() : ''}
+        ${list.map((c) => `<div class="pick-row">${pickBox('models', c.key, `Chọn model ${c.key}`)}<a href="#/catalog/${encodeURIComponent(c.key)}" class="${c.key === S.catKey ? 'active' : ''}">${esc(c.key)}<div class="muted small">${esc(c.ten_hang)}</div></a></div>`).join('')}
+        <button class="ghost small" id="cat-add" style="margin-top:10px">+ Thêm model</button>
+      </div>
+      <div>${item ? catalogForm(item) : '<div class="card muted">Chưa có model nào.</div>'}</div>
+    </div>`;
+  $('#cat-add').addEventListener('click', () => {
+    let n = 1;
+    while (list.some((c) => c.key === `MODEL-${n}`)) n++;
+    list.push({ key: `MODEL-${n}`, ten_hang: '', mo_ta: '', model: '', nhan_hieu: '', hang_sx: '', chu_so_huu: '', nuoc_sx: '', don_vi: 'máy', nhan_dien: '', phu_kien: [] });
+    location.hash = `#/catalog/MODEL-${n}`;
+  });
+  $('#cat-reset').addEventListener('click', () => { S.catEdit = null; renderCatalog(S.catKey); });
+  $('#cat-save').addEventListener('click', async () => {
+    try {
+      S.catalog = await api('/api/catalog', { method: 'PUT', json: S.catEdit });
+      S.catEdit = clone(S.catalog);
+      toast('Đã lưu danh mục sản phẩm');
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+  if (item) bindCatalogForm(item);
+  pickCatalog(item);
+}
+
+function catalogForm(item) {
+  return `
+    <div class="card">
+      <div class="row spread"><h2>${esc(item.key)}</h2><button class="danger small" id="cat-del">Xoá model</button></div>
+      <div class="grid">${MAIN_FIELDS.map(([k, label]) => `<label class="field"><span>${label}</span><input data-main="${k}" value="${esc(item[k])}"></label>`).join('')}</div>
+    </div>
+    <div class="card" id="cat-accs">
+      <div class="row spread"><h2>Thiết bị đi kèm (theo thứ tự trong chứng thư)</h2><button class="ghost small" id="acc-add">+ Thêm thiết bị</button></div>
+      ${(item.phu_kien || []).length ? pickBar({ extra: '<label class="check pick-extra"><input type="checkbox" data-tem-all aria-label="Có tem: tất cả thiết bị đi kèm"> Có tem: tất cả <span class="muted" data-all-count></span></label>' }) : ''}
+      <div id="accs">${(item.phu_kien || []).map((a, i) => accForm(a, i)).join('')}</div>
+    </div>`;
+}
+
+function accForm(a, i) {
+  const fields = a.truong || SHOW_FIELDS.map(([k]) => k);
+  return `
+    <div class="acc" data-acc="${i}">
+      <div class="row spread"><span class="row tight">${pickBox('cat-acc', a.key || `#${i}`, `Chọn thiết bị đi kèm ${a.ten || i + 1}`)}<span class="handle">☰ kéo để sắp xếp</span></span><button class="danger small" data-acc-del="${i}">Xoá</button></div>
+      <div class="grid" style="margin-top:6px">
+        <label class="field"><span>Tên thiết bị</span><input data-f="ten" value="${esc(a.ten)}"></label>
+        <label class="field"><span>Ghi chú trong ngoặc</span><input data-f="ghi_chu" value="${esc(a.ghi_chu)}"></label>
+        <label class="field"><span>Số lượng mỗi máy</span><input type="number" min="0" step="any" data-f="sl_moi_may" value="${esc(a.sl_moi_may ?? 1)}"></label>
+        <label class="field"><span>Đơn vị tính</span><input data-f="don_vi" value="${esc(a.don_vi)}"></label>
+        <label class="field"><span>Dòng thêm (mỗi dòng một ý)</span><textarea data-f="dong_them" style="min-height:38px">${esc((a.dong_them || []).join('\n'))}</textarea></label>
+        <label class="check" style="align-self:end"><input type="checkbox" data-f="co_tem" ${a.co_tem ? 'checked' : ''}> Có tem (cần đọc SN)</label>
+      </div>
+      ${a.co_tem ? `
+      <div class="grid" style="margin-top:8px">
+        <label class="field"><span>Model</span><input data-f="model" value="${esc(a.model)}"></label>
+        <label class="field"><span>Hãng</span><input data-f="hang" value="${esc(a.hang)}"></label>
+        <label class="field"><span>Nước sản xuất</span><input data-f="nuoc" value="${esc(a.nuoc)}"></label>
+        <label class="field"><span>Gợi ý cho AI nhận diện</span><input data-f="nhan_dien" value="${esc(a.nhan_dien)}"></label>
+      </div>
+      <div class="row" style="margin-top:8px"><span class="small muted">Hiển thị trong chứng thư:</span>
+        <label class="check"><input type="checkbox" data-show-every aria-label="Tất cả các trường"> Tất cả</label>
+        ${SHOW_FIELDS.map(([k, label]) => `<label class="check"><input type="checkbox" data-show="${k}" ${fields.includes(k) ? 'checked' : ''}> ${label}</label>`).join('')}
+      </div>` : ''}
+    </div>`;
+}
+
+function bindCatalogForm(item) {
+  $$('[data-main]').forEach((el) => el.addEventListener('change', () => {
+    const k = el.dataset.main;
+    const v = el.value.trim();
+    if (k === 'key') {
+      if (!v || S.catEdit.some((c) => c !== item && c.key === v)) { toast('Mã model trống hoặc bị trùng', true); el.value = item.key; return; }
+      item.key = v;
+      location.hash = `#/catalog/${encodeURIComponent(v)}`;
+      return;
+    }
+    item[k] = v;
+  }));
+  $('#cat-del').addEventListener('click', async () => {
+    if (!await ask(`Xoá model ${item.key}?`, '<p>Model bị xoá khỏi bản đang sửa; bấm “Lưu danh mục” để áp dụng.</p>', { ok: 'Xoá model', danger: true })) return;
+    S.catEdit = S.catEdit.filter((c) => c !== item);
+    history.replaceState(null, '', '#/catalog');
+    renderCatalog(null);
+  });
+  item.phu_kien ||= [];
+  $('#acc-add').addEventListener('click', () => {
+    let n = item.phu_kien.length + 1;
+    while (item.phu_kien.some((a) => a.key === `a${n}`)) n++;
+    item.phu_kien.push({ key: `a${n}`, ten: '', ghi_chu: '', sl_moi_may: 1, don_vi: 'cái', co_tem: false });
+    renderCatalog(item.key);
+  });
+  $$('.acc').forEach((el) => {
+    const a = item.phu_kien[Number(el.dataset.acc)];
+    $$('[data-f]', el).forEach((input) => input.addEventListener('change', () => {
+      const f = input.dataset.f;
+      if (f === 'co_tem') {
+        a.co_tem = input.checked;
+        a.tem_src = 'user';
+        if (a.co_tem && !a.truong) a.truong = SHOW_FIELDS.map(([k]) => k);
+        renderCatalog(item.key);
+      } else if (f === 'sl_moi_may') a.sl_moi_may = Number(input.value) || 0;
+      else if (f === 'dong_them') a.dong_them = input.value.split('\n').map((s) => s.trim()).filter(Boolean);
+      else a[f] = input.value.trim();
+    }));
+    $$('[data-show]', el).forEach((cb) => cb.addEventListener('change', () => {
+      a.truong = $$('[data-show]', el).filter((x) => x.checked).map((x) => x.dataset.show);
+    }));
+  });
+  $$('[data-acc-del]').forEach((b) => b.addEventListener('click', () => {
+    item.phu_kien.splice(Number(b.dataset.accDel), 1);
+    renderCatalog(item.key);
+  }));
+  if (window.Sortable) {
+    Sortable.create($('#accs'), {
+      handle: '.handle',
+      animation: 150,
+      onEnd: (e) => {
+        const [moved] = item.phu_kien.splice(e.oldIndex, 1);
+        item.phu_kien.splice(e.newIndex, 0, moved);
+        renderCatalog(item.key);
+      },
+        });
+  }
+}
+

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GSKT · Chứng thư giám định</title>
+  <link rel="stylesheet" href="/static/styles.css?v=40">
+</head>
+<body>
+  <a class="skip-link" href="#app" id="skip-link">Bỏ qua tới nội dung chính</a>
+  <div class="shell" id="shell">
+    <header class="mobile-bar">
+      <button type="button" class="icon-btn menu-toggle" id="side-open" aria-controls="sidebar" aria-expanded="false" aria-label="Mở menu">☰</button>
+      <a class="brand" href="#/">GSKT</a>
+      <span class="mobile-ctx" id="mobile-ctx"></span>
+    </header>
+
+    <aside class="sidebar" id="sidebar" aria-label="Thanh điều hướng">
+      <div class="side-head">
+        <a class="brand" href="#/" title="GSKT · Chứng thư giám định"><span class="brand-mark" aria-hidden="true">G</span><span class="side-label">GSKT <small>Chứng thư giám định</small></span></a>
+        <button type="button" class="icon-btn side-collapse" id="side-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="Thu gọn thanh bên" title="Thu gọn thanh bên ( [ )">«</button>
+      </div>
+      <nav id="nav" class="side-nav" aria-label="Chính" hidden>
+        <a href="#/" data-nav="list" title="Chứng thư"><span class="side-ico" aria-hidden="true">📄</span><span class="side-label">Chứng thư</span></a>
+        <a href="#/catalog" data-nav="catalog" title="Danh mục sản phẩm"><span class="side-ico" aria-hidden="true">🗂</span><span class="side-label">Danh mục sản phẩm</span></a>
+        <a href="#/train" data-nav="train" title="Dữ liệu train (lưu trên máy bạn)"><span class="side-ico" aria-hidden="true">🧪</span><span class="side-label">Dữ liệu train</span></a>
+      </nav>
+      <section class="side-cert" id="side-cert" aria-label="Chứng thư đang mở" hidden></section>
+      <div class="side-foot">
+        <span id="ai-status" class="ai-status" title="" role="status">AI: …</span>
+        <button type="button" class="ghost small" id="logout" hidden>Đăng xuất</button>
+      </div>
+    </aside>
+    <div class="side-backdrop" id="side-backdrop" hidden></div>
+
+    <main id="app" tabindex="-1"></main>
+  </div>
+
+  <div id="upload-bar" class="upload-bar" role="region" aria-label="Tiến độ tải ảnh" hidden></div>
+
+  <dialog id="dialog"><form method="dialog" id="dialog-body"></form></dialog>
+  <div id="toast" class="toast" hidden></div>
+  <div id="live" class="sr-only" aria-live="polite"></div>
+
+  <script src="/static/vendor/Sortable.min.js"></script>
+  <script src="/static/app.js?v=62"></script>
+</body>
+</html>
