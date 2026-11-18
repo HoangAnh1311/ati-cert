@@ -812,6 +812,237 @@ const snNote = (x, g) => !(x.sn_doc || []).length ? '' : isDraftGroup(g || {})
   : `<div class="sn-note small" title="Chỉ để giám sát viên đối chiếu với SN đọc từ ảnh, không in vào chứng thư">Ghi chú – SN theo yêu cầu: <span class="mono">${esc(x.sn_doc.join('; '))}</span></div>`;
 const aiTem = (a) => a.co_tem && a.tem_src === 'ai' ? ' <span class="badge neutral" title="AI tự đánh dấu theo file yêu cầu, chưa ai xác nhận. Mục không tick vẫn được dò tem trong ảnh.">AI</span>' : '';
 
+function outlineAccRow(g, a, idx, list) {
+  const cap = accCap(a);
+  const label = esc(accName(a) || 'mục phụ');
+  const total = (Number(g.units) || 0) * (Number(a.sl_moi_may) || 0);
+  return `<li class="ol-acc cap-${cap}" data-acc="${esc(a.key)}">
+    <span class="handle" title="Kéo để sắp xếp" aria-hidden="true">⋮⋮</span>
+    <input class="ol-name" data-a="ten" value="${esc(accName(a))}" aria-label="Tên mục ${cap > 1 ? `con cấp ${cap}` : "phụ"} ${idx + 1}" placeholder="Tên mục phụ">
+    <span class="ol-q"><input type="number" class="compact" min="0" step="any" data-a="sl_moi_may" value="${esc(a.sl_moi_may)}" aria-label="Số lượng ${label} trên 1 ${esc(g.item.don_vi || 'máy')}" title="Số lượng trên 1 ${esc(g.item.don_vi || 'máy')}">
+      <input class="compact ol-unit" data-a="don_vi" value="${esc(a.don_vi)}" aria-label="Đơn vị ${label}"></span>
+    <span class="ol-total small muted" data-total>= ${esc(String(total))}</span>
+    <label class="ol-tem small" title="Chứng thư ghi Model / SN / Năm / Hãng / Nước cho mục này"><input type="checkbox" data-a="co_tem" ${a.co_tem ? 'checked' : ''}> Có tem${aiTem(a)}</label>${a.tich_hop ? ' <span class="badge neutral small" title="Chứng thư nháp ghi là tích hợp / thuộc máy chính: không có tem riêng, không cần SN">thuộc máy chính</span>' : ''}
+    <span class="ol-tools">
+      <button type="button" class="icon-btn" data-acc-act="out" ${cap === 1 ? 'disabled' : ''} title="Lên 1 cấp (Alt+←)" aria-label="Lên 1 cấp: ${label}">⇤</button>
+      <button type="button" class="icon-btn" data-acc-act="in" ${canIndent(list, idx) ? '' : 'disabled'} title="Thành mục con của dòng trên (Alt+→)" aria-label="Thành mục con: ${label}">⇥</button>
+      <span class="menu">
+        <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho ${label}">⋯</button>
+        <span class="menu-pop" role="menu" hidden>
+          <button type="button" role="menuitem" data-acc-act="up" ${idx === 0 ? 'disabled' : ''}>↑ Đưa lên (Alt+↑)</button>
+          <button type="button" role="menuitem" data-acc-act="down" ${idx === list.length - 1 ? 'disabled' : ''}>↓ Đưa xuống (Alt+↓)</button>
+          <button type="button" role="menuitem" data-acc-act="promote">⇱ Tách thành mục chính</button>
+          <button type="button" role="menuitem" class="danger-text" data-acc-act="del">Xoá mục này</button>
+        </span>
+      </span>
+    </span>
+  </li>`;
+}
+
+function outlineGroup(g, i, n) {
+  const item = g.item || newItem('');
+  const warns = g.source?.warnings || [];
+  const nImg = S.images.filter((img) => img.group_id === g.id).length;
+  return `<section class="ol-group" data-og="${g.id}" aria-labelledby="og-${g.id}">
+    <div class="ol-main">
+      <span class="ol-stt" id="og-${g.id}" title="${g.source?.stt ? `STT ${esc(g.source.stt)} trong file yêu cầu` : ''}">${pad2(i + 1)}</span>
+      <input class="ol-name ol-title" data-f="ten_hang" value="${esc(item.ten_hang)}" aria-label="Tên mục chính ${pad2(i + 1)}" placeholder="Tên thiết bị chính">
+      <span class="ol-q"><input type="number" class="compact" min="1" max="${MAX_UNITS}" data-f="units" value="${esc(g.units)}" aria-label="Số lượng mục chính ${pad2(i + 1)}">
+        <input class="compact ol-unit" data-f="don_vi" value="${esc(item.don_vi)}" aria-label="Đơn vị mục chính ${pad2(i + 1)}"></span>
+      <span class="ol-tools">
+        <button type="button" class="icon-btn" data-og-act="up" ${i === 0 ? 'disabled' : ''} title="Đưa mục chính lên" aria-label="Đưa mục ${pad2(i + 1)} lên">↑</button>
+        <button type="button" class="icon-btn" data-og-act="down" ${i === n - 1 ? 'disabled' : ''} title="Đưa mục chính xuống" aria-label="Đưa mục ${pad2(i + 1)} xuống">↓</button>
+        <span class="menu">
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho mục ${pad2(i + 1)}">⋯</button>
+          <span class="menu-pop" role="menu" hidden>
+            <button type="button" role="menuitem" data-og-act="add-acc">+ Thêm mục phụ</button>
+            <button type="button" role="menuitem" data-og-act="demote" ${n < 2 ? 'disabled' : ''}>⇲ Chuyển thành mục phụ của mục khác…</button>
+            <button type="button" role="menuitem" class="danger-text" data-og-act="del">Xoá mục chính…</button>
+          </span>
+        </span>
+      </span>
+    </div>
+    <div class="ol-meta">
+      ${['model', 'hang_sx', 'nuoc_sx'].map((k) => `<label><span>${{ model: 'Model', hang_sx: 'Hãng', nuoc_sx: 'Nước' }[k]}</span><input class="compact" data-f="${k}" value="${esc(item[k])}"></label>`).join('')}
+      ${nImg ? `<span class="small muted">📷 ${nImg} ảnh</span>` : ''}
+    </div>
+    ${noticeList(warns)}
+    <ol class="ol-accs" data-accs="${g.id}" aria-label="Mục phụ của mục ${pad2(i + 1)}">${item.phu_kien.map((a, idx, list) => outlineAccRow(g, a, idx, list)).join('')}</ol>
+    <button type="button" class="link-btn small" data-og-act="add-acc">+ Thêm mục phụ</button>
+  </section>`;
+}
+
+function renderOutline() {
+  const box = $('#outline');
+  if (!box || !S.cert) return;
+  const d = S.cert.data;
+  box.hidden = !d.groups.length;
+  if (!d.groups.length) { box.innerHTML = ''; return; }
+  const nAcc = d.groups.reduce((s, g) => s + (g.item?.phu_kien.length || 0), 0);
+  box.innerHTML = `
+    <div class="row spread"><h2 id="outline-h" tabindex="-1">Nội dung chứng thư</h2><span class="small muted">${d.groups.length} mục chính · ${nAcc} mục phụ</span></div>
+    <details class="plain"><summary>Cách sắp xếp danh mục</summary>
+      <p class="small muted">Kéo ⋮⋮ để đổi thứ tự, dùng ⇥ / ⇤ để đổi cấp hoặc ⋯ để tách, gộp, xoá. Phím tắt: Alt + ↑↓ ←→.</p></details>
+    ${d.groups.map((g, i) => outlineGroup(g, i, d.groups.length)).join('')}
+    <button type="button" class="ghost" id="ol-add-group">+ Thêm mục chính</button>`;
+  bindOutline(box);
+  pickOutline(box);
+  if (S.focusOutline) {
+    S.focusOutline = false;
+    $('#outline-h', box).focus({ preventScroll: true });
+    box.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  }
+}
+
+function bindOutline(box) {
+  const d = S.cert.data;
+  const groupOf = (el) => d.groups.find((g) => g.id === el.closest('[data-og]')?.dataset.og);
+  bindMenus(box);
+  $('#ol-add-group', box).addEventListener('click', () => {
+    olMutate('Đã thêm mục chính', () => { d.groups.push({ id: uid('g'), model_key: '', item: newItem(''), units: 1, overrides: {}, cells: {}, tray: [] }); });
+    $$('.ol-group:last-of-type .ol-title', box).pop()?.focus();
+  });
+  $$('[data-f]', box).forEach((el) => el.addEventListener(el.type === 'number' ? 'change' : 'input', () => {
+    const g = groupOf(el);
+    g.item ||= newItem('');
+    if (el.dataset.f === 'units') {
+      const used = Math.max(0, ...S.images.filter((i) => i.group_id === g.id).map((i) => i.unit + 1));
+      const n = Math.max(1, Math.min(MAX_UNITS, Math.trunc(Number(el.value)) || 1));
+      if (n < used) { el.value = g.units; return toast(`Máy ${used} đang có ảnh, xoá ảnh trước khi giảm số lượng.`, true); }
+      g.units = n;
+      ensureCells(g);
+      $$('[data-acc]', el.closest('[data-og]')).forEach((li) => {
+        const a = g.item.phu_kien.find((x) => x.key === li.dataset.acc);
+        if (a) $('[data-total]', li).textContent = `= ${g.units * (Number(a.sl_moi_may) || 0)}`;
+      });
+    } else {
+      g.item[el.dataset.f] = el.value;
+      if (el.dataset.f === 'model' && !g.model_key) g.item.key = el.value;
+    }
+    save();
+  }));
+  $$('[data-a]', box).forEach((el) => el.addEventListener(el.type === 'checkbox' || el.type === 'number' ? 'change' : 'input', () => {
+    const g = groupOf(el);
+    const a = g.item.phu_kien.find((x) => x.key === el.closest('[data-acc]').dataset.acc);
+    const f = el.dataset.a;
+    if (f === 'co_tem') {
+      a.co_tem = el.checked;
+      a.tem_src = 'user';
+      if (a.co_tem) {
+        a.truong ||= TEM_FIELDS.slice();
+        if (a._doc) { Object.assign(a, a._doc); delete a._doc; }
+      }
+      ensureCells(g);
+    } else if (f === 'sl_moi_may') {
+      a.sl_moi_may = Number(el.value) || 0;
+      $('[data-total]', el.closest('[data-acc]')).textContent = `= ${(Number(g.units) || 0) * a.sl_moi_may}`;
+      ensureCells(g);
+    } else if (f === 'ten') {
+      { const cap = accCap(a); a.ten = el.value; setCap(a, cap); }
+    } else {
+      a[f] = el.value;
+    }
+    save();
+  }));
+  $$('[data-og-act]', box).forEach((b) => b.addEventListener('click', async () => {
+    const g = groupOf(b);
+    const i = d.groups.indexOf(g);
+    const act = b.dataset.ogAct;
+    if (act === 'up' || act === 'down') {
+      const j = act === 'up' ? i - 1 : i + 1;
+      olMutate(`Đã đổi thứ tự mục ${pad2(i + 1)}`, () => { [d.groups[i], d.groups[j]] = [d.groups[j], d.groups[i]]; });
+      $(`[data-og="${g.id}"] [data-og-act="${act}"]:not([disabled])`, box)?.focus();
+    } else if (act === 'add-acc') {
+      const a = { key: uid('a'), ten: '', ghi_chu: '', sl_moi_may: 1, don_vi: 'cái', co_tem: false, cong_thuc: '', ky_ma_hieu: '' };
+      olMutate('Đã thêm mục phụ', () => { g.item ||= newItem(''); g.item.phu_kien.push(a); });
+      $(`[data-og="${g.id}"] [data-acc="${a.key}"] .ol-name`, box)?.focus();
+    } else if (act === 'del') {
+      const snap = snapshotCert();
+      const hadImages = S.images.some((img) => img.group_id === g.id);
+      if (await deleteGroup(g)) {
+        renderOutline();
+        renderImportedFiles();
+        renderSide();
+        if (!hadImages) undoable('Đã xoá mục chính', snap, () => { renderOutline(); renderImportedFiles(); });
+      }
+    } else if (act === 'demote') {
+      if (S.images.some((img) => img.group_id === g.id)) return toast('Mục này đã có ảnh tem – xoá ảnh ở bước 2 trước khi chuyển thành mục phụ.', true);
+      const others = d.groups.filter((x) => x !== g);
+      const body = dialog(`<h2>Chuyển “${esc(g.item?.ten_hang || 'mục này')}” thành mục phụ</h2>
+        <label class="field"><span>Đưa vào mục chính</span><select id="demote-to">${others.map((x) => `<option value="${x.id}" ${d.groups.indexOf(x) === i - 1 ? 'selected' : ''}>${pad2(d.groups.indexOf(x) + 1)} · ${esc(x.item?.ten_hang || '')}</option>`).join('')}</select></label>
+        <p class="small muted">Các mục phụ hiện có của nó thành mục con (cấp 2). Số lượng được quy đổi theo số máy của mục chính mới.</p>
+        <div class="row dlg-actions"><button type="button" class="ghost" data-x>Huỷ</button><button type="button" data-ok>Chuyển</button></div>`, 'narrow');
+      $('[data-x]', body).addEventListener('click', closeDialog);
+      $('[data-ok]', body).addEventListener('click', () => {
+        const target = d.groups.find((x) => x.id === $('#demote-to', body).value);
+        closeDialog();
+        olMutate('Đã chuyển thành mục phụ', () => demoteGroup(g, target));
+      });
+    }
+  }));
+  const accAct = (el, act) => {
+    const g = groupOf(el);
+    const list = g.item.phu_kien;
+    const key = el.closest('[data-acc]').dataset.acc;
+    const idx = list.findIndex((x) => x.key === key);
+    const a = list[idx];
+    const refocus = () => $(`[data-og="${g.id}"] [data-acc="${key}"] .ol-name`, box)?.focus();
+    // a level change moves the row together with everything nested under it
+    const shift = (by) => { const [from, to] = accBlock(list, idx); list.slice(from, to).forEach((k) => setCap(k, accCap(k) + by)); };
+    if (act === 'in' && canIndent(list, idx)) {
+      if (list.slice(...accBlock(list, idx)).some((k) => accCap(k) === 3)) return toast('Tối đa 3 cấp: dòng này đã có mục con cấp cuối.', true);
+      olMutate('Đã đổi thành mục con của dòng trên', () => shift(1));
+    } else if (act === 'out' && accCap(a) > 1) {
+      olMutate('Đã đưa lên 1 cấp', () => shift(-1));
+    } else if (act === 'up' || act === 'down') {
+      if (!moveAccBlock(clone(list), idx, act === 'up' ? -1 : 1)) return announce('Không di chuyển được: đã ở đầu/cuối trong cùng cấp');
+      olMutate('Đã đổi thứ tự', () => moveAccBlock(list, idx, act === 'up' ? -1 : 1));
+    } else if (act === 'promote') {
+      olMutate(`Đã tách “${accName(a)}” thành mục chính`, () => promoteAcc(g, idx));
+      return;
+    } else if (act === 'del') {
+      olMutate(`Đã xoá “${accName(a) || 'mục phụ'}”`, () => {
+        const [from, to] = accBlock(list, idx);
+        list.slice(from + 1, to).forEach((k) => setCap(k, accCap(k) - 1));
+        list.splice(idx, 1);
+        delete g.overrides?.[key];
+      });
+      return;
+    } else {
+      return;
+    }
+    refocus();
+  };
+  $$('[data-acc-act]', box).forEach((b) => b.addEventListener('click', () => accAct(b, b.dataset.accAct)));
+  $$('.ol-acc .ol-name', box).forEach((el) => el.addEventListener('keydown', (e) => {
+    if (!e.altKey) return;
+    const act = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'out', ArrowRight: 'in' }[e.key];
+    if (!act) return;
+    e.preventDefault();
+    accAct(el, act);
+  }));
+  $$('.ol-accs', box).forEach((el) => Sortable.create(el, {
+    group: 'outline-accs',
+    handle: '.handle',
+    animation: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 150,
+    ghostClass: 'sortable-ghost',
+    onEnd: (e) => {
+      if (e.from === e.to && e.oldIndex === e.newIndex) return;
+      const from = d.groups.find((g) => g.id === e.from.dataset.accs);
+      const to = d.groups.find((g) => g.id === e.to.dataset.accs);
+      olMutate('Đã sắp xếp lại', () => {
+        const [a] = from.item.phu_kien.splice(e.oldIndex, 1);
+        if (from !== to) {
+          to.item ||= newItem('');
+          if (to.item.phu_kien.some((x) => x.key === a.key)) a.key = uid('a');
+          a.sl_moi_may = Math.round((Number(a.sl_moi_may) || 0) * (Number(from.units) || 1) / (Number(to.units) || 1) * 100) / 100;
+        }
+        to.item.phu_kien.splice(e.newIndex, 0, a);
+      });
+    },
+  }));
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
