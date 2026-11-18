@@ -1622,6 +1622,121 @@ function renderReviews() {
 const INFO_FROM_FILE = ['so', 'don_vi', 'ngay', 'cong_ty_yc'];
 const plainText = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 
+// ---------------- groups model ----------------
+
+const MAIN_BODY_RE = /^(máy chính|thân máy|thiết bị chính|bộ máy chính|thân chính|máy chủ|main unit|main body)(?!\s*xác)(\s|$|[:(,-])/i;
+
+function labeledRows(g) {
+  if (!g.item) return [];
+  const units = Number(g.units) || 0;
+  return [
+    { key: 'main', ten: `Máy chính ${g.item.model || ''}`.trim(), need: units },
+    ...(g.item.phu_kien || []).filter((a) => a.co_tem && !MAIN_BODY_RE.test(accName(a))).map((a) => ({
+      key: a.key,
+      ten: accName(a) + (a.model ? ` (${a.model})` : ''),
+      need: units * (Number(a.sl_moi_may) || 0),
+    })),
+  ];
+}
+
+function ensureCells(g) {
+  g.cells ||= {};
+  g.tray ||= [];
+  g.overrides ||= {};
+  const units = Math.max(0, Number(g.units) || 0);
+  const keys = labeledRows(g).map((r) => r.key);
+  for (const key of Object.keys(g.cells)) {
+    if (!keys.includes(key)) {
+      g.tray.push(...g.cells[key].flat());
+      delete g.cells[key];
+    }
+  }
+  for (const key of keys) {
+    const cols = (g.cells[key] ||= []);
+    while (cols.length < units) cols.push([]);
+    if (cols.length > units) g.tray.push(...cols.splice(units).flat());
+  }
+}
+
+function groupChipIds(g) {
+  return [...Object.values(g.cells || {}).flat(2), ...(g.tray || [])];
+}
+
+function kindName(g, kind) {
+  if (kind === 'main') return 'Máy chính';
+  if (kind === 'other') return 'Thiết bị khác';
+  if (kind === 'none') return 'Không có tem';
+  const acc = (g?.item?.phu_kien || []).find((a) => a.key === kind);
+  return acc ? accName(acc) : kind;
+}
+
+const normSn = (s) => (s || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+const looseSn = (s) => normSn(s).replace(/O/g, '0').replace(/[IL]/g, '1').replace(/S/g, '5').replace(/B/g, '8').replace(/Z/g, '2');
+
+function expectedModel(g, key) {
+  const ov = g.overrides?.[key]?.model;
+  if (ov) return ov;
+  if (key === 'main') return g.item?.model || '';
+  return (g.item?.phu_kien || []).find((a) => a.key === key)?.model || '';
+}
+
+function editDistance(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+function modelLike(read, expected) {
+  const a = normSn(read), b = normSn(expected);
+  if (!a || !b || a.includes(b) || b.includes(a)) return true;
+  const tokens = (s) => s.toUpperCase().split(/[^0-9A-Z]+/).filter((t) => t.length >= 3 && /\d/.test(t));
+  const ta = tokens(read), tb = tokens(expected);
+  if (ta.some((x) => tb.some((y) => x.includes(y) || y.includes(x)))) return true;
+  return editDistance(looseSn(a), looseSn(b)) <= Math.max(1, Math.floor(Math.min(a.length, b.length) * 0.25));
+}
+
+function rowModel(g, key, exceptId) {
+  const models = (g.cells?.[key] || []).flat().map((id) => S.cert.data.chips[id])
+    .filter((c) => c && c.id !== exceptId && c.sn && c.model).map((c) => c.model);
+  const counts = {};
+  for (const m of models) counts[normSn(m)] = (counts[normSn(m)] || 0) + 1;
+  const [top, n] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0] || [];
+  return top && n >= 2 && n * 2 > models.length ? models.find((m) => normSn(m) === top) : '';
+}
+
+function wrongModel(g, chip, key) {
+  const want = expectedModel(g, key) || rowModel(g, key, chip.id);
+  return chip.model && want && !modelLike(chip.model, want) ? want : '';
+}
+
+function pickColumn(g, key, unit) {
+  const cols = g.cells[key] || [];
+  if (unit >= 0) return unit < cols.length ? unit : -1;
+  const acc = (g.item?.phu_kien || []).find((a) => a.key === key);
+  const perUnit = key === 'main' ? 1 : Math.max(1, Math.round(Number(acc?.sl_moi_may) || 1));
+  return cols.findIndex((c) => c.filter((id) => S.cert.data.chips[id]?.sn).length < perUnit);
+}
+
+function chipRow(g, chipId) {
+  for (const [key, cols] of Object.entries(g.cells || {})) if (cols.some((col) => col.includes(chipId))) return key;
+  return null;
+}
+
+function mergeChip(g, fromId, intoId) {
+  const d = S.cert.data;
+  const from = d.chips[fromId], into = d.chips[intoId];
+  if (!from || !into) return;
+  for (const imgId of from.images) {
+    if (!into.images.includes(imgId)) into.images.push(imgId);
+    d.placed[imgId] = into.id;
+  }
+  removeChip(g, fromId);
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
