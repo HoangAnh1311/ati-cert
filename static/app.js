@@ -1043,6 +1043,248 @@ function bindOutline(box) {
   }));
 }
 
+function renderInfo() {
+  const info = S.cert.data.info;
+  const started = S.cert.data.groups.length || KEY_INFO.some((k) => info[k]);
+  const hasFile = S.cert.data.groups.some((g) => g.source?.file && g.source.kind !== 'cfg');
+  const append = S.view === 'append' && S.cert.status === 'draft';
+  const cfgCard = cfgStartCard();
+  $('#step').innerHTML = `
+    ${hasFile || append ? '' : cfgCard}
+    <section class="card">
+      <div class="row spread"><h2>${append ? 'Bổ sung yêu cầu giám định' : hasFile ? 'Tệp đã nhập' : 'Nhập hồ sơ'}</h2>
+        ${append ? `<a href="#/cert/${S.cert.id}/1">Quay lại bản nháp</a>` : started && S.cert.status === 'draft' ? `<a class="btn ghost small" href="#/cert/${S.cert.id}/append">+ Bổ sung yêu cầu</a>` : ''}
+      </div>
+      ${append ? dropZone('append-drop', 'Chọn hoặc kéo thả yêu cầu giám định (.docx, .doc)', 'Thêm thiết bị vào cuối danh sách. Giữ nguyên ảnh và dữ liệu đã nhập.', '.docx,.doc', true)
+        : hasFile ? '' : dropZone('import-drop', 'Kéo thả yêu cầu giám định hoặc chứng thư nháp (.docx, .doc)', 'Hoặc bấm để chọn tệp', '.docx,.doc', true)}
+      <div id="import-files"></div>
+      <div id="import-log" aria-live="polite"></div>
+      ${hasFile && !append ? `<details class="plain"><summary>Nhập hoặc đối chiếu tệp khác</summary>${dropZone('import-drop', 'Chọn yêu cầu hoặc chứng thư nháp', '.docx, .doc', '.docx,.doc', true)}</details>` : ''}
+    </section>
+    ${hasFile && !append ? cfgCard : ''}
+    <section class="card review" id="review" hidden></section>
+    <section class="card outline" id="outline" hidden></section>
+    <details class="card section" ${started ? 'open' : ''}>
+      <summary><h2>${started ? 'Thông tin chính' : 'Không có file? Nhập tay thông tin chính'}</h2></summary>
+      <div class="grid two">${INFO_FIELDS.filter(([k]) => KEY_INFO.includes(k)).map((f) => infoField(f)).join('')}</div>
+    </details>
+    <details class="card section">
+      <summary><h2>Nội dung mặc định</h2></summary>
+      <div class="grid two">${INFO_FIELDS.filter(([k]) => !KEY_INFO.includes(k)).map((f) => infoField(f)).join('')}</div>
+    </details>
+    <div class="actionbar"><span></span><a class="btn" href="#/cert/${S.cert.id}/2">Tiếp tục: thiết bị & ảnh →</a></div>`;
+  $$('[data-k]').forEach((el) => el.addEventListener('input', () => {
+    info[el.dataset.k] = el.value;
+    save();
+  }));
+  $$('#import-drop').forEach((z) => bindDrop(z, (dt) => importFiles([...dt.files]), (input) => importFiles([...input.files])));
+  if (append) {
+    const add = (src) => importRequests([...src.files], 'append');
+    bindDrop($('#append-drop'), add, add);
+  }
+  renderImportedFiles();
+  renderReviews();
+  renderOutline();
+}
+
+function cfgStartCard() {
+  const d = S.cert.data;
+  const draft = d.cfg_draft;
+  const rows = draft ? draft.machines.reduce((n, m) => n + cfgFlat(m.children).length, 0) : 0;
+  const status = draft
+    ? `<p class="small"><span class="badge success">✓ Đã có bản nháp</span> ${draft.machines.map((m) => esc(`STT ${m.stt}`)).join(', ')} · ${rows} dòng cung cấp${draft.unplaced?.length ? ` · <span class="danger-text">${draft.unplaced.length} dòng nguồn cần xếp</span>` : ''}</p>`
+    : (d.cfg_sources || []).length ? `<p class="small">Đã tải ${d.cfg_sources.length} file cấu hình, chưa chọn máy.</p>` : '';
+  return `<section class="card cfg-start" id="cfg-start" aria-labelledby="cfg-start-h">
+      <h2 id="cfg-start-h">${draft ? 'Bản nháp từ file cấu hình' : 'Bắt đầu từ file cấu hình (bảng đáp ứng kỹ thuật)'}</h2>
+      ${status}
+      <a class="btn${draft ? '' : ' ghost'}" href="#/cert/${S.cert.id}/cfg">${draft ? 'Mở bản nháp 3 cột →' : 'Tạo bản nháp từ file cấu hình →'}</a>
+    </section>`;
+}
+
+function dropZone(id, title, sub, accept, multiple, extra = '', folderFirst = false) {
+  const images = accept.includes('image');
+  return `<div class="drop" ${id ? `id="${id}"` : ''} role="button" tabindex="0" ${extra}>
+    <b>${title}</b><span class="small muted">${sub}</span>
+    <input type="file" accept="${accept}" ${multiple ? 'multiple' : ''} ${folderFirst ? 'webkitdirectory' : ''} tabindex="-1" aria-hidden="true"></div>
+    ${images ? `<div class="drop-extra"><button type="button" class="link-btn small" data-pick-folder>${folderFirst ? '🖼 Chọn từng ảnh' : '📁 Chọn cả thư mục ảnh'}</button>
+      <input type="file" data-dir ${folderFirst ? `accept="${accept}"` : 'webkitdirectory'} multiple tabindex="-1" aria-hidden="true" hidden></div>` : ''}`;
+}
+
+const IMAGE_FILE = /\.(jpe?g|png|heic|heif|webp|gif|bmp|tiff?)$/i;
+
+// long files take minutes and proxies cut a request at ~100 s, so the server reads in the background and we poll
+async function importJob(certId, fd, onTick, compare = false) {
+  S.importing = (S.importing || 0) + 1;
+  try {
+    for (let submit = 0; ; submit++) {
+      const { job } = await xhr('POST', `/api/certs/${certId}/import?background=1${compare ? '&compare=1' : ''}`, fd);
+      let misses = 0;
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 2000));
+        let st;
+        try {
+          st = await api(`/api/import-jobs/${job}`);
+          misses = 0;
+        } catch (e) {
+          if (e.status === 404 && submit < 2) break; // job lost on the server: send the file again
+          if (e.status === 404 || ++misses > 30) throw e;
+          onTick({ offline: true });
+          continue;
+        }
+        if (st.status === 'done') return st.result;
+        if (st.status === 'error') throw Object.assign(new Error(st.detail), { status: st.code });
+        onTick(st);
+      }
+    }
+  } finally {
+    S.importing--;
+  }
+}
+
+function importStatus(name, st) {
+  if (st.offline) return `⏳ ${name}: mất kết nối tới server, đang thử lại…`;
+  const pct = Math.round((st.progress || 0) * 100);
+  const again = st.attempt > 1 ? ` (đọc lại lần ${st.attempt})` : '';
+  return pct
+    ? `⏳ AI đang đọc ${name}… ${pct}%${again} · ${st.elapsed} giây`
+    : `⏳ AI đang đọc ${name}… ${st.elapsed} giây${st.elapsed > 20 ? ' – file dài, có thể mất vài phút' : ''}`;
+}
+
+// resolves 'merge' | 'split', or null when the dialog is closed
+function askImportMode(count, busy) {
+  return new Promise((resolve) => {
+    let answered = false;
+    const so = S.cert.data.info.so;
+    const body = dialog(`
+      <h2>${busy ? 'Chứng thư này đã có thiết bị' : `Import ${count} file yêu cầu`}</h2>
+      <div class="ask-body">
+        <p>${busy ? `Thêm ${count > 1 ? `${count} file` : 'file'} vào chứng thư đang mở hay tạo chứng thư riêng?` : 'Gộp các file thành một chứng thư hay mỗi file một chứng thư?'}</p>
+        <p class="small muted">Khi gộp, giữ thông tin chung của ${busy ? 'chứng thư đang mở' : 'tệp đầu tiên'}.</p>
+      </div>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-mode="">Huỷ</button>
+        <button type="button" class="ghost" data-mode="split">Mỗi file một chứng thư</button>
+        <button type="button" data-mode="merge">${busy ? `Gộp vào chứng thư ${esc(so || 'đang mở')}` : 'Gộp thành 1 chứng thư'}</button></div>`, 'narrow');
+    $('[data-mode="merge"]', body).focus();
+    $$('[data-mode]', body).forEach((b) => b.addEventListener('click', () => { answered = true; closeDialog(); resolve(b.dataset.mode || null); }));
+    $('#dialog').addEventListener('close', () => { if (!answered) resolve(null); }, { once: true });
+  });
+}
+
+// Explicit append never creates a certificate, replaces a group or changes a completed draft.
+async function importRequests(files, forced) {
+  files = files.filter((f) => /\.docx?$/i.test(f.name));
+  if (!files.length) return toast('Chỉ hỗ trợ file Word .docx hoặc .doc', true);
+  const current = S.cert;
+  const names = files.map((f) => f.name);
+  const busy = current.data.groups.length > 0;
+  let mode = forced || 'split';
+  if (!forced && (files.length > 1 || busy)) {
+    mode = await askImportMode(files.length, busy);
+    if (!mode || S.cert !== current) return;
+  }
+  const append = mode === 'append' || (mode === 'merge' && busy);
+  if (append && current.status !== 'draft') return toast('Chỉ có thể bổ sung vào bản nháp.', true);
+  if (current.appending || S.importing) return toast('Đang đọc yêu cầu. Vui lòng đợi.', true);
+  const fileKey = (s) => (s || '').normalize('NFC').trim().toLowerCase();
+  if (append) {
+    const used = new Set(current.data.groups.map((g) => fileKey(g.source?.file)));
+    for (const name of names) {
+      if (used.has(fileKey(name))) return toast(`Trùng tên tệp “${name}”. Hãy kiểm tra hoặc đổi tên trước khi bổ sung.`, true);
+      used.add(fileKey(name));
+    }
+    current.appending = true;
+  }
+  const log = $('#import-log');
+  const created = [];
+  let failed = 0;
+  for (const file of files) {
+    if (append && S.cert !== current) break;
+    const line = document.createElement('div');
+    line.className = 'small';
+    line.textContent = `⏳ AI đang đọc ${file.name}… (khoảng 10–30 giây)`;
+    log.prepend(line);
+    let cert = null;
+    try {
+      const groups = current.data.groups;
+      const fits = append || mode === 'merge' || (!groups.length && !created.includes(current));
+      cert = current;
+      if (!fits) {
+        cert = await api('/api/certs', { method: 'POST' });
+        for (const [k, v] of Object.entries(current.data.info)) if (!INFO_FROM_FILE.includes(k)) cert.data.info[k] = v;
+      }
+      const d = cert.data;
+      d.groups ||= [];
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const res = await importJob(cert.id, fd, (st) => { line.textContent = importStatus(file.name, st); });
+      if (res.kind === 'draft') throw new Error('Đây là chứng thư nháp. Hãy chọn file yêu cầu giám định.');
+      if (!res.groups?.length) throw new Error('Không tìm thấy thiết bị trong yêu cầu.');
+      if (append && S.cert !== current) throw new Error('Đã đổi chứng thư. Yêu cầu chưa được thêm.');
+      const differs = [], additions = {};
+      for (const [k, v] of Object.entries(res.info)) {
+        if (v && !d.info[k]) additions[k] = v;
+        else if (v && INFO_FROM_FILE.includes(k) && plainText(v) !== plainText(d.info[k])) {
+          differs.push(`${INFO_FIELDS.find(([f]) => f === k)?.[1] || k}: file ghi “${v}”, chứng thư giữ “${d.info[k]}”`);
+        }
+      }
+      res.warnings = [...(res.warnings || []), ...differs];
+      const incoming = res.groups.map((ig) => {
+        const g = {
+          id: uid('g'), model_key: ig.catalog_key || ig.item.key, item: ig.item, units: ig.units,
+          source: { kind: 'request', file: res.filename, stt: ig.stt, warnings: res.warnings, ...(res.doc ? { doc: res.doc } : {}) }, overrides: {}, cells: {}, tray: [],
+          ai0: { units: ig.units, item: structuredClone(ig.item) },
+        };
+        ensureCells(g);
+        return g;
+      });
+      const oldInfo = { ...d.info };
+      Object.assign(d.info, additions);
+      d.groups.push(...incoming);
+      try {
+        if (S.cert === cert) await saveNow({ strict: true });
+        else await api(`/api/certs/${cert.id}`, { method: 'PUT', json: d });
+      } catch (error) {
+        d.groups = d.groups.filter((g) => !incoming.includes(g));
+        for (const [k, v] of Object.entries(additions)) if (d.info[k] === v) d.info[k] = oldInfo[k];
+        throw error;
+      }
+      if (!created.includes(cert)) created.push(cert);
+      if (S.cert === cert) {
+        line.dataset.file = res.filename;
+        renderImportedFiles();
+      }
+      const where = cert === current
+        ? 'vào chứng thư này'
+        : `thành <a href="#/cert/${cert.id}/1">chứng thư mới ${esc(d.info.so || '(chưa có số)')}</a>`;
+      line.innerHTML = `<span class="success-text">Đã thêm ${res.groups.length} thiết bị ${where}.</span>${noticeList(res.warnings)}`;
+    } catch (e) {
+      failed++;
+      line.innerHTML = `<span class="danger-text">Không thể nhập ${esc(file.name)}: ${esc(e.message)}</span>`;
+      if (cert && cert !== current && !created.includes(cert)) {
+        await api(`/api/certs/${cert.id}`, { method: 'DELETE' }).catch(() => {});
+      }
+    }
+  }
+  if (append) delete current.appending;
+  const fresh = created.filter((c) => c !== current);
+  const others = fresh.length;
+  if (created.length && !failed) S.focusOutline = true;
+  if (S.cert !== current || !created.length) return;
+  if (fresh.length && !created.includes(current)) {
+    toast(fresh.length > 1
+      ? `Đã tạo ${fresh.length} chứng thư mới, mỗi file một chứng thư. Đang mở chứng thư của file đầu tiên.`
+      : 'Đã tạo chứng thư mới.');
+    location.hash = `#/cert/${fresh[0].id}/1`;
+    return;
+  }
+  const logHtml = $('#import-log')?.innerHTML || '';
+  if (S.view === 'append') history.replaceState(null, '', `#/cert/${current.id}/1`);
+  await openCert(current.id, 1);
+  if ($('#import-log')) $('#import-log').innerHTML = logHtml;
+  if (failed) toast(`${failed} tệp chưa được nhập. Xem chi tiết bên dưới.`, true);
+  else toast(others ? `Đã tạo thêm ${others} chứng thư.` : append ? 'Đã bổ sung yêu cầu vào bản nháp.' : 'Đã nhập yêu cầu.');
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
