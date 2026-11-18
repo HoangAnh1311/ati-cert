@@ -1500,6 +1500,128 @@ async function replaceWithDraft(cert, file, line, mode = 'replace') {
 }
 
 // requests for the devices of the open draft certificate: read by the AI only to compare, the certificate is not changed
+async function compareWithCert(cert, files) {
+  const log = $('#import-log');
+  for (const file of files) {
+    const line = document.createElement('div');
+    line.className = 'small';
+    line.textContent = `⏳ AI đang đọc ${file.name} để đối chiếu với chứng thư nháp…`;
+    log?.prepend(line);
+    try {
+      const res = await importJob(cert.id, oneFile(file), (st) => { line.textContent = importStatus(file.name, st); }, true);
+      if (!res.review) throw new Error('chứng thư không có dữ liệu từ chứng thư nháp để đối chiếu');
+      addReview(cert.data, res.review);
+      await putCert(cert);
+      line.innerHTML = `<span class="success-text">✓</span> <b>${esc(file.name)}</b> đã đối chiếu với chứng thư nháp: AI đọc sai <b>${res.review.summary.errors}</b> mục. Chứng thư giữ nguyên dữ liệu của chứng thư nháp.`;
+    } catch (e) {
+      line.innerHTML = `<span class="danger-text">✕ Không đối chiếu được ${esc(file.name)}: ${esc(e.message)}</span>`;
+    }
+  }
+  if (S.cert === cert) { renderReviews(); renderImportedFiles(); }
+}
+
+// kind 'request': requests dropped on a draft certificate; 'draft': a draft dropped on a certificate built from a request.
+// resolves 'split' | 'compare' | 'replace', or null when closed
+function askDraftMode(kind, names) {
+  return new Promise((resolve) => {
+    let answered = false;
+    const list = names.map((n) => `<b>${esc(n)}</b>`).join(', ');
+    const body = dialog(kind === 'update' ? `
+      <h2>Bản nháp mới cho chứng thư này?</h2>
+      <div class="ask-body"><p>${list} có cùng thiết bị với chứng thư nháp đang dùng.</p>
+        <p class="small muted">Dùng bản mới để xuất Word và giữ ảnh đã xếp.</p></div>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-mode="">Huỷ</button>
+        <button type="button" class="ghost" data-mode="split">Tạo chứng thư riêng</button>
+        <button type="button" data-mode="update">Cập nhật bản nháp mới</button></div>` : kind === 'request' ? `
+      <h2>Yêu cầu có thiết bị giống bản nháp</h2>
+      <div class="ask-body"><p>${list}</p>
+        <p class="small muted">Đối chiếu giữ nguyên danh sách. Bổ sung sẽ thêm thiết bị mới.</p></div>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-mode="">Huỷ</button>
+        <button type="button" class="ghost" data-mode="split">Tạo mới</button>
+        ${S.cert.status === 'draft' ? '<button type="button" class="ghost" data-mode="append">Bổ sung vào bản nháp</button>' : ''}
+        <button type="button" data-mode="compare">Đối chiếu</button></div>` : `
+      <h2>Chứng thư nháp cho chứng thư đang mở?</h2>
+      <div class="ask-body"><p>${list} có cùng thiết bị với chứng thư đang mở (đọc từ file yêu cầu).</p>
+        <p class="small muted">Dùng chứng thư nháp: thay dữ liệu AI đọc bằng dữ liệu của bản nháp (ảnh đã xếp giữ nguyên) và liệt kê các mục AI đọc sai.</p></div>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-mode="">Huỷ</button>
+        <button type="button" class="ghost" data-mode="split">Tạo chứng thư riêng</button>
+        <button type="button" data-mode="replace">Dùng chứng thư nháp &amp; đối chiếu</button></div>`, 'narrow');
+    $('[data-mode]:last-child', body).focus();
+    $$('[data-mode]', body).forEach((b) => b.addEventListener('click', () => { answered = true; closeDialog(); resolve(b.dataset.mode || null); }));
+    $('#dialog').addEventListener('close', () => { if (!answered) resolve(null); }, { once: true });
+  });
+}
+
+// which request each draft was written from, when the contents do not say clearly; resolves Map(draft → request) or null
+function askPairs(files, drafts, requests, guess) {
+  return new Promise((resolve) => {
+    let answered = false;
+    const body = dialog(`
+      <h2>Ghép yêu cầu với chứng thư nháp</h2>
+      <div class="ask-body"><p>Không chắc chứng thư nháp nào viết từ yêu cầu nào. Chọn file yêu cầu cho từng chứng thư nháp:</p>
+        ${drafts.map((d) => `<label class="field"><span>📝 ${esc(files[d].name)}</span>
+          <select data-pair="${d}"><option value="">Không đối chiếu</option>
+            ${requests.map((r) => `<option value="${r}" ${guess.get(d) === r ? 'selected' : ''}>📄 ${esc(files[r].name)}</option>`).join('')}</select></label>`).join('')}
+        <p class="small muted">Yêu cầu không ghép với chứng thư nháp nào được import như bình thường (AI đọc).</p></div>
+      <div class="row dlg-actions"><button type="button" class="ghost" data-ans="0">Huỷ</button><button type="button" data-ans="1">Import</button></div>`, 'narrow');
+    $$('[data-ans]', body).forEach((b) => b.addEventListener('click', () => {
+      if (b.dataset.ans === '1') {
+        const picks = $$('[data-pair]', body).map((s) => [Number(s.dataset.pair), s.value === '' ? null : Number(s.value)]);
+        const chosen = picks.filter(([, r]) => r != null).map(([, r]) => r);
+        if (new Set(chosen).size !== chosen.length) return toast('Mỗi file yêu cầu chỉ ghép với một chứng thư nháp', true);
+        answered = true;
+        closeDialog();
+        resolve(new Map(picks.filter(([, r]) => r != null)));
+        return;
+      }
+      answered = true;
+      closeDialog();
+      resolve(null);
+    }));
+    $('#dialog').addEventListener('close', () => { if (!answered) resolve(null); }, { once: true });
+  });
+}
+
+const DIFF_TYPES = {
+  wrong: 'Đọc sai', missing: 'Bỏ sót', missing_row: 'Thiếu dòng', extra_row: 'Thừa dòng', wrong_field: 'Sai mục',
+  lookalike: 'Nhầm ký tự giống nhau', extra: 'AI ghi thêm (bản nháp không in)',
+};
+const diffCounted = (x) => !x.absent && !x.outside && x.type !== 'lookalike' && x.type !== 'extra';
+const diffType = (x) => (x.outside ? 'Thiết bị ngoài chứng thư nháp' : x.absent ? `${DIFF_TYPES[x.type] || x.type} – yêu cầu không ghi` : DIFF_TYPES[x.type] || x.type);
+
+function diffTable(list) {
+  return `<div class="table-scroll"><table class="list small review-table">
+    <thead><tr><th scope="col">Dòng</th><th scope="col">Mục</th><th scope="col">AI đọc từ yêu cầu</th><th scope="col">Chứng thư nháp</th><th scope="col">Loại</th></tr></thead>
+    <tbody>${list.map((x) => `<tr><td>${esc(x.row)}</td><td>${esc(x.label)}</td><td class="mono">${esc(x.ai) || '<span class="muted">–</span>'}</td>
+      <td class="mono">${esc(x.draft) || '<span class="muted">–</span>'}</td><td>${esc(diffType(x))}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+function renderReviews() {
+  const box = $('#review');
+  if (!box || !S.cert) return;
+  const list = S.cert.data.reviews || [];
+  box.hidden = !list.length;
+  box.innerHTML = list.map((r, n) => {
+    const main = r.diffs.filter(diffCounted);
+    const other = r.diffs.filter((x) => !diffCounted(x));
+    return `<div class="review-block">
+      <div class="review-head"><h2>Đối chiếu yêu cầu ↔ chứng thư nháp: ${main.length ? `AI đọc sai ${main.length} mục` : 'AI đọc đúng hết'}</h2>
+        <button type="button" class="link-btn" data-review-close="${n}" aria-label="Ẩn kết quả đối chiếu ${esc(r.request_file)}">Ẩn</button></div>
+      <p class="small muted">${esc(r.request_file)} ↔ ${esc(r.draft_file)}</p>
+      ${main.length ? diffTable(main) : ''}
+      ${other.length ? `<details class="plain"><summary class="small">Không tính là lỗi: ${other.length} mục (yêu cầu không ghi, AI ghi thêm, thiết bị ngoài chứng thư nháp)</summary>${diffTable(other)}</details>` : ''}
+    </div>`;
+  }).join('');
+  $$('[data-review-close]', box).forEach((b) => b.addEventListener('click', () => {
+    S.cert.data.reviews.splice(Number(b.dataset.reviewClose), 1);
+    save();
+    renderReviews();
+  }));
+}
+
+const INFO_FROM_FILE = ['so', 'don_vi', 'ngay', 'cong_ty_yc'];
+const plainText = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [

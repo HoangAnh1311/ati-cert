@@ -198,6 +198,9 @@ table.list.small th, table.list.small td { padding: 6px 8px; font-size: var(--fs
 .file-row { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 0; flex-wrap: wrap; }
 #import-log > div { margin-top: var(--sp-2); }
 
+/* bottom action bar */
+.actionbar { position: sticky; bottom: 0; z-index: 15; display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); flex-wrap: wrap; margin: var(--sp-4) calc(-1 * var(--sp-5)) 0; padding: var(--sp-2) var(--sp-5); background: var(--bar-bg); border-top: 1px solid var(--border); }
+
 /* dialog */
 dialog { border: 0; border-radius: var(--radius-lg); padding: 0; width: min(760px, 94vw); max-height: 92vh; overflow-y: auto; box-shadow: var(--shadow-3); color: var(--text); }
 dialog.wide { width: min(1040px, 96vw); }
