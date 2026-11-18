@@ -1285,6 +1285,135 @@ async function importRequests(files, forced) {
   else toast(others ? `Đã tạo thêm ${others} chứng thư.` : append ? 'Đã bổ sung yêu cầu vào bản nháp.' : 'Đã nhập yêu cầu.');
 }
 
+// ---------------- draft certificates ----------------
+// A draft certificate (a Word file already in the certificate layout) is read as is by the server, no AI: its data is the
+// truth, its SNs are the expected SNs. Dropped with its request, the request is still read by the AI and compared field by
+// field with the draft (the pair is kept on the server, text only, to improve the AI); the certificate keeps the draft data.
+
+const PAIR_MIN = 0.35;
+const isDraftGroup = (g) => g.source?.kind === 'draft';
+
+async function importFiles(files) {
+  files = files.filter((f) => /\.docx?$/i.test(f.name));
+  if (!files.length) return toast('Chỉ hỗ trợ file Word .docx hoặc .doc', true);
+  const current = S.cert;
+  const fd = new FormData();
+  files.forEach((f) => fd.append('files', f, f.name));
+  let det = null;
+  S.importing = (S.importing || 0) + 1;
+  try {
+    det = await xhr('POST', `/api/certs/${current.id}/detect`, fd);
+  } catch {
+    det = null; // server cannot tell: every file goes the request way, as before
+  } finally {
+    S.importing--;
+  }
+  if (S.cert !== current) return;
+  if (!det) return importRequests(files);
+  const drafts = det.files.map((f, i) => (f.kind === 'draft' && !f.error ? i : -1)).filter((i) => i >= 0);
+  const requests = det.files.map((f, i) => (f.kind === 'draft' ? -1 : i)).filter((i) => i >= 0);
+  if (!drafts.length) {
+    const near = det.cert.draft ? requests.filter((i) => (det.files[i].cert_score || 0) >= PAIR_MIN) : [];
+    if (!near.length) return importRequests(files);
+    const choice = await askDraftMode('request', near.map((i) => files[i].name));
+    if (!choice) return;
+    if (choice === 'split') return importRequests(files, 'split');
+    if (choice === 'append') return importRequests(files, 'append');
+    await compareWithCert(current, near.map((i) => files[i]));
+    const rest = requests.filter((i) => !near.includes(i)).map((i) => files[i]);
+    if (rest.length) await importRequests(rest, 'split');
+    return;
+  }
+  let pairs = new Map(det.pairs.map((p) => [p.draft, p.request]));
+  if (requests.length && det.ambiguous) {
+    pairs = await askPairs(files, drafts, requests, pairs);
+    if (!pairs) return;
+  }
+  const log = $('#import-log');
+  const created = [];
+  let target = current;
+  let usedCurrent = false;
+  for (const di of drafts) {
+    const ri = pairs.get(di);
+    const line = document.createElement('div');
+    line.className = 'small';
+    line.textContent = `⏳ Đang đọc chứng thư nháp ${files[di].name}… (không cần AI)`;
+    log?.prepend(line);
+    const empty = !current.data.groups.length;
+    const near = !empty && ri == null && !usedCurrent && (det.files[di].cert_score || 0) >= PAIR_MIN;
+    const sameDevices = near && det.files[di].cert_kind === 'request' && !current.data.groups.some(isDraftGroup);
+    const newer = near && det.files[di].cert_kind === 'draft';
+    let replace = null;
+    if (sameDevices || newer) {
+      const choice = await askDraftMode(newer ? 'update' : 'draft', [files[di].name]);
+      if (!choice) { line.remove(); continue; }
+      if (choice !== 'split') replace = choice;
+    }
+    let cert = null;
+    try {
+      if (replace) {
+        await replaceWithDraft(current, files[di], line, replace);
+        usedCurrent = true;
+        if (!created.includes(current)) created.push(current);
+        continue;
+      }
+      cert = empty && !usedCurrent ? current : null;
+      if (!cert) {
+        cert = await api('/api/certs', { method: 'POST' });
+        for (const [k, v] of Object.entries(current.data.info)) if (!INFO_FROM_FILE.includes(k)) cert.data.info[k] = v;
+      } else usedCurrent = true;
+      created.push(cert);
+      target = cert;
+      const res = await importJob(cert.id, oneFile(files[di]), () => {});
+      const d = cert.data;
+      const differs = applyDraftInfo(d, res.info);
+      d.groups = res.groups.map((ig) => draftGroup(res, ig));
+      d.groups.forEach(ensureCells);
+      await putCert(cert);
+      let review = null;
+      if (ri != null) {
+        line.textContent = `⏳ AI đang đọc ${files[ri].name} để đối chiếu với chứng thư nháp…`;
+        const rq = await importJob(cert.id, oneFile(files[ri]), (st) => { line.textContent = importStatus(files[ri].name, st); }, true);
+        review = rq.review;
+        if (review) addReview(d, review);
+        await putCert(cert);
+      }
+      line.dataset.file = res.filename;
+      const where = cert === current ? 'vào chứng thư này' : `thành <a href="#/cert/${cert.id}/1">chứng thư mới ${esc(d.info.so || '(chưa có số)')}</a>`;
+      const warns = [...res.warnings, ...differs];
+      line.innerHTML = `<span class="success-text">Đã nhập ${res.groups.length} thiết bị ${where}.</span>
+        ${noticeList([...warns, ...(ri != null && !review ? [`Không đối chiếu được với ${files[ri].name}.`] : [])])}`;
+    } catch (e) {
+      line.innerHTML = `<span class="danger-text">✕ Không import được ${esc(files[di].name)}: ${esc(e.message)}</span>`;
+      if (cert && created.includes(cert)) created.splice(created.indexOf(cert), 1);
+      if (cert && cert !== current) await api(`/api/certs/${cert.id}`, { method: 'DELETE' }).catch(() => {});
+      else if (cert === current) usedCurrent = false;
+    }
+  }
+  const paired = new Set([...pairs.entries()].filter(([d]) => drafts.includes(d)).map(([, r]) => r));
+  const rest = requests.filter((i) => !paired.has(i)).map((i) => files[i]);
+  if (S.cert !== current) return toast('Import xong.');
+  if (created.length) S.focusOutline = true;
+  if (rest.length) {
+    if (usedCurrent) await openCert(current.id, 1);
+    return importRequests(rest);
+  }
+  const fresh = created.filter((c) => c !== current);
+  if (fresh.length && !usedCurrent) {
+    toast(fresh.length > 1 ? `Đã tạo ${fresh.length} chứng thư mới từ chứng thư nháp. Đang mở chứng thư đầu tiên.` : 'Đã tạo chứng thư mới từ chứng thư nháp.');
+    location.hash = `#/cert/${fresh[0].id}/1`;
+    return;
+  }
+  if (!created.length) return;
+  const logHtml = $('#import-log')?.innerHTML || '';
+  await openCert(current.id, 1);
+  const l = $('#import-log');
+  if (l) l.innerHTML = logHtml;
+  toast(target.data.reviews?.length ? 'Đã đối chiếu với bản nháp.' : 'Đã nhập bản nháp.');
+}
+
+const oneFile = (file) => { const fd = new FormData(); fd.append('file', file, file.name); return fd; };
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
