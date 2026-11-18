@@ -1414,6 +1414,92 @@ async function importFiles(files) {
 
 const oneFile = (file) => { const fd = new FormData(); fd.append('file', file, file.name); return fd; };
 
+async function putCert(cert) {
+  if (S.cert === cert) await saveNow();
+  else await api(`/api/certs/${cert.id}`, { method: 'PUT', json: cert.data });
+}
+
+function draftGroup(res, ig, keep, keys = {}) {
+  const item = ig.item;
+  const overrides = {};
+  for (const [k, v] of Object.entries(ig.overrides || {})) overrides[keys[k] || k] = { ...(keep?.overrides?.[keys[k] || k] || {}), ...v };
+  for (const a of item.phu_kien) if (keys[a.key]) a.key = keys[a.key];
+  return {
+    id: keep?.id || uid('g'), model_key: ig.catalog_key || item.key || item.model || item.ky_ma_hieu || item.ten_hang, item, units: ig.units,
+    source: { file: res.filename, stt: ig.stt, kind: 'draft', doc: res.doc, idx: ig.draft_index, warnings: res.warnings }, overrides,
+    cells: keep?.cells || {}, tray: keep?.tray || [],
+  };
+}
+
+// the draft is the truth for the general info too; differences with what the certificate had become warnings
+function applyDraftInfo(d, info) {
+  const differs = [];
+  for (const [k, v] of Object.entries(info || {})) {
+    if (!v) continue;
+    if (d.info[k] && INFO_FROM_FILE.includes(k) && plainText(v) !== plainText(d.info[k])) {
+      differs.push(`${INFO_FIELDS.find(([f]) => f === k)?.[1] || k}: chứng thư nháp ghi “${v}” (trước đó “${d.info[k]}”)`);
+    }
+    d.info[k] = v;
+  }
+  return differs;
+}
+
+function addReview(d, review) {
+  const keep = ['pair', 'at', 'request_file', 'draft_file', 'summary'];
+  const r = Object.fromEntries(keep.map((k) => [k, review[k]]));
+  r.diffs = (review.diffs || []).slice(0, 400);
+  d.reviews = [r, ...(d.reviews || []).filter((x) => x.pair !== r.pair)].slice(0, 5);
+}
+
+// A draft for the devices the open certificate was built from a request: its rows replace the request rows in place
+// (same group ids and accessory keys, so the photos already sorted stay where they are).
+// mode 'update': a newer version of the certificate's own draft – it becomes the base document; values read from the
+// photos are written again where the new draft leaves them blank (conflicts are listed before export).
+async function replaceWithDraft(cert, file, line, mode = 'replace') {
+  const res = await importJob(cert.id, oneFile(file), () => {}, true);
+  const d = cert.data;
+  const review = mode === 'update' ? null : res.review;
+  const map = (mode === 'update' ? res.remap : review?.map) || [];
+  const byId = new Map(d.groups.map((g) => [g.id, g]));
+  const used = new Set();
+  const groups = res.groups.map((ig, j) => {
+    const m = map.find((e) => e.draft === j);
+    const keep = m?.group_id && !used.has(m.group_id) ? byId.get(m.group_id) : null;
+    if (!keep) return draftGroup(res, ig);
+    used.add(keep.id);
+    const keys = {};
+    const taken = new Set(Object.values(m.acc || {}));
+    for (const a of ig.item.phu_kien) {
+      if (m.acc?.[a.key]) keys[a.key] = m.acc[a.key];
+      else if (taken.has(a.key)) { keys[a.key] = uid('a'); }
+    }
+    return draftGroup(res, ig, keep, keys);
+  });
+  const kept = [];
+  const dropped = [];
+  for (const g of d.groups) {
+    if (used.has(g.id)) continue;
+    const replaced = mode === 'update' ? isDraftGroup(g) : g.source?.file && !isDraftGroup(g);
+    if (!replaced || S.images.some((i) => i.group_id === g.id)) kept.push(g);
+    else dropped.push(g);
+  }
+  dropped.forEach(resetGroupChips);
+  d.groups = [...groups, ...kept];
+  d.groups.forEach(ensureCells);
+  const differs = applyDraftInfo(d, res.info);
+  if (review) addReview(d, review);
+  await putCert(cert);
+  const stray = kept.filter((g) => (mode === 'update' ? isDraftGroup(g) && g.source.doc !== res.doc : g.source?.file && !isDraftGroup(g)));
+  const warns = [...res.warnings, ...differs, ...stray.map((g) => `Giữ lại “${g.item?.ten_hang || ''}” (STT ${g.source.stt || '?'}) của ${mode === 'update' ? 'bản nháp cũ' : 'file yêu cầu'} vì đã có ảnh – chứng thư nháp ${mode === 'update' ? 'mới ' : ''}không có dòng này.`)];
+  line.dataset.file = res.filename;
+  line.innerHTML = `<span class="success-text">✓</span> <b>${esc(res.filename)}</b> <span class="badge info">Chứng thư nháp</span> ${mode === 'update'
+    ? `đã thay bản nháp cũ: ${groups.length} danh mục, ảnh đã xếp giữ nguyên. SN đọc từ ảnh sẽ được ghi vào chỗ bản nháp mới còn trống – xem ở bước Xuất.`
+    : `đã thay dữ liệu đọc từ yêu cầu: ${groups.length} danh mục, ảnh đã xếp giữ nguyên.`}
+    ${review ? `<div class="small">Đối chiếu: AI đọc sai <b>${review.summary.errors}</b> mục (xem bảng đối chiếu).</div>` : ''}
+    ${noticeList(warns)}`;
+}
+
+// requests for the devices of the open draft certificate: read by the AI only to compare, the certificate is not changed
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
