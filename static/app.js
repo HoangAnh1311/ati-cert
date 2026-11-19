@@ -3010,6 +3010,120 @@ function updateBar() {
   });
 }
 
+async function fileHash(file) {
+  if (window.crypto?.subtle) {
+    const buf = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `${file.name}-${file.size}-${file.lastModified}`;
+}
+
+// Capture time (DateTimeOriginal + SubSecTimeOriginal) from a JPEG / HEIC file's EXIF, in seconds; 0 if absent.
+// Read before compress(): the recompressed upload has no EXIF.
+async function exifTime(file) {
+  try {
+    const buf = new Uint8Array(await file.slice(0, 512 * 1024).arrayBuffer());
+    let at = -1;
+    for (let i = 0; i + 10 < buf.length; i++) {
+      if (buf[i] === 0x45 && buf[i + 1] === 0x78 && buf[i + 2] === 0x69 && buf[i + 3] === 0x66 && buf[i + 4] === 0 && buf[i + 5] === 0
+        && ((buf[i + 6] === 0x49 && buf[i + 7] === 0x49) || (buf[i + 6] === 0x4d && buf[i + 7] === 0x4d))) { at = i + 6; break; }
+    }
+    if (at < 0) return 0;
+    const v = new DataView(buf.buffer, at);
+    const le = v.getUint16(0) === 0x4949;
+    const u16 = (o) => v.getUint16(o, le), u32 = (o) => v.getUint32(o, le);
+    const ifd = (o) => { const n = u16(o); const out = {}; for (let k = 0; k < n; k++) { const e = o + 2 + k * 12; out[u16(e)] = { type: u16(e + 2), count: u32(e + 4), off: e + 8 }; } return out; };
+    const str = (e) => { if (!e) return ''; const p = e.count > 4 ? u32(e.off) : e.off; let s = ''; for (let k = 0; k < e.count - 1; k++) s += String.fromCharCode(v.getUint8(p + k)); return s; };
+    const ifd0 = ifd(u32(4));
+    const exif = ifd0[0x8769] ? ifd(u32(ifd0[0x8769].off)) : {};
+    const raw = str(exif[0x9003]) || str(exif[0x9004]);
+    const m = raw.match(/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+    if (!m) return 0;
+    const sub = Number(`0.${(str(exif[0x9291]) || '0').replace(/\D/g, '') || '0'}`);
+    return new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() / 1000 + sub;
+  } catch (_) {
+    return 0;
+  }
+}
+
+const COMPRESS_WORKER_SRC = `
+self.onmessage = async ({ data: { id, file, max, quality } }) => {
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const canvas = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close();
+    self.postMessage({ id, blob: await canvas.convertToBlob({ type: 'image/jpeg', quality }) });
+  } catch (e) {
+    self.postMessage({ id, error: String(e) });
+  }
+};`;
+const compressPool = { workers: [], next: 0, waiting: new Map() };
+
+function compressInWorker(file) {
+  if (!window.Worker || !window.OffscreenCanvas) return null;
+  if (!compressPool.workers.length) {
+    const url = URL.createObjectURL(new Blob([COMPRESS_WORKER_SRC], { type: 'text/javascript' }));
+    const n = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+    for (let i = 0; i < n; i++) {
+      const w = new Worker(url);
+      w.onmessage = ({ data }) => {
+        const done = compressPool.waiting.get(data.id);
+        compressPool.waiting.delete(data.id);
+        done?.(data.blob || null);
+      };
+      compressPool.workers.push(w);
+    }
+  }
+  const id = uid('z');
+  const worker = compressPool.workers[compressPool.next++ % compressPool.workers.length];
+  return new Promise((resolve) => {
+    compressPool.waiting.set(id, resolve);
+    worker.postMessage({ id, file, max: MAX_SIDE, quality: 0.85 });
+  });
+}
+
+async function compress(file) {
+  if (file.type === 'image/jpeg' && file.size < 600 * 1024) return file;
+  const viaWorker = compressInWorker(file);
+  if (viaWorker) {
+    const blob = await viaWorker;
+    if (blob) return blob.size < file.size ? blob : file;
+  }
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bmp.width * scale);
+    canvas.height = Math.round(bmp.height * scale);
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close && bmp.close();
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.85));
+    return blob && blob.size < file.size ? blob : file;
+  } catch (_) {
+    return file;
+  }
+}
+
+function xhr(method, url, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const req = new XMLHttpRequest();
+    req.open(method, url);
+    req.responseType = 'json';
+    if (onProgress) req.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.round((e.loaded / e.total) * 100));
+    req.onload = () => {
+      if (req.status === 401) { showLogin(); return reject(Object.assign(new Error('Phiên đăng nhập đã hết hạn'), { status: 401 })); }
+      if (req.status >= 200 && req.status < 300) resolve(req.response);
+      else reject(Object.assign(new Error(req.response?.detail || `HTTP ${req.status}`), { status: req.status }));
+    };
+    req.onerror = () => reject(new Error('Mất kết nối mạng'));
+    req.timeout = 180000;
+    req.ontimeout = () => reject(new Error('Mất kết nối mạng (timeout)'));
+    req.send(body);
+  });
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
