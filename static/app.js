@@ -2851,6 +2851,165 @@ function paintPending(p) {
   $('.bar', el).style.width = `${p.pct}%`;
 }
 
+async function uploadOne(p) {
+  p.active = true;
+  let outcome = 'ok';
+  try {
+    p.stage = 'Đang nén…';
+    paintUnit(p.groupId, p.unit);
+    p.sha ||= await fileHash(p.file);
+    p.exif ??= await exifTime(p.file);
+    p.blob ||= await compress(p.file);
+    const sameAsOriginal = p.blob === p.file;
+    const fd = new FormData();
+    fd.append('file', p.blob, sameAsOriginal ? p.file.name : p.file.name.replace(/\.[^.]+$/, '') + '.jpg');
+    if (sameAsOriginal && S.store !== 'none') fd.append('is_original', '1');
+    fd.append('group_id', p.groupId);
+    fd.append('unit', p.unit);
+    fd.append('sha256', p.sha);
+    fd.append('filename', p.file.name);
+    fd.append('original_size', p.file.size);
+    fd.append('last_modified', p.file.lastModified || 0);
+    if (p.exif) fd.append('exif_time', p.exif);
+    if (p.groupId === POOL_ID) { fd.append('pool_path', p.file.poolPath || p.file.name); fd.append('pool_seq', p.file.poolSeq || 0); }
+    const img = await xhr('POST', `/api/certs/${p.certId}/images`, fd, (pct) => {
+      p.stage = `Đang tải ${pct}%`;
+      p.pct = pct;
+      paintPending(p);
+    });
+    UP.bytes += p.blob.size;
+    if (S.cert?.id === p.certId && p.groupId !== POOL_ID && !S.cert.data.groups.some((x) => x.id === p.groupId)) {
+      if (!img.duplicate) await api(`/api/images/${img.id}`, { method: 'DELETE' }).catch(() => {});
+      return;
+    }
+    trainKeep(p.certId, img.id, p.blob);
+    if (S.cert?.id === p.certId && !S.images.find((i) => i.id === img.id)) S.images.push(img);
+    if (S.store !== 'none' && !img.duplicate && !img.has_original) {
+      UP.origQueue.push({ id: img.id, file: p.file, tries: 0 });
+      UP.origTotal++;
+      pumpOriginals();
+    }
+    startPolling();
+  } catch (e) {
+    const transient = !e.status || e.status >= 500 || e.status === 408 || e.status === 429;
+    p.pct = 0;
+    if (transient && (UP.offline || !navigator.onLine)) {
+      outcome = 'retry';
+      p.stage = 'Chờ có mạng';
+      UP.queue.unshift(p);
+    } else if (transient && (p.tries = (p.tries || 0) + 1) < MAX_UPLOAD_TRIES) {
+      outcome = 'retry';
+      const delay = Math.min(120000, 2000 * 2 ** (p.tries - 1)) * (0.8 + Math.random() * 0.4);
+      p.stage = `Lỗi mạng, thử lại sau ${fmtDuration(delay / 1000)}`;
+      UP.waiting++;
+      setTimeout(() => { UP.waiting--; UP.queue.unshift(p); pump(); updateBar(); }, delay);
+    } else {
+      outcome = 'failed';
+      Object.assign(p, { failed: true, error: transient ? `Mất kết nối sau ${p.tries} lần thử` : e.message, blob: null });
+      UP.failed.push(p);
+      if (!transient) noteRejects(p.groupId, [p.file], e.message);
+    }
+  } finally {
+    p.active = false;
+    UP.active--;
+    if (outcome === 'ok') {
+      S.pending = S.pending.filter((x) => x !== p);
+      p.blob = null;
+      UP.done++;
+    }
+    if (S.cert?.id === p.certId) paintUnit(p.groupId, p.unit);
+    updateBar();
+    pump();
+  }
+}
+
+function pumpOriginals() {
+  while (UP.origActive < ORIGINAL_CONCURRENCY && UP.origQueue.length && !UP.queue.length) {
+    UP.origActive++;
+    uploadOriginal(UP.origQueue.shift());
+  }
+  if (UP.origQueue.length && UP.queue.length) setTimeout(pumpOriginals, 1500);
+}
+
+async function uploadOriginal(job) {
+  try {
+    const fd = new FormData();
+    fd.append('file', job.file, job.file.name);
+    const img = await xhr('PUT', `/api/images/${job.id}/original`, fd);
+    const local = S.images.find((i) => i.id === job.id);
+    if (local) Object.assign(local, img);
+    UP.origDone++;
+  } catch (e) {
+    if (++job.tries < 3) UP.origQueue.push(job);
+    else { UP.origDone++; toast(`Không tải được ảnh gốc ${job.file.name}`, true); }
+  } finally {
+    UP.origActive--;
+    updateBar();
+    pumpOriginals();
+  }
+}
+
+const fmtDuration = (sec) => (sec >= 90 ? `${Math.round(sec / 60)} phút` : `${Math.max(1, Math.round(sec))} giây`);
+
+function updateBar() {
+  const bar = $('#upload-bar');
+  const left = S.pending.filter((p) => !p.failed).length;
+  const failed = UP.failed.length;
+  const busy = left || UP.queue.length || UP.active || UP.waiting;
+  const origBusy = UP.origQueue.length || UP.origActive;
+  const certImgs = S.cert ? S.images : [];
+  const aiLeft = certImgs.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
+  const aiErr = certImgs.filter((i) => i.status === 'error');
+  if (!busy) {
+    if (failed && !UP.toldFailed) {
+      UP.toldFailed = true;
+      const why = [...new Set(UP.failed.map((p) => p.error).filter(Boolean))];
+      toast(`${failed} ảnh chưa tải lên được${why.length === 1 ? `: ${why[0]}` : ''} – bấm “Thử lại” trên thanh tiến độ hoặc trên ô ảnh đỏ`, true);
+    } else if (UP.done && !failed) announce(`Đã tải xong ${UP.done} ảnh`);
+    Object.assign(UP, { total: 0, done: 0, bytes: 0, started: 0 });
+  }
+  if (!origBusy) UP.origTotal = UP.origDone = 0;
+  if (!busy && !origBusy && !aiLeft && !failed) {
+    bar.hidden = true;
+    UP.aiStart = null;
+    return;
+  }
+  bar.hidden = false;
+  let eta = '';
+  if (busy && UP.done >= 3 && UP.started && !UP.offline) {
+    const per = (Date.now() - UP.started) / 1000 / UP.done;
+    eta = ` · còn khoảng ${fmtDuration(per * left)}`;
+  }
+  if (aiLeft) {
+    UP.aiStart ||= { t: Date.now(), left: aiLeft };
+    if (aiLeft > UP.aiStart.left) UP.aiStart.left = aiLeft;
+  }
+  const aiDone = UP.aiStart ? UP.aiStart.left - aiLeft : 0;
+  const aiEta = UP.aiStart && aiDone >= 3 ? ` · còn khoảng ${fmtDuration(((Date.now() - UP.aiStart.t) / 1000 / aiDone) * aiLeft)}` : '';
+  const total = certImgs.length;
+  const upTotal = UP.done + failed + left;
+  bar.innerHTML = `
+    ${UP.offline && busy ? '<div class="bar-alert warning">⚠ Mất mạng – đã tạm dừng. Ảnh sẽ tự tải tiếp khi có mạng lại.</div>' : ''}
+    ${busy || failed ? `<div><b>Tải ảnh:</b> <span class="success-text">${UP.done} xong</span>${failed ? ` · <span class="danger-text">${failed} lỗi</span>` : ''} · ${left} còn lại${eta}${UP.bytes ? ` <span class="muted">(${(UP.bytes / 1048576).toFixed(0)} MB)</span>` : ''}</div>
+      <div class="progress stacked" role="progressbar" aria-label="Tải ảnh" aria-valuemin="0" aria-valuemax="${upTotal}" aria-valuenow="${UP.done}">
+        <div style="width:${upTotal ? (UP.done / upTotal) * 100 : 0}%"></div><div class="bad" style="width:${upTotal ? (failed / upTotal) * 100 : 0}%"></div></div>` : ''}
+    ${failed ? `<div class="row bar-row"><button type="button" class="small" data-bar="retry-up">Thử lại ${failed} ảnh lỗi</button><button type="button" class="small ghost" data-bar="drop-up">Bỏ qua</button></div>` : ''}
+    ${aiLeft ? `<div class="bar-sec"><b>AI đang đọc tem</b> ${total - aiLeft}/${total}${aiEta}</div>
+      <div class="progress" role="progressbar" aria-label="AI đọc tem" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${total - aiLeft}"><div style="width:${total ? ((total - aiLeft) / total) * 100 : 0}%"></div></div>` : ''}
+    ${aiErr.length ? `<div class="row bar-row"><span class="danger-text small">✕ ${aiErr.length} ảnh AI đọc lỗi</span><button type="button" class="small ghost" data-bar="retry-ai">Đọc lại ${aiErr.length} ảnh lỗi</button></div>` : ''}
+    ${origBusy ? `<div class="bar-sec muted">Ảnh gốc (chạy ngầm) ${UP.origDone}/${UP.origTotal}</div><div class="progress"><div style="width:${UP.origTotal ? (UP.origDone / UP.origTotal) * 100 : 0}%"></div></div>` : ''}
+    <div class="small muted bar-sec">${busy ? 'Đừng đóng tab cho tới khi tải xong. Có thể sang bước sắp xếp trong lúc chờ.'
+      : failed ? `Còn ${failed} ảnh chưa lên server – bấm “Thử lại”, hoặc kéo thả lại các ảnh này.`
+      : 'Ảnh đã lên hết, có thể đóng tab – AI vẫn đọc tiếp trên server.'}</div>`;
+  $('[data-bar="retry-up"]', bar)?.addEventListener('click', () => retryUpload([...UP.failed]));
+  $('[data-bar="drop-up"]', bar)?.addEventListener('click', () => dropFailed([...UP.failed]));
+  $('[data-bar="retry-ai"]', bar)?.addEventListener('click', async (e) => {
+    const res = await withBusy(e.currentTarget, 'Đang gửi…', () => retryImages(aiErr));
+    toast(retrySummary(res), !!res.failed);
+    startPolling();
+  });
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
