@@ -2587,6 +2587,151 @@ function paintUnit(groupId, unit) {
   });
 }
 
+function paintUnitNow(groupId, unit) {
+  if (groupId === POOL_ID || !groupId) return paintPool();
+  const el = $(`[data-group="${groupId}"] .unit[data-unit="${unit}"]`);
+  if (!el || !S.cert) return;
+  const refocus = keepFocus(el);
+  const g = S.cert.data.groups.find((x) => x.id === groupId);
+  const imgs = S.images.filter((i) => i.group_id === groupId && i.unit === unit).sort(byShot);
+  const pend = S.pending.filter((p) => p.groupId === groupId && p.unit === unit && !p.failed);
+  const active = pend.filter((p) => p.active);
+  const reading = imgs.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
+  const nFailed = S.pending.filter((p) => p.groupId === groupId && p.unit === unit && p.failed).length;
+  $('[data-count]', el).textContent = `${imgs.length} ảnh đã lên${pend.length ? ` · còn ${pend.length} đang tải` : ''}${nFailed ? ` · ${nFailed} ảnh tải lỗi` : ''}${reading ? ` · AI đang đọc ${reading}` : ''}`;
+  const failedUp = S.pending.filter((p) => p.groupId === groupId && p.unit === unit && p.failed);
+  const fkey = `${groupId}|${unit}`;
+  const filter = S.thumbFilter[fkey] || 'all';
+  const counts = { all: imgs.length };
+  for (const img of imgs) { const k = imageBadge(g, img)[0]; counts[k] = (counts[k] || 0) + 1; }
+  const tools = $('[data-thumb-tools]', el);
+  if (tools) {
+    tools.innerHTML = imgs.length ? `<div class="thumb-tools" role="group" aria-label="Lọc ảnh">
+      ${THUMB_FILTERS.filter(([k]) => k === 'all' || counts[k]).map(([k, label]) => `<button type="button" class="chip-filter ${k === filter ? 'on' : ''}" aria-pressed="${k === filter}" data-tf="${k}">${label} <span>${counts[k] || 0}</span></button>`).join('')}
+      <span class="legend small muted">✓ SN = đọc được số · – = không phải tem · ? = cần xem</span></div>${pickBar()}` : '';
+    $$('[data-tf]', tools).forEach((b) => b.addEventListener('click', () => { S.thumbFilter[fkey] = b.dataset.tf; paintUnitNow(groupId, unit); }));
+  }
+  const filtered = filter === 'all' ? imgs : imgs.filter((img) => imageBadge(g, img)[0] === filter);
+  const showAll = S.showAll[fkey];
+  const shown = showAll ? filtered : filtered.slice(0, THUMB_LIMIT);
+  $('[data-thumbs]', el).innerHTML = [
+    ...failedUp.map((p) => `<div class="thumb failed" data-tmp="${p.tmp}" title="${esc(p.file.name)}: ${esc(p.error || '')}">
+        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">✕ ${esc(p.error || 'Tải lỗi')}</div>
+        <div class="fail-actions"><button type="button" class="small" data-up-retry="${p.tmp}">Thử lại</button>
+        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">✕</button></div></div>`),
+    ...active.map((p) => `<div class="thumb pending" data-tmp="${p.tmp}" title="${esc(p.file.name)}">
+        <div class="pending-name">${esc(p.file.name)}</div>
+        <span class="badge">${esc(p.stage)}</span><div class="bar" style="width:${p.pct}%"></div></div>`),
+    ...shown.map((img) => {
+      const [cls, label, long] = imageBadge(g, img);
+      return `<div class="thumb"><button type="button" class="thumb-open" data-img="${img.id}" title="${esc(`${img.filename || ''}\n${long}${poolNote(img) ? `\n${poolNote(img)}` : ''}`)}" aria-label="${esc(`${img.filename || 'Ảnh'}: ${long}`)}">
+        <img loading="lazy" alt="" src="/files/${img.id}/thumb">
+        <span class="badge ${cls}">${esc(label)}</span>${poolMark(img)}</button>
+        <button type="button" class="x" data-x="${img.id}" aria-label="Xoá ảnh ${esc(img.filename || '')}">✕</button>
+        <label class="thumb-pick">${pickBox(`img:${fkey}`, img.id, `Chọn ảnh ${img.filename || ''}`)}</label></div>`;
+    }),
+  ].join('') + (filtered.length > THUMB_LIMIT
+    ? `<button type="button" class="ghost small" data-show-all>${showAll ? 'Thu gọn' : `Hiện tất cả ${filtered.length} ảnh (đang hiện ${THUMB_LIMIT} ảnh đầu theo giờ chụp)`}</button>` : '');
+  $$('[data-img]', el).forEach((t) => {
+    const open = () => imageDialog(S.images.find((i) => i.id === t.dataset.img));
+    t.addEventListener('click', open);
+  });
+  $$('[data-x]', el).forEach((b) => b.addEventListener('click', () => deleteImage(b.dataset.x)));
+  $$('[data-up-retry]', el).forEach((b) => b.addEventListener('click', () => retryUpload(S.pending.filter((p) => p.tmp === b.dataset.upRetry))));
+  $$('[data-up-drop]', el).forEach((b) => b.addEventListener('click', () => dropFailed(S.pending.filter((p) => p.tmp === b.dataset.upDrop))));
+  $('[data-show-all]', el)?.addEventListener('click', () => {
+    S.showAll[fkey] = !showAll;
+    paintUnitNow(groupId, unit);
+  });
+  bindPick(el, `img:${fkey}`, PICK_IMAGES);
+  refocus();
+}
+
+const THUMB_FILTERS = [['all', 'Tất cả'], ['ok', '✓ Có SN'], ['warn', '? Cần xem'], ['none', '– Không phải tem'], ['wait', '⏳ Đang đọc'], ['bad', '✕ Lỗi']];
+
+// [filter class, short badge, full description]
+function imageBadge(g, img) {
+  if (img.status === 'pending' || img.status === 'analyzing') return ['wait', '⏳', img.status === 'pending' ? 'Chờ AI đọc' : 'AI đang đọc'];
+  if (img.status === 'error') return ['bad', '✕ Lỗi', `AI đọc lỗi: ${img.error || ''}`];
+  const ai = img.ai || {};
+  if (ai.kind === 'none') return ['none', '–', photoLabel(img)];
+  const long = `${kindName(g, ai.kind)}${ai.sn ? ' · SN ' + ai.sn : ' · chưa đọc được SN'}`;
+  if (!ai.sn || ai.confidence < 0.6 || ai.kind === 'other') return ['warn', '?', long];
+  return ['ok', '✓ SN', long];
+}
+
+async function deleteImage(id) {
+  if (!await ask('Xoá ảnh này?', '<p>Ảnh bị xoá khỏi server và khỏi bảng tem. Không hoàn tác được.</p>', { ok: 'Xoá ảnh', danger: true })) return;
+  await api(`/api/images/${id}`, { method: 'DELETE' });
+  UP.origQueue = UP.origQueue.filter((j) => j.id !== id);
+  const img = S.images.find((i) => i.id === id);
+  S.images = S.images.filter((i) => i.id !== id);
+  forgetImage(id);
+  save();
+  if (img) paintUnit(img.group_id, img.unit);
+  closeDialog();
+  if (S.step === 3) renderReview();
+}
+
+function imageDialog(img) {
+  if (!img) return;
+  const g = S.cert.data.groups.find((x) => x.id === img.group_id);
+  const ai = img.ai || {};
+  const sns = ai.sn_list?.length ? ai.sn_list : ai.sn ? [ai.sn] : [];
+  const body = dialog(`
+    <div class="row spread"><h2>${esc(img.filename || 'Ảnh')}</h2><span class="badge neutral">${esc(g ? unitLabel(img.unit) : '')}</span></div>
+    ${needsReupload(img) ? `<div class="muted small file-info">📄 ${esc(imageInfo(img))} · <b>${img.status === 'error' ? 'AI đọc lỗi' : esc(photoLabel(img))}</b> – tìm file này trên máy nếu cần tải lại</div>` : ''}
+    <div class="dlg-split">
+      <img class="preview-img" src="/files/${img.id}/main" alt="Ảnh ${esc(img.filename || '')}">
+      <div>
+      ${img.status === 'done' ? `
+        <dl class="kv">
+          <dt>Thiết bị</dt><dd>${esc(kindName(g, kindOf(img)))} <span class="muted">· AI chắc ${Math.round((ai.confidence || 0) * 100)}%</span>${seqOf(img)?.note ? `<div class="small seq-note">${esc(seqOf(img).note)}</div>` : ''}</dd>
+          <dt>SN</dt><dd>${sns.length ? sns.map((s) => `<b class="mono">${esc(s)}</b>`).join('<br>') : '<span class="muted">không đọc được</span>'}${sns.length > 1 ? ` <span class="muted small">(${sns.length} số trên một tem)</span>` : ''}</dd>
+          <dt>Model</dt><dd>${esc(ai.model) || '–'}</dd>
+          <dt>Năm SX</dt><dd>${esc(ai.year) || '–'} <span class="muted">${esc(ai.mfg_date)}</span></dd>
+          <dt>Hãng</dt><dd>${esc(ai.maker) || '–'}</dd>
+          <dt>Nước SX</dt><dd>${esc(ai.country) || '–'}</dd>
+        </dl>
+        ${ai.check ? `<details class="plain"><summary class="small">ⓘ chi tiết kỹ thuật</summary><div class="small muted">${esc(ai.check)}</div></details>` : ''}
+        <details class="plain" data-text ${ai.text || ai.has_text ? '' : 'hidden'}><summary class="small">Chữ AI đọc được</summary><pre class="small">${esc(ai.text || 'Đang tải…')}</pre></details>`
+        : `<div class="muted">${esc(img.error || 'AI đang xử lý…')}</div>`}
+      </div>
+    </div>
+    ${poolDialogRow(img)}
+    <div class="row spread dlg-actions">
+      <div class="row">
+        ${img.has_main === false && img.status === 'done' ? '<span class="muted small">Ảnh lớn đã xoá sau khi AI đọc (server không lưu ảnh)</span>' : '<button type="button" class="ghost" data-act="retry">Cho AI đọc lại</button>'}
+        ${img.has_original ? `<a class="btn ghost" target="_blank" href="/files/${img.id}/original">Mở ảnh gốc</a>` : ''}
+      </div>
+      <div class="row">
+        <button type="button" class="danger" data-act="delete">Xoá ảnh…</button>
+        <button type="button" data-close>Đóng</button>
+      </div>
+    </div>`, 'wide');
+  if (img.status === 'done' && !ai.text) {
+    api(`/api/images/${img.id}`).then((full) => {
+      const local = S.images.find((i) => i.id === img.id);
+      if (local && full.ai && local.attempt === full.attempt) local.ai = full.ai;
+      const box = $('[data-text]', body);
+      if (!box?.isConnected) return;
+      box.hidden = !full.ai?.text;
+      $('pre', box).textContent = full.ai?.text || '';
+    }).catch(() => {});
+  }
+  $('[data-act="retry"]', body)?.addEventListener('click', async () => {
+    const res = await retryImages([img]);
+    if (res.sent) forgetImage(img.id);
+    toast(retrySummary(res) || 'Không gửi được', !!res.failed);
+    save();
+    paintUnit(img.group_id, img.unit);
+    startPolling();
+    closeDialog();
+  });
+  $('[data-act="delete"]', body).addEventListener('click', () => deleteImage(img.id));
+  bindPoolDialog(body, img);
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
