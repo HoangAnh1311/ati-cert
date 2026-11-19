@@ -2393,6 +2393,200 @@ function handleFolder(g, items) {
   toast(`Đã nhận ${items.length} ảnh từ ${dirs.length} thư mục`);
 }
 
+// ---------------- cert-level photo pool (server app/pool.py) ----------------
+// One drop for the whole certificate: the server puts each photo in the device its printed codes, request-sheet photos,
+// subfolder or shooting order point at, and keeps every doubtful one in the "Unassigned equipment" tray for the user.
+const POOL_ID = '_pool';
+const POOL_DRAG = 'application/x-gskt-pool';
+const poolImgs = () => S.images.filter((i) => i.pool).sort(byShot);
+const trayImgs = () => poolImgs().filter((i) => !i.group_id && !i.pool.skip && i.status !== 'pending' && i.status !== 'analyzing');
+const poolSig = (i) => (i.pool ? `${i.group_id}|${i.pool.src}|${i.pool.via}|${i.pool.low ? 1 : 0}|${i.pool.skip ? 1 : 0}|${i.pool.sugg.map((s) => s.group).join()}` : '');
+const groupNo = (gid) => { const n = S.cert.data.groups.findIndex((g) => g.id === gid); return n < 0 ? '' : `Thiết bị ${pad2(n + 1)}`; };
+const groupTitle = (gid) => { const g = S.cert.data.groups.find((x) => x.id === gid); return g ? `${groupNo(gid)}${g.item?.ten_hang ? ` · ${g.item.ten_hang}` : ''}` : ''; };
+const NOT_LABEL = ['thiet_bi', 'giay_to', 'bao_bi', 'van_chuyen', 'khac'];
+const notLabel = (i) => i.status === 'done' && NOT_LABEL.includes(i.ai?.photo);
+
+function poolCard() {
+  if (!S.cert.data.groups.length) return '';
+  return `
+    <section class="card pool" data-pool aria-labelledby="pool-title">
+      <div class="row spread"><h2 id="pool-title">Ảnh cho cả chứng thư</h2><span class="muted small" data-count aria-live="polite"></span></div>
+      <div class="unit bulk" data-unit="-1">
+        ${dropZone('', 'Chọn hoặc kéo thả thư mục ảnh', 'Tự phân loại theo thiết bị', 'image/*,.heic,.heif', true, 'data-act="pool-files"', true)}
+        <div class="thumbs" data-pool-pending></div>
+        <div data-pool-rejects></div>
+      </div>
+      <div data-tray></div>
+    </section>`;
+}
+
+function addPoolFiles(items) {
+  items = items.filter((x) => isImage(x.file)).sort((a, b) => naturalSort(a.path, b.path));
+  const base = Date.now() * 1000;
+  items.forEach((x, i) => Object.assign(x.file, { poolPath: x.path, poolSeq: base + i }));
+  addFiles({ id: POOL_ID }, -1, items.map((x) => x.file));
+}
+
+function bindPool() {
+  const card = $('[data-pool]');
+  if (card) {
+    bindDrop($('[data-act="pool-files"]', card), async (dt) => addPoolFiles(await filesFromDataTransfer(dt)),
+      (input) => addPoolFiles([...input.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f }))));
+    paintPool();
+  }
+  $$('#groups [data-group]').forEach((target) => {
+    const gid = target.dataset.group;
+    target.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer.types.includes(POOL_DRAG)) return;
+      e.preventDefault();
+      target.classList.add('pool-over');
+    }, true);
+    target.addEventListener('dragleave', (e) => { if (!target.contains(e.relatedTarget)) target.classList.remove('pool-over'); });
+    target.addEventListener('drop', (e) => {
+      const id = e.dataTransfer.getData(POOL_DRAG);
+      target.classList.remove('pool-over');
+      if (!id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      assignPool([id], gid);
+    }, true);
+  });
+}
+
+async function assignPool(ids, group) {
+  try {
+    await api(`/api/certs/${S.cert.id}/pool/assign`, { method: 'POST', json: { ids, group_id: group } });
+  } catch (e) {
+    return toast(`Không xếp được ảnh: ${e.message}`, true);
+  }
+  ids.forEach((id) => forgetImage(id, true));
+  save();
+  await fetchImages().catch(() => {});
+  paintPool();
+  S.cert.data.groups.forEach((g) => paintUnit(g.id, -1));
+  renderSide();
+  const n = ids.length > 1 ? `${ids.length} ảnh` : 'ảnh';
+  toast(group === null ? `Đã trả ${n} về cho AI tự xếp` : group === '-' ? `Đã bỏ qua ${n} (không thuộc thiết bị nào)` : `Đã xếp ${n} vào ${groupNo(group)}`);
+}
+
+const poolNote = (img) => (!img.pool ? '' : img.pool.src === 'user' ? 'Bạn đã xếp ảnh này'
+  : img.group_id ? `AI tự xếp từ ảnh chung của chứng thư: ${img.pool.via}${img.pool.low ? ' (chỉ dựa vào thứ tự chụp – nên kiểm tra)' : ''}` : '');
+
+function poolMark(img) {
+  if (!img.pool || !img.group_id) return '';
+  const low = img.pool.low && img.pool.src !== 'user';
+  return `<span class="pool-mark${low ? ' low' : ''}" title="${esc(poolNote(img))}" aria-hidden="true">${low ? 'AI xếp?' : 'AI xếp'}</span>`;
+}
+
+function trayItem(img) {
+  const [cls, label, long] = imageBadge(null, img);
+  const sugg = img.pool.sugg.filter((s) => groupNo(s.group));
+  const name = img.filename || 'Ảnh';
+  return `<li class="pool-tray-item" draggable="true" data-pool-img="${img.id}">
+      <div class="thumb"><button type="button" class="thumb-open" data-img="${img.id}" title="${esc(`${name}\n${long}`)}" aria-label="${esc(`${name}: ${long}`)}">
+        <img loading="lazy" alt="" draggable="false" src="/files/${img.id}/thumb"><span class="badge ${cls}">${esc(label)}</span></button></div>
+      <div class="pool-tray-meta">
+        <div class="small pool-tray-name" title="${esc(img.pool.path || name)}">${esc(name)}</div>
+        ${sugg.length ? sugg.map((s, k) => `<button type="button" class="small ${k ? 'ghost' : ''}" data-accept="${img.id}" data-to="${esc(s.group)}" title="${esc(s.why)}">→ ${esc(groupNo(s.group))}</button>`).join('') : '<span class="muted small">AI chưa có gợi ý</span>'}
+        <select class="compact" data-move="${img.id}" aria-label="Xếp ${esc(name)} vào thiết bị">
+          <option value="">Xếp vào…</option>
+          ${S.cert.data.groups.map((g) => `<option value="${esc(g.id)}">${esc(groupTitle(g.id))}</option>`).join('')}
+          <option value="-">Không thuộc thiết bị nào</option>
+        </select>
+      </div>
+    </li>`;
+}
+
+function paintPool() {
+  const el = $('[data-pool]');
+  if (!el || !S.cert) return;
+  const all = poolImgs();
+  const tray = trayImgs();
+  const skipped = all.filter((i) => i.pool.skip);
+  const pend = S.pending.filter((p) => p.groupId === POOL_ID);
+  const failedUp = pend.filter((p) => p.failed);
+  const reading = all.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
+  const placed = all.filter((i) => i.group_id).length;
+  const left = pend.length - failedUp.length;
+  $('[data-count]', el).textContent = all.length || pend.length
+    ? `${all.length} ảnh đã lên · ${placed} đã xếp vào thiết bị${tray.length ? ` · ${tray.length} chưa xếp` : ''}${left ? ` · còn ${left} đang tải` : ''}${failedUp.length ? ` · ${failedUp.length} ảnh tải lỗi` : ''}${reading ? ` · AI đang đọc ${reading}` : ''}` : '';
+  $('[data-pool-pending]', el).innerHTML = [
+    ...failedUp.map((p) => `<div class="thumb failed" data-tmp="${p.tmp}" title="${esc(p.file.name)}: ${esc(p.error || '')}">
+        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">✕ ${esc(p.error || 'Tải lỗi')}</div>
+        <div class="fail-actions"><button type="button" class="small" data-up-retry="${p.tmp}">Thử lại</button>
+        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">✕</button></div></div>`),
+    ...pend.filter((p) => p.active).map((p) => `<div class="thumb pending" data-tmp="${p.tmp}" title="${esc(p.file.name)}">
+        <div class="pending-name">${esc(p.file.name)}</div><span class="badge">${esc(p.stage)}</span><div class="bar" style="width:${p.pct}%"></div></div>`),
+  ].join('');
+  const rejects = S.rejects[POOL_ID] || [];
+  $('[data-pool-rejects]', el).innerHTML = rejects.length ? `<details class="plain"><summary class="small warning-text">${rejects.length} file không tải lên</summary>
+    <ul class="small">${rejects.map((r) => `<li>${esc(r.name)}: ${esc(r.reason)}</li>`).join('')}</ul></details>` : '';
+  const nonLabels = tray.filter(notLabel);
+  const box = $('[data-tray]', el);
+  box.innerHTML = tray.length || skipped.length ? `
+    ${tray.length ? `<div class="pool-tray" role="region" aria-labelledby="tray-title">
+      <div class="row spread"><h3 id="tray-title">Chưa xếp thiết bị <span class="badge warning">${tray.length}</span></h3>
+        ${nonLabels.length ? `<button type="button" class="ghost small" data-skip-nonlabels title="Ảnh toàn cảnh, giấy tờ, bao bì, tem vận chuyển… không đưa vào chứng thư">Bỏ qua ${nonLabels.length} ảnh không phải tem thiết bị</button>` : ''}</div>
+      <p class="small muted">Chọn thiết bị hoặc kéo ảnh vào đúng máy. Ảnh chưa xếp sẽ không được xuất.</p>
+      <ul class="pool-tray-list">${tray.map(trayItem).join('')}</ul></div>` : ''}
+    ${skipped.length ? `<details class="plain"><summary class="small">${skipped.length} ảnh đã bỏ qua (không thuộc thiết bị nào)</summary>
+      <div class="row"><button type="button" class="ghost small" data-unskip>Trả lại cho AI tự xếp</button></div>
+      <div class="thumbs mini">${skipped.map((i) => `<div class="thumb"><button type="button" class="thumb-open" data-img="${i.id}" aria-label="${esc(i.filename || 'Ảnh')}"><img loading="lazy" alt="" src="/files/${i.id}/thumb"></button></div>`).join('')}</div></details>` : ''}` : '';
+  $$('[data-img]', el).forEach((t) => t.addEventListener('click', () => imageDialog(S.images.find((i) => i.id === t.dataset.img))));
+  $$('[data-accept]', el).forEach((b) => b.addEventListener('click', () => assignPool([b.dataset.accept], b.dataset.to)));
+  $$('[data-move]', el).forEach((s) => s.addEventListener('change', () => s.value && assignPool([s.dataset.move], s.value)));
+  $$('[data-pool-img]', el).forEach((li) => li.addEventListener('dragstart', (e) => {
+    e.dataTransfer.setData(POOL_DRAG, li.dataset.poolImg);
+    e.dataTransfer.effectAllowed = 'move';
+  }));
+  $('[data-skip-nonlabels]', el)?.addEventListener('click', () => assignPool(nonLabels.map((i) => i.id), '-'));
+  $('[data-unskip]', el)?.addEventListener('click', () => assignPool(skipped.map((i) => i.id), null));
+  $$('[data-up-retry]', el).forEach((b) => b.addEventListener('click', () => retryUpload(S.pending.filter((p) => p.tmp === b.dataset.upRetry))));
+  $$('[data-up-drop]', el).forEach((b) => b.addEventListener('click', () => dropFailed(S.pending.filter((p) => p.tmp === b.dataset.upDrop))));
+}
+
+function poolDialogRow(img) {
+  if (!img.pool) return '';
+  const current = img.pool.skip ? '-' : img.pool.src === 'user' ? img.group_id : '';
+  return `<div class="pool-dlg row">
+      <label class="field grow"><span>Thuộc thiết bị (ảnh chung của chứng thư)</span>
+        <select data-pool-move>
+          <option value="" ${current === '' ? 'selected' : ''}>AI tự xếp${img.group_id && img.pool.src !== 'user' ? ` (đang: ${esc(groupNo(img.group_id))})` : !img.group_id && !img.pool.skip ? ' (đang chưa xếp)' : ''}</option>
+          ${S.cert.data.groups.map((g) => `<option value="${esc(g.id)}" ${current === g.id ? 'selected' : ''}>${esc(groupTitle(g.id))}</option>`).join('')}
+          <option value="-" ${current === '-' ? 'selected' : ''}>Không thuộc thiết bị nào</option>
+        </select></label>
+      ${poolNote(img) ? `<div class="small seq-note">${esc(poolNote(img))}</div>` : ''}
+    </div>`;
+}
+
+function bindPoolDialog(body, img) {
+  $('[data-pool-move]', body)?.addEventListener('change', async (e) => {
+    closeDialog();
+    await assignPool([img.id], e.target.value === '' ? null : e.target.value);
+  });
+}
+
+const isImage = (f) => /^image\//.test(f.type) || /\.(heic|heif|jpe?g|png|webp)$/i.test(f.name);
+const isHeic = (f) => /\.(heic|heif)$/i.test(f.name) || /hei[cf]/i.test(f.type);
+
+function noteRejects(groupId, files, reason) {
+  if (!files.length) return;
+  (S.rejects[groupId] ||= []).push(...files.map((f) => ({ name: f.name || f, reason })));
+}
+
+const THUMB_LIMIT = 60;
+const paintQueued = new Set();
+
+function paintUnit(groupId, unit) {
+  const key = `${groupId}|${unit}`;
+  if (paintQueued.has(key)) return;
+  paintQueued.add(key);
+  requestAnimationFrame(() => {
+    paintQueued.delete(key);
+    paintUnitNow(groupId, unit);
+  });
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
