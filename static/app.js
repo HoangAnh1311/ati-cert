@@ -2045,6 +2045,354 @@ async function retryImages(imgs, limit = 6) {
 
 const retrySummary = (r) => [r.sent ? `Đã gửi ${r.sent} ảnh cho AI đọc lại` : '', r.skipped ? `${r.skipped} ảnh giữ kết quả cũ (server không còn ảnh lớn)` : '', r.failed ? `${r.failed} ảnh gửi lỗi` : ''].filter(Boolean).join(' · ');
 
+// ---------------- step 2: groups & uploads ----------------
+
+function renderGroups() {
+  const d = S.cert.data;
+  $('#step').innerHTML = `
+    ${poolCard()}
+    <div id="groups"></div>
+    <button type="button" class="ghost" id="add-group">+ Thêm thiết bị (model máy chính khác)</button>
+    <div class="actionbar">
+      <a class="btn ghost back" href="#/cert/${S.cert.id}/1">←<span class="back-lbl"> Thông tin chung</span></a>
+      <a class="btn" href="#/cert/${S.cert.id}/3">Tiếp tục: sắp xếp tem →</a>
+    </div>`;
+  $('#groups').innerHTML = d.groups.map((g, i) => groupCard(g, i)).join('') || '<div class="card muted">Chưa có thiết bị nào. Import file yêu cầu ở bước 1 hoặc bấm “Thêm thiết bị”.</div>';
+  $('#add-group').addEventListener('click', () => {
+    const g = { id: uid('g'), model_key: '', item: null, units: 1, overrides: {}, cells: {}, tray: [] };
+    d.groups.push(g);
+    save();
+    renderGroups();
+  });
+  d.groups.forEach(bindGroup);
+  bindPool();
+}
+
+function configTable(g) {
+  const item = g.item;
+  const unitName = item.don_vi || 'máy';
+  const withTem = item.phu_kien.filter((a) => a.co_tem).length;
+  const open = S.configOpen?.[g.id];
+  return `
+    <details class="config" data-config ${open ? 'open' : ''}>
+      <summary><b>${item.phu_kien.length} thiết bị đi kèm, ${withTem} có tem</b> <span class="muted">· ${esc([item.model, item.hang_sx, item.nuoc_sx].filter(Boolean).join(' · '))}</span> <span class="link">Sửa</span></summary>
+      <p class="small muted">Số lượng mỗi mục × ${g.units} ${esc(unitName)}.</p>
+      ${item.phu_kien.length ? pickBar({ all: false }) : ''}
+      <div class="table-scroll"><table class="list small">
+        <thead><tr><th scope="col" class="pick-col">${pickAll('Chọn tất cả thiết bị đi kèm')}</th><th scope="col">Thiết bị</th><th scope="col">Model / Hãng / Nước (theo yêu cầu)</th><th scope="col" style="width:110px">SL / 1 ${esc(unitName)}</th><th scope="col">Tổng</th><th scope="col"><label class="th-check"><input type="checkbox" data-tem-all aria-label="Có tem: tất cả thiết bị đi kèm"> Có tem</label></th><th scope="col"><span class="sr-only">Xoá</span></th></tr></thead>
+        <tbody>
+          <tr><td></td><td><b>Máy chính</b></td><td>${esc([item.model, item.hang_sx, item.nuoc_sx, codesText(item)].filter(Boolean).join(' / '))}${snNote(item, g)}</td><td>1</td><td><b>${pad2(g.units)} ${esc(unitName)}</b></td><td>✓</td><td></td></tr>
+          ${item.phu_kien.map((a, idx) => `
+            <tr>
+              <td class="pick-col">${pickBox(`acc:${g.id}`, a.key, `Chọn ${accName(a) || 'mục phụ'}`)}</td>
+              <td>${esc(a.ten)}${a.ghi_chu ? ` <span class="muted">(${esc(a.ghi_chu)})</span>` : ''}${a.cong_thuc ? `<div class="muted">${esc(a.cong_thuc)}</div>` : ''}</td>
+              <td class="muted">${esc([a.model, a.hang, a.nuoc, codesText(a)].filter(Boolean).join(' / '))}${snNote(a, g)}</td>
+              <td><input type="number" class="compact" min="0" step="any" value="${esc(a.sl_moi_may)}" data-sl="${idx}" aria-label="Số lượng ${esc(accName(a))} trên 1 ${esc(unitName)}"></td>
+              <td data-total="${idx}">${accTotalHtml(g, a)}</td>
+              <td><input type="checkbox" data-tem="${idx}" ${a.co_tem ? 'checked' : ''} aria-label="${esc(accName(a))} có tem">${aiTem(a)}</td>
+              <td><button type="button" class="icon-btn" data-del-acc="${esc(a.key)}" title="Xoá dòng này khỏi chứng thư" aria-label="Xoá ${esc(accName(a))}">🗑</button></td>
+            </tr>`).join('')}
+        </tbody>
+      </table></div>
+      <div class="row">
+        <button type="button" class="ghost small" data-act="save-catalog">Lưu cấu hình này vào danh mục sản phẩm</button>
+        <span class="muted small">Lần sau gặp model này sẽ dùng lại gợi ý nhận diện tem.</span>
+      </div>
+    </details>`;
+}
+
+function groupCard(g, i) {
+  const catalogItem = S.catalog.find((c) => c.key === g.model_key);
+  const stale = !g.source && g.item && catalogItem && JSON.stringify(catalogItem) !== JSON.stringify(g.item);
+  return `
+    <section class="card" data-group="${g.id}">
+      <div class="card-head">
+        <div>
+          <h2>Thiết bị ${pad2(i + 1)}${g.item ? ` · ${esc(g.item.ten_hang)}` : ''}</h2>
+          ${g.source ? `<div class="small muted">📄 ${esc(g.source.file)}${g.source.stt ? ` · STT ${esc(g.source.stt)}` : ''}</div>` : ''}
+        </div>
+        <div class="menu">
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho thiết bị ${pad2(i + 1)}">⋯</button>
+          <div class="menu-pop" role="menu" hidden><button type="button" role="menuitem" class="danger-text" data-act="del-group">Xoá thiết bị này…</button></div>
+        </div>
+      </div>
+      ${noticeList(g.source?.warnings)}
+      ${!g.model_key ? '<p class="muted small">Chưa chọn model. Tải ảnh để nhận diện.</p>' : ''}
+      <div class="unit bulk" data-unit="-1">
+        <div class="row spread"><h3>Ảnh tem của thiết bị này</h3><span class="muted small" data-count aria-live="polite"></span></div>
+        ${dropZone('', '📷 Kéo thả toàn bộ ảnh (hoặc cả thư mục) vào đây', `hoặc bấm để chọn / chụp · không cần phân loại, AI tự xếp SN vào Máy 1…${g.units}`, 'image/*,.heic,.heif', true, 'data-act="files"')}
+        <div data-thumb-tools></div>
+        <div class="thumbs" data-thumbs></div>
+      </div>
+      <div class="row config-row">
+        <label class="field grow"><span>Model máy chính</span>
+          <select data-act="model">
+            <option value="">— Chọn model —</option>
+            ${g.item && !catalogItem ? `<option value="${esc(g.model_key)}" selected>${esc(g.item.model || g.model_key)} · ${esc(g.item.ten_hang)} (từ file yêu cầu)</option>` : ''}
+            ${S.catalog.map((c) => `<option value="${esc(c.key)}" ${c.key === g.model_key ? 'selected' : ''}>${esc(c.key)} · ${esc(c.ten_hang)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field units-field"><span>Số máy</span>
+          <input type="number" min="1" max="${MAX_UNITS}" value="${g.units}" data-act="units">
+        </label>
+      </div>
+      ${stale ? `<div class="notice small">Danh mục sản phẩm đã thay đổi. <button type="button" class="small ghost" data-act="refresh-item">Cập nhật theo danh mục mới</button></div>` : ''}
+      ${g.item ? configTable(g) : ''}
+      ${splitMode(g) ? `
+        <div class="row spread split-head">
+          <h3>Ảnh đã chia theo từng máy</h3>
+          <button type="button" class="ghost small" data-act="split-off">Ẩn chế độ chia theo máy</button>
+        </div>
+        <div data-act="folder">${dropZone('', '📁 Kéo thả thư mục có các thư mục con Máy 1, Máy 2…', 'mỗi thư mục con = một máy · hoặc bấm để chọn', '', true, 'data-folder')}</div>
+        <div class="units">
+          ${Array.from({ length: g.units }, (_, u) => `
+            <div class="unit" data-unit="${u}">
+              <div class="row spread"><b>Máy ${u + 1}</b><span class="muted small" data-count></span></div>
+              ${dropZone('', `Ảnh của riêng máy ${u + 1}`, 'kéo thả hoặc bấm để chọn', 'image/*,.heic,.heif', true, 'data-act="files"')}
+              <div data-thumb-tools></div>
+              <div class="thumbs" data-thumbs></div>
+            </div>`).join('')}
+        </div>`
+        : `<div class="split-head"><button type="button" class="link-btn" data-act="split-on">Ảnh đã chia sẵn theo từng máy?</button>
+            <span class="muted small">Dùng khi muốn tự ghép đúng thiết bị đi kèm với máy chính.</span></div>`}
+    </section>`;
+}
+
+const unitLabel = (unit) => (unit >= 0 ? `Máy ${unit + 1}` : 'Ảnh chung');
+
+function splitMode(g) {
+  return g.splitUnits || S.images.some((i) => i.group_id === g.id && i.unit >= 0) || S.pending.some((p) => p.groupId === g.id && p.unit >= 0);
+}
+
+async function deleteGroup(g) {
+  const d = S.cert.data;
+  const imgs = S.images.filter((i) => i.group_id === g.id && !i.pool);
+  const name = g.item ? `${g.item.ten_hang || ''}${g.item.model ? ` (${g.item.model})` : ''}` : 'này';
+  if (!await ask(`Xoá thiết bị ${name}?`, `<p>Dòng máy chính và toàn bộ thiết bị đi kèm sẽ bị xoá khỏi chứng thư${imgs.length ? `, cùng <b>${imgs.length} ảnh</b> đã tải lên` : ''}. Không hoàn tác được.</p>`, { ok: 'Xoá thiết bị', danger: true })) return false;
+  dropQueued((p) => p.groupId === g.id);
+  UP.origQueue = UP.origQueue.filter((j) => !imgs.some((i) => i.id === j.id));
+  resetGroupChips(g);
+  d.groups = d.groups.filter((x) => x.id !== g.id);
+  S.images = S.images.filter((i) => i.group_id !== g.id || i.pool);
+  await Promise.all([saveNow(), deleteImagesBulk(imgs)]);
+  return true;
+}
+
+async function deleteImagesBulk(imgs) {
+  if (!imgs.length) return;
+  try {
+    await api(`/api/certs/${S.cert.id}/images/delete`, { method: 'POST', json: { ids: imgs.map((i) => i.id) } });
+  } catch (e) {
+    toast(`Xoá ảnh trên server thất bại: ${e.message}`, true);
+  }
+}
+
+async function withBusy(button, label, fn) {
+  const text = button.textContent;
+  button.disabled = true;
+  button.textContent = label;
+  try {
+    return await fn();
+  } finally {
+    if (button.isConnected) {
+      button.disabled = false;
+      button.textContent = text;
+    }
+  }
+}
+
+async function deleteAccessory(g, key) {
+  const acc = g.item.phu_kien.find((a) => a.key === key);
+  if (!acc) return false;
+  const chips = (g.cells[key] || []).flat().filter((id) => S.cert.data.chips[id]);
+  const label = accName(acc);
+  if (!await ask(`Xoá dòng “${label}” khỏi chứng thư?`, chips.length ? `<p>${chips.length} tem của dòng này sẽ chuyển xuống “Tem chưa xếp”.</p>` : '', { ok: 'Xoá dòng', danger: true })) return false;
+  g.item.phu_kien = g.item.phu_kien.filter((a) => a !== acc);
+  delete g.overrides?.[key];
+  ensureCells(g);
+  save();
+  return true;
+}
+
+function accTotalHtml(g, a) {
+  return `<b>${esc(String(g.units * (Number(a.sl_moi_may) || 0)))} ${esc(a.don_vi)}</b> <span class="muted">= ${g.units} × ${esc(a.sl_moi_may)}</span>`;
+}
+
+function bindGroup(g) {
+  const card = $(`[data-group="${g.id}"]`);
+  if (!card) return;
+  const d = S.cert.data;
+  bindMenus(card);
+  $('[data-config]', card)?.addEventListener('toggle', (e) => { (S.configOpen ||= {})[g.id] = e.target.open; });
+  $('[data-act="del-group"]', card).addEventListener('click', async (e) => {
+    if (await withBusy(e.currentTarget, 'Đang xoá…', () => deleteGroup(g))) renderGroups();
+  });
+  $$('[data-del-acc]', card).forEach((b) => b.addEventListener('click', async () => {
+    if (await deleteAccessory(g, b.dataset.delAcc)) renderGroups();
+  }));
+  $$('[data-sl]', card).forEach((input) => input.addEventListener('change', () => {
+    const acc = g.item.phu_kien[Number(input.dataset.sl)];
+    acc.sl_moi_may = Number(input.value) || 0;
+    save();
+    const cell = $(`[data-total="${input.dataset.sl}"]`, card);
+    if (cell) cell.innerHTML = accTotalHtml(g, acc);
+  }));
+  $$('[data-tem]', card).forEach((input) => input.addEventListener('change', () => {
+    const acc = g.item.phu_kien[Number(input.dataset.tem)];
+    acc.co_tem = input.checked;
+    acc.tem_src = 'user';
+    if (acc.co_tem) acc.truong ||= ['model', 'sn', 'year', 'maker', 'country'];
+    ensureCells(g);
+    save();
+    renderGroups();
+  }));
+  pickConfig(g, card);
+  $('[data-act="save-catalog"]', card)?.addEventListener('click', async () => {
+    const entry = { ...clone(g.item), key: g.item.model || g.model_key };
+    const exists = S.catalog.some((c) => c.key === entry.key);
+    if (exists && !await ask(`Ghi đè model ${entry.key}?`, '<p>Model này đã có trong danh mục sản phẩm. Thay bằng cấu hình đang xem?</p>', { ok: 'Ghi đè' })) return;
+    const next = exists ? S.catalog.map((c) => (c.key === entry.key ? entry : c)) : [...S.catalog, entry];
+    S.catalog = await api('/api/catalog', { method: 'PUT', json: next });
+    S.catEdit = null;
+    g.model_key = entry.key;
+    save();
+    toast(`Đã lưu ${entry.key} vào danh mục sản phẩm`);
+  });
+  $('[data-act="model"]', card).addEventListener('change', async (e) => {
+    const imgs = S.images.filter((i) => i.group_id === g.id);
+    const warn = g.source
+      ? '<p>Chọn model từ danh mục sản phẩm sẽ thay cấu hình lấy từ file yêu cầu.</p>'
+      : '<p>AI sẽ đọc lại toàn bộ ảnh của thiết bị này và xếp tem lại từ đầu.</p>';
+    const value = e.target.value;
+    if ((imgs.length || g.source) && !await ask('Đổi model máy chính?', warn, { ok: 'Đổi model' })) {
+      e.target.value = g.model_key;
+      return;
+    }
+    delete g.source;
+    g.model_key = value;
+    g.item = g.model_key ? clone(S.catalog.find((c) => c.key === g.model_key)) : null;
+    g.overrides = {};
+    resetGroupChips(g);
+    await saveNow();
+    if (imgs.length) {
+      toast(retrySummary(await retryImages(imgs)));
+      startPolling();
+    }
+    renderGroups();
+  });
+  $('[data-act="refresh-item"]', card)?.addEventListener('click', async () => {
+    g.item = clone(S.catalog.find((c) => c.key === g.model_key));
+    ensureCells(g);
+    await saveNow();
+    renderGroups();
+  });
+  $('[data-act="units"]', card).addEventListener('change', (e) => {
+    const n = Math.max(1, Math.min(MAX_UNITS, Math.trunc(Number(e.target.value)) || 1));
+    const used = Math.max(0, ...S.images.filter((i) => i.group_id === g.id).map((i) => i.unit + 1), ...S.pending.filter((p) => p.groupId === g.id).map((p) => p.unit + 1));
+    if (n < used) {
+      toast(`Máy ${used} đang có ảnh, xoá ảnh trước khi giảm số máy.`, true);
+      e.target.value = g.units;
+      return;
+    }
+    g.units = n;
+    ensureCells(g);
+    save();
+    renderGroups();
+  });
+
+  const folder = $('[data-act="folder"] .drop', card);
+  if (folder) {
+    $('input', folder).setAttribute('webkitdirectory', '');
+    bindDrop(folder, async (dt) => handleFolder(g, await filesFromDataTransfer(dt)), (input) => {
+      handleFolder(g, [...input.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f })));
+    });
+  }
+  $('[data-act="split-on"]', card)?.addEventListener('click', () => { g.splitUnits = true; save(); renderGroups(); });
+  $('[data-act="split-off"]', card)?.addEventListener('click', () => {
+    if (S.images.some((i) => i.group_id === g.id && i.unit >= 0)) return toast('Đã có ảnh chia theo máy, xoá các ảnh đó trước khi ẩn.', true);
+    g.splitUnits = false;
+    save();
+    renderGroups();
+  });
+
+  $$('.unit', card).forEach((el) => {
+    const unit = Number(el.dataset.unit);
+    bindDrop($('[data-act="files"]', el), async (dt) => {
+      const files = await filesFromDataTransfer(dt);
+      addFiles(g, unit, files.map((x) => x.file));
+    }, (input) => addFiles(g, unit, [...input.files]));
+    paintUnit(g.id, unit);
+  });
+}
+
+function bindDrop(zone, onDrop, onPick) {
+  const input = $('input', zone);
+  const extra = zone.nextElementSibling?.classList.contains('drop-extra') ? zone.nextElementSibling : null;
+  const dir = extra && $('input[data-dir]', extra);
+  zone.addEventListener('click', (e) => { if (e.target !== input) input.click(); });
+  $('[data-pick-folder]', extra || document.createElement('i'))?.addEventListener('click', () => dir.click());
+  dir?.addEventListener('change', () => {
+    const files = [...dir.files].filter((f) => f.type.startsWith('image/') || IMAGE_FILE.test(f.name));
+    dir.value = '';
+    if (!files.length) return toast('Thư mục này không có ảnh.', true);
+    onPick({ files });
+  });
+  zone.addEventListener('keydown', (e) => {
+    if (e.target === zone && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); input.click(); }
+  });
+  input.addEventListener('change', () => { onPick(input); input.value = ''; });
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    zone.classList.remove('over');
+    onDrop(e.dataTransfer);
+  });
+}
+
+async function filesFromDataTransfer(dt) {
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (!entries.length) return [...dt.files].map((f) => ({ path: f.name, file: f }));
+  const out = [];
+  const walk = async (entry, path) => {
+    if (entry.isFile) {
+      const file = await new Promise((res, rej) => entry.file(res, rej));
+      out.push({ path: path + file.name, file });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        for (const child of batch) await walk(child, `${path}${entry.name}/`);
+      } while (batch.length);
+    }
+  };
+  for (const entry of entries) await walk(entry, '');
+  return out;
+}
+
+function handleFolder(g, items) {
+  noteRejects(g.id, items.map((x) => x.file).filter((f) => !isImage(f) && !/^\./.test(f.name)), 'Không phải file ảnh');
+  items = items.filter((x) => isImage(x.file));
+  if (!items.length) return toast('Không tìm thấy ảnh trong thư mục', true);
+  const byDir = new Map();
+  for (const it of items) {
+    const seg = it.path.split('/').filter(Boolean);
+    const dir = seg.length >= 3 ? seg[1] : seg.length === 2 ? seg[0] : '';
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    byDir.get(dir).push(it.file);
+  }
+  const dirs = [...byDir.keys()].sort(naturalSort);
+  if (dirs.length > g.units) {
+    g.units = Math.min(MAX_UNITS, dirs.length);
+    ensureCells(g);
+    save();
+    renderGroups();
+  }
+  dirs.forEach((dir, i) => addFiles(g, Math.min(i, g.units - 1), byDir.get(dir)));
+  toast(`Đã nhận ${items.length} ảnh từ ${dirs.length} thư mục`);
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
