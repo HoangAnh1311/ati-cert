@@ -1937,6 +1937,114 @@ function resetGroupChips(g) {
 const TEM_FIELDS = ['model', 'sn', 'year', 'maker', 'country'];
 const accName = (a) => (a.ten || '').replace(/^\s*[-–+]\s*/, '');
 
+function temSuggestions(g) {
+  return (g.item?.phu_kien || []).filter((a) => !a.co_tem && !a.temNo && !MAIN_BODY_RE.test(accName(a)))
+    .map((acc) => ({ acc, imgs: S.images.filter((i) => i.group_id === g.id && i.status === 'done' && kindOf(i) === acc.key) }))
+    .filter((s) => s.imgs.length);
+}
+
+function answerTem(g, key, yes) {
+  const d = S.cert.data;
+  const acc = g.item.phu_kien.find((a) => a.key === key);
+  if (!acc) return;
+  const snap = snapshotCert();
+  const waiting = g.tray.filter((id) => d.chips[id]?.kind === key);
+  if (yes) {
+    acc.co_tem = true;
+    acc.tem_src = 'user';
+    acc.truong ||= [...TEM_FIELDS];
+    ensureCells(g);
+    for (const id of waiting) {
+      const col = d.chips[id]?.wrongModel ? -1 : pickColumn(g, key, -1);
+      if (col < 0) continue;
+      g.tray = g.tray.filter((x) => x !== id);
+      g.cells[key][col].push(id);
+    }
+  } else {
+    acc.temNo = true;
+    for (const id of waiting) quickDeleteChip(g, id, true);
+  }
+  save();
+  renderReview();
+  undoable(yes ? `Đã thêm dòng SN cho “${accName(acc)}”` : `Không ghi SN cho “${accName(acc)}”`, snap);
+}
+
+const candNum = (img) => (img.ai?.sn || img.ai?.sn_list?.[0] || droppedSn(img) || ((img.ai?.check || '').match(/Bỏ SN (\S+?):/) || [])[1] || '').replace(/\s+/g, '');
+
+// skipped photos the AI tied to this row (same kind or same model), grouped by the number read on them
+function rowCandidates(g, key) {
+  const d = S.cert.data;
+  const used = groupChipIds(g).filter((id) => chipRow(g, id)).map((id) => normSn(d.chips[id]?.sn)).filter(Boolean);
+  const want = expectedModel(g, key);
+  const byNum = new Map();
+  for (const img of S.images) {
+    if (img.group_id !== g.id || img.status !== 'done' || d.placed[img.id] !== 'skip') continue;
+    const ai = img.ai || {};
+    const sameModel = want && normSn(want).length >= 4 && normSn(ai.model).length >= 4 && modelLike(ai.model, want);
+    if (ai.kind !== key && !sameModel) continue;
+    const num = candNum(img);
+    const k = normSn(num);
+    if (k && used.some((u) => u.startsWith(k) || k.startsWith(u))) continue;
+    const c = byNum.get(k) || { num, imgs: [], user: false };
+    c.imgs.push(img);
+    if (d.userSkip?.[img.id]) c.user = true;
+    byNum.set(k, c);
+  }
+  // "CN-…-AJ2W" and "CN-…-AJ2W-A02" are one label read twice: keep the shorter number
+  const keys = [...byNum.keys()].filter(Boolean).sort((a, b) => a.length - b.length);
+  for (const k of keys) {
+    const base = keys.find((x) => x !== k && x.length >= 6 && k.startsWith(x) && byNum.has(x));
+    if (!base || !byNum.has(k)) continue;
+    const into = byNum.get(base);
+    into.imgs.push(...byNum.get(k).imgs);
+    into.user &&= byNum.get(k).user;
+    byNum.delete(k);
+  }
+  return [...byNum.values()].sort((a, b) => (!!b.num - !!a.num) || (a.user - b.user) || b.imgs.length - a.imgs.length);
+}
+
+function useCandidate(g, key, cand, sn = cand.num, unit = null) {
+  const d = S.cert.data;
+  const snap = snapshotCert();
+  const ai = cand.imgs[0].ai || {};
+  const chip = {
+    id: uid('c'), sn: sn.replace(/\s+/g, ''), model: ai.model || '', year: ai.year || '', maker: ai.maker || '', country: ai.country || '',
+    ref: ai.ref || '', lot: ai.lot || '', product: ai.product || '', images: cand.imgs.map((i) => i.id), conf: 1, src: 'manual', kind: key, userConfirmed: true, modelChecked: true,
+  };
+  d.chips[chip.id] = chip;
+  for (const img of cand.imgs) {
+    d.placed[img.id] = chip.id;
+    (d.placedAt ||= {})[img.id] = img.attempt || 0;
+    delete d.userSkip?.[img.id];
+  }
+  let col = unit ?? pickColumn(g, key, -1);
+  if (col < 0) col = 0;
+  g.cells[key][col].push(chip.id);
+  save();
+  renderReview();
+  const row = labeledRows(g).find((r) => r.key === key);
+  undoable(`Đã dùng ${chip.sn} làm SN · ${row?.ten || ''} · Máy ${col + 1}`, snap);
+  return chip;
+}
+
+async function retryImages(imgs, limit = 6) {
+  const out = { sent: 0, skipped: 0, failed: 0 };
+  await mapLimit(imgs, limit, async (img) => {
+    try {
+      const res = await api(`/api/images/${img.id}/retry`, { method: 'POST' });
+      if (res.skipped) { out.skipped++; return; }
+      delete res.skipped;
+      Object.assign(img, res);
+      out.sent++;
+    } catch (_) {
+      out.failed++;
+    }
+  });
+  return out;
+}
+
+const retrySummary = (r) => [r.sent ? `Đã gửi ${r.sent} ảnh cho AI đọc lại` : '', r.skipped ? `${r.skipped} ảnh giữ kết quả cũ (server không còn ảnh lớn)` : '', r.failed ? `${r.failed} ảnh gửi lỗi` : ''].filter(Boolean).join(' · ');
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
