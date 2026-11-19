@@ -2732,6 +2732,125 @@ function imageDialog(img) {
   bindPoolDialog(body, img);
 }
 
+// ---------------- upload manager ----------------
+
+const UP = { queue: [], active: 0, total: 0, done: 0, bytes: 0, started: 0, failed: [], origQueue: [], origActive: 0, origTotal: 0, origDone: 0, offline: !navigator.onLine, waiting: 0 };
+const MAX_UPLOAD_TRIES = 8;
+
+window.addEventListener('beforeunload', (e) => {
+  if (S.pending.some((p) => !p.failed) || UP.active) { e.preventDefault(); e.returnValue = ''; }
+});
+window.addEventListener('offline', () => { UP.offline = true; updateBar(); announce('Mất mạng – tạm dừng tải ảnh'); });
+window.addEventListener('online', () => {
+  UP.offline = false;
+  announce('Có mạng lại – tiếp tục tải ảnh');
+  for (const p of UP.queue) p.stage = 'Chờ tải';
+  pump();
+  updateBar();
+});
+
+const HASH_CHUNK = 40;
+
+async function addFiles(g, unit, files) {
+  files = [...files];
+  noteRejects(g.id, files.filter((f) => !isImage(f)), 'Không phải file ảnh');
+  files = files.filter(isImage);
+  if (!files.length) return toast('Không có file ảnh nào (hỗ trợ JPG, PNG, HEIC, WEBP)', true);
+  const heic = files.filter(isHeic);
+  if (heic.length && !S.heic) {
+    const skip = await ask(`Máy chủ chưa đọc được ${heic.length} ảnh HEIC`, '<p>Ảnh HEIC (iPhone) sẽ bị từ chối. Hãy chuyển sang JPEG, hoặc trên iPhone chọn Cài đặt → Camera → Định dạng → “Tương thích nhất”.</p>', { ok: `Bỏ ${heic.length} ảnh HEIC, tải phần còn lại`, cancel: 'Vẫn thử tải hết' });
+    if (skip) {
+      noteRejects(g.id, heic, 'Ảnh HEIC – máy chủ chưa hỗ trợ');
+      files = files.filter((f) => !isHeic(f));
+      if (!files.length) { paintUnit(g.id, unit); return; }
+    }
+  }
+  const certId = S.cert.id;
+  const batch = files.map((file) => ({ tmp: uid('t'), certId, groupId: g.id, unit, file, stage: 'Chờ kiểm tra trùng', pct: 0 }));
+  S.pending.push(...batch);
+  UP.total += batch.length;
+  UP.started ||= Date.now();
+  paintUnit(g.id, unit);
+  updateBar();
+  const seen = new Set();
+  let skipped = 0;
+  for (let i = 0; i < batch.length; i += HASH_CHUNK) {
+    const chunk = batch.slice(i, i + HASH_CHUNK);
+    await mapLimit(chunk, 4, async (p) => { p.sha = await fileHash(p.file); });
+    const dup = await api(`/api/certs/${certId}/images/check`, { method: 'POST', json: { hashes: [...new Set(chunk.map((p) => p.sha))] } }).catch(() => ({}));
+    const drop = [];
+    for (const p of chunk) {
+      if (dup[p.sha] || seen.has(p.sha)) drop.push(p);
+      else {
+        seen.add(p.sha);
+        p.stage = 'Chờ tải';
+        UP.queue.push(p);
+      }
+    }
+    if (drop.length) {
+      S.pending = S.pending.filter((p) => !drop.includes(p));
+      UP.total -= drop.length;
+      skipped += drop.length;
+    }
+    pump();
+    if (S.cert?.id === certId) paintUnit(g.id, unit);
+    updateBar();
+  }
+  if (skipped) toast(`Bỏ qua ${skipped} ảnh đã upload trước đó hoặc chọn trùng (file y hệt)`);
+}
+
+async function mapLimit(items, limit, fn) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await fn(items[next++]);
+  }));
+}
+
+function dropQueued(pred) {
+  const dropped = UP.queue.filter(pred);
+  if (!dropped.length) return;
+  UP.queue = UP.queue.filter((p) => !pred(p));
+  S.pending = S.pending.filter((p) => !dropped.includes(p));
+  UP.total -= dropped.length;
+  updateBar();
+}
+
+function pump() {
+  if (UP.offline) return;
+  while (UP.active < UPLOAD_CONCURRENCY && UP.queue.length) {
+    UP.active++;
+    uploadOne(UP.queue.shift());
+  }
+}
+
+function retryUpload(ps) {
+  for (const p of ps) {
+    if (!p.failed) continue;
+    Object.assign(p, { failed: false, tries: 0, error: '', stage: 'Chờ tải', pct: 0 });
+    UP.failed = UP.failed.filter((x) => x !== p);
+    UP.queue.push(p);
+    UP.started ||= Date.now();
+    paintUnit(p.groupId, p.unit);
+  }
+  UP.toldFailed = false;
+  pump();
+  updateBar();
+}
+
+function dropFailed(ps) {
+  S.pending = S.pending.filter((p) => !ps.includes(p));
+  UP.failed = UP.failed.filter((p) => !ps.includes(p));
+  for (const p of ps) paintUnit(p.groupId, p.unit);
+  updateBar();
+}
+
+function paintPending(p) {
+  const el = $(`[data-tmp="${p.tmp}"]`);
+  if (!el) return;
+  $('.badge', el).textContent = p.stage;
+  $('.bar', el).style.width = `${p.pct}%`;
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
