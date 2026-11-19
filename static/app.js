@@ -1737,6 +1737,206 @@ function mergeChip(g, fromId, intoId) {
   removeChip(g, fromId);
 }
 
+function syncChips() {
+  const d = S.cert.data;
+  let changed = false;
+  d.placedAt ||= {};
+  d.userSkip ||= {};
+  for (const img of S.images) {
+    if (img.status !== 'done') continue;
+    if (d.placed[img.id]) {
+      const was = String(d.placedAt[img.id] ?? 0);
+      if (was === placeSig(img)) continue;
+      const [attempt, oldKind, oldFuse = ''] = was.includes('|') ? was.split('|') : [was, null];
+      const chip = d.chips[d.placed[img.id]];
+      const refused = oldFuse !== fuseSig(img) && chip && !touched(chip) && normSn(chip.sn) === normSn(chip.ai0?.sn);
+      if (Number(attempt) === (img.attempt || 0) && !refused) {
+        const kind = seqOf(img)?.kind || '';
+        const same = oldKind === null ? !kind || kind === img.ai?.kind : kind === oldKind;
+        const g0 = d.groups.find((x) => x.id === img.group_id);
+        if (!same && kind && g0?.item && !touched(chip) && chipRow(g0, chip.id) !== kind) reseat(g0, chip, kind, seqOf(img));
+        d.placedAt[img.id] = placeSig(img);
+        changed = true;
+        continue;
+      }
+      forgetImage(img.id, refused && Number(attempt) === (img.attempt || 0));
+      delete d.userSkip[img.id];
+      changed = true;
+    }
+    const g = d.groups.find((x) => x.id === img.group_id);
+    if (!g || !g.item) continue;
+    ensureCells(g);
+    const ai = { ...(img.ai || {}), kind: kindOf(img) };
+    d.placedAt[img.id] = placeSig(img);
+    if (ai.kind === 'none' || !ai.sn) {
+      d.placed[img.id] = 'skip';
+      changed = true;
+      continue;
+    }
+    const rowKeys = labeledRows(g).map((r) => r.key);
+    const fu = fuseOf(img);
+    const sns = fu?.sn || (ai.sn_list?.length ? ai.sn_list : [ai.sn]);
+    let firstChip = null;
+    sns.forEach((sn, i) => {
+      const unit = i === 0 ? img.unit : -1;
+      const flag = fu?.flag?.[i] || '';
+      const groupChips = groupChipIds(g).map((id) => d.chips[id]).filter(Boolean);
+      const sameType = (c) => c.kind === ai.kind || chipRow(g, c.id) === ai.kind;
+      let chip = sn ? groupChips.find((c) => normSn(c.sn) === normSn(sn) && sameType(c)) : null;
+      const sameSn = !chip && sn ? groupChips.find((c) => normSn(c.sn) === normSn(sn)) : null;
+      if (sameSn) {
+        const row = chipRow(g, sameSn.id);
+        const known = (k) => k && rowKeys.includes(k);
+        if (!known(ai.kind) || (row && known(row))) {
+          chip = sameSn;
+        } else if (!row && !known(sameSn.kind)) {
+          chip = sameSn;
+          chip.kind = ai.kind;
+          delete chip.dupOf;
+          const want = wrongModel(g, chip, ai.kind);
+          const col = want ? -1 : pickColumn(g, ai.kind, unit);
+          if (col >= 0) {
+            g.tray = g.tray.filter((id) => id !== chip.id);
+            g.cells[ai.kind][col].push(chip.id);
+          }
+        }
+      }
+      if (chip) {
+        if (!chip.images.includes(img.id)) chip.images.push(img.id);
+        if (chip.src === 'ai' && !flag && (ai.confidence ?? 0) > (chip.conf ?? 0)) {
+          chip.conf = ai.confidence;
+          chip.images = [img.id, ...chip.images.filter((x) => x !== img.id)];
+        }
+        if (flag && chip.src === 'ai' && !touched(chip)) {
+          chip.conf = Math.min(chip.conf ?? 0, 0.55);
+          if (!(chip.check || '').includes(flag)) chip.check = [chip.check, flag].filter(Boolean).join('; ');
+        }
+        for (const f of ['model', 'year', 'maker', 'country', 'ref', 'lot']) chip[f] ||= ai[f] || '';
+      } else {
+        const suspect = groupChips.find((c) => c.sn && looseSn(c.sn) === looseSn(sn));
+        chip = {
+          id: uid('c'), sn: sn || '', model: ai.model || '', year: ai.year || '', maker: ai.maker || '', ref: ai.ref || '', lot: ai.lot || '',
+          product: ai.product || '', match: ai.match || '', matchReason: ai.match_reason || '', check: [ai.check, fu?.note, flag].filter(Boolean).join('; '),
+          country: ai.country || '', images: [img.id], conf: flag ? Math.min(ai.confidence ?? 0, 0.55) : ai.confidence ?? 0, src: 'ai', kind: ai.kind, modelChecked: true,
+          ai0: { sn: sn || '', kind: ai.kind, model: ai.model || '', ref: ai.ref || '', lot: ai.lot || '', year: ai.year || '' },
+          ...(suspect ? { dupOf: suspect.id } : {}),
+          ...(seqOf(img)?.src === 'seq' ? { seq: seqOf(img).note } : {}),
+        };
+        d.chips[chip.id] = chip;
+        const want = rowKeys.includes(ai.kind) ? wrongModel(g, chip, ai.kind) : '';
+        if (want) chip.wrongModel = want;
+        const col = !suspect && !want && rowKeys.includes(ai.kind) ? pickColumn(g, ai.kind, unit) : -1;
+        if (col >= 0) g.cells[ai.kind][col].push(chip.id);
+        else g.tray.push(chip.id);
+      }
+      firstChip ||= chip;
+    });
+    d.placed[img.id] = firstChip.id;
+    changed = true;
+  }
+  for (const g of d.groups) {
+    for (const id of groupChipIds(g)) {
+      const chip = d.chips[id];
+      if (!chip || chip.sn || chip.src !== 'ai' || chip.images.some((x) => S.images.find((i) => i.id === x)?.ai?.sn)) continue;
+      for (const x of chip.images) d.placed[x] = 'skip';
+      removeChip(g, id);
+      changed = true;
+    }
+  }
+  for (const img of S.images) {
+    if (d.placed[img.id] !== 'skip' || d.userSkip[img.id] || img.ai?.sn) continue;
+    const sn = fuseOf(img)?.attach || droppedSn(img);
+    const g = sn && d.groups.find((x) => x.id === img.group_id);
+    const chip = g?.item && groupChipIds(g).map((id) => d.chips[id]).find((c) => c?.sn && normSn(c.sn) === normSn(sn));
+    if (!chip) continue;
+    chip.images.push(img.id);
+    d.placed[img.id] = chip.id;
+    changed = true;
+  }
+  for (const g of d.groups) {
+    if (!g.item) continue;
+    for (const [key, cols] of Object.entries(g.cells || {})) for (const col of cols) {
+      for (const id of [...col]) {
+        const chip = d.chips[id];
+        if (!chip || chip.src !== 'ai' || chip.modelChecked) continue;
+        chip.modelChecked = true;
+        changed = true;
+        const want = wrongModel(g, chip, key);
+        if (!want) continue;
+        chip.wrongModel = want;
+        col.splice(col.indexOf(id), 1);
+        g.tray.push(id);
+      }
+    }
+  }
+  for (const g of d.groups) {
+    const facts = S.seq?.[g.id]?.facts;
+    if (!facts || !g.item) continue;
+    const next = JSON.stringify(facts);
+    if (JSON.stringify(g.facts || {}) !== next) { g.facts = JSON.parse(next); changed = true; }
+  }
+  if (changed) save();
+  return changed;
+}
+
+// The shooting-order pass moved an image to another row: move its (untouched AI) chip, keeping its id and history.
+function reseat(g, chip, kind, seq) {
+  ensureCells(g);
+  for (const cols of Object.values(g.cells)) for (const col of cols) { const i = col.indexOf(chip.id); if (i >= 0) col.splice(i, 1); }
+  g.tray = g.tray.filter((id) => id !== chip.id);
+  chip.kind = kind;
+  if (seq?.src === 'seq') chip.seq = seq.note; else delete chip.seq;
+  const known = labeledRows(g).some((r) => r.key === kind);
+  const want = known ? wrongModel(g, chip, kind) : '';
+  const col = known && !want && !chip.dupOf ? pickColumn(g, kind, -1) : -1;
+  if (col >= 0) g.cells[kind][col].push(chip.id);
+  else g.tray.push(chip.id);
+}
+
+function kindLabel(chip) {
+  const g = S.cert.data.groups.find((x) => groupChipIds(x).includes(chip.id));
+  return g && chip.kind && chip.kind !== 'other' ? kindName(g, chip.kind) : '';
+}
+
+const droppedSn = (img) => img.ai?.dropped_sn || ((img.ai?.check || '').match(/Bỏ SN (\S+): không có ký hiệu/) || [])[1] || '';
+
+function removeChip(g, chipId, quiet = false) {
+  for (const cols of Object.values(g.cells)) for (const col of cols) {
+    const i = col.indexOf(chipId);
+    if (i >= 0) col.splice(i, 1);
+  }
+  g.tray = g.tray.filter((id) => id !== chipId);
+  const chip = S.cert.data.chips[chipId];
+  if (chip?.ai0 && !quiet) (S.cert.data.ai_removed ||= []).push({ ...chip.ai0, group: g.id, at: Date.now() });
+  delete S.cert.data.chips[chipId];
+}
+
+// quiet: the image moves to its fused label's chip; an emptied AI chip is not a reviewer's deletion
+function forgetImage(imageId, quiet = false) {
+  const d = S.cert.data;
+  delete d.placed[imageId];
+  if (d.placedAt) delete d.placedAt[imageId];
+  for (const g of d.groups) {
+    for (const id of groupChipIds(g)) {
+      const chip = d.chips[id];
+      if (!chip) continue;
+      chip.images = chip.images.filter((x) => x !== imageId);
+      if (!chip.images.length && chip.src === 'ai') removeChip(g, id, quiet);
+    }
+  }
+}
+
+function resetGroupChips(g) {
+  for (const id of groupChipIds(g)) delete S.cert.data.chips[id];
+  g.cells = {};
+  g.tray = [];
+  for (const img of S.images.filter((i) => i.group_id === g.id)) delete S.cert.data.placed[img.id];
+  ensureCells(g);
+}
+
+const TEM_FIELDS = ['model', 'sn', 'year', 'maker', 'country'];
+const accName = (a) => (a.ten || '').replace(/^\s*[-–+]\s*/, '');
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
