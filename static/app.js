@@ -4683,6 +4683,244 @@ function cfgSelect(id, from) {
   if (from !== 'prev') near(row);
 }
 
+function cfgEdit(id, fn, structural = '', found = null) {
+  const f = found || cfgFind(id);
+  if (!f) return;
+  if (structural) cfgSnap();
+  const parents = new Set(f.list.filter((n) => n.children?.length));
+  fn(f);
+  if (structural) {
+    f.m.children = cfgTree(f.list);
+    // a row that lost its last child keeps "Included equipment:" only when its own wording says so
+    for (const n of parents) if (!n.children.length) n.intro = /bao gồm\s*:?\s*$/i.test(String(n.source?.text || n.text || '').split('\n')[0]);
+    cfgRender();
+    announce(structural);
+  }
+  cfgSave(structural ? 0 : 400);
+}
+
+function cfgNodeAct(id, act) {
+  const f = cfgFind(id);
+  if (!f?.node) return;
+  const { list, i, node, m } = f;
+  const end = cfgBlockEnd(list, i);
+  if (act === 'in' || act === 'out') {
+    const step = act === 'in' ? 1 : -1;
+    if (act === 'in' && !(i > 0 && node.level <= list[i - 1].level && node.level < CFG_MAX_LEVEL)) return;
+    if (act === 'out' && node.level <= 1) return;
+    return cfgEdit(id, () => { for (let k = i; k < end; k++) list[k].level += step; }, act === 'in' ? `Đã thụt vào: cấp ${node.level + 1}` : `Đã lùi ra: cấp ${node.level - 1}`, f);
+  }
+  if (act === 'up') {
+    let k = i - 1;
+    while (k >= 0 && list[k].level > node.level) k--;
+    if (k < 0 || list[k].level !== node.level) return;
+    return cfgEdit(id, () => list.splice(k, 0, ...list.splice(i, end - i)), 'Đã chuyển lên', f);
+  }
+  if (act === 'down') {
+    if (list[end]?.level !== node.level) return;
+    const end2 = cfgBlockEnd(list, end);
+    return cfgEdit(id, () => list.splice(i, 0, ...list.splice(end, end2 - end)), 'Đã chuyển xuống', f);
+  }
+  if (act === 'add') {
+    const fresh = { id: uid('n'), text: '', lines: [], qty: { n: null, unit: '', raw: '', per_machine: '' }, level: node.level, intro: false, children: [], label: {}, source: null };
+    cfgEdit(id, () => list.splice(end, 0, fresh), 'Đã thêm dòng', f);
+    return $(`#cfg-tree [data-node="${fresh.id}"] [data-f="text"]`)?.focus();
+  }
+  if (act === 'del') {
+    cfgEdit(id, () => {
+      for (let k = i + 1; k < end; k++) list[k].level -= 1;
+      list.splice(i, 1);
+      if (node.source) (S.cfg.draft.unplaced ||= []).push(node.source);
+    }, 'Đã xoá dòng', f);
+    toast(`Đã xoá “${node.text || 'dòng trống'}”${node.source ? ' – dòng nguồn quay về danh sách cần xử lý' : ''}`, false, { label: 'Hoàn tác', run: cfgUndo });
+    return;
+  }
+  if (act === 'lines') {
+    node.lines = [''];
+    cfgRender();
+    $(`#cfg-tree [data-node="${CSS.escape(id)}"] [data-f="lines"]`)?.focus();
+  }
+}
+
+function cfgMachineAct(mid, act) {
+  const d = S.cfg.draft;
+  const k = d.machines.findIndex((m) => m.id === mid);
+  const m = d.machines[k];
+  if (!m) return;
+  if (act === 'add') {
+    cfgSnap();
+    const fresh = { id: uid('n'), text: '', lines: [], qty: { n: null, unit: '', raw: '', per_machine: '' }, level: 1, intro: false, children: [], label: {}, source: null };
+    m.children.push(fresh);
+    cfgRender();
+    cfgSave(0);
+    return $(`#cfg-tree [data-node="${fresh.id}"] [data-f="text"]`)?.focus();
+  }
+  if (act === 'del') {
+    cfgSnap();
+    d.machines.splice(k, 1);
+    toast(`Đã bỏ máy STT ${m.stt} khỏi bản nháp`, false, { label: 'Hoàn tác', run: cfgUndo });
+  } else {
+    const to = act === 'up' ? k - 1 : k + 1;
+    if (to < 0 || to >= d.machines.length) return;
+    cfgSnap();
+    d.machines.splice(to, 0, d.machines.splice(k, 1)[0]);
+    announce(`Đã chuyển máy STT ${m.stt} ${act === 'up' ? 'lên' : 'xuống'}`);
+  }
+  cfgRender();
+  cfgSave(0);
+  if (act !== 'del') $(`#cfg-tree [data-mid="${CSS.escape(mid)}"] [data-mact="${act}"]:not([disabled])`)?.focus();
+}
+
+function cfgMachineField(m, f, value) {
+  if (f === 'lines') m.lines = value.split('\n').map((s) => s.trimEnd()).filter((s) => s.trim());
+  else if (f === 'qty') {
+    const old = m.qty?.n;
+    m.qty = { ...cfgQty(value), per_machine: m.qty?.per_machine || '' };
+    // quantities follow the machine count where they still are per-machine × old count
+    const count = m.qty.n;
+    if (old && count && old !== count) {
+      for (const n of cfgFlat(m.children)) {
+        const per = cfgNum(n.qty?.per_machine);
+        if (per != null && n.qty.n === per * old) n.qty = { ...n.qty, n: per * count, raw: cfgFmt(per * count, n.qty.unit) };
+      }
+    }
+  } else m[f] = value;
+}
+
+function cfgBindEditor(box) {
+  const tree = $('#cfg-tree', box);
+  tree.addEventListener('input', (e) => {
+    const el = e.target;
+    const id = el.closest('[data-node], [data-mid]');
+    if (el.dataset.mf) {
+      const m = S.cfg.draft.machines.find((x) => x.id === el.closest('[data-mid]').dataset.mid);
+      cfgMachineField(m, el.dataset.mf, el.value);
+      if (el.dataset.mf === 'stt') $('.ol-stt', el.closest('[data-mid]')).textContent = el.value;
+      return cfgSave();
+    }
+    if (!el.dataset.f || !id) return;
+    cfgEdit(id.dataset.node, ({ node }) => {
+      if (el.dataset.f === 'text') node.text = el.value.replace(/\s*\n\s*/g, ' ');
+      if (el.dataset.f === 'qty') node.qty = { ...cfgQty(el.value, node.qty?.per_machine || '') };
+      if (el.dataset.f === 'lines') node.lines = el.value.split('\n').map((s) => s.trimEnd());
+      if (el.dataset.f === 'intro') node.intro = el.checked;
+    });
+  });
+  tree.addEventListener('change', (e) => {
+    const el = e.target;
+    if (el.dataset.f === 'lines') {
+      cfgEdit(el.closest('[data-node]').dataset.node, ({ node }) => { node.lines = node.lines.filter((s) => s.trim()); });
+      if (!el.value.trim()) cfgRender();
+    }
+    if (el.dataset.mf && ['stt', 'qty'].includes(el.dataset.mf)) cfgRender();
+  });
+  tree.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-act], button[data-mact]');
+    const row = e.target.closest('[data-node]') || e.target.closest('[data-mid]')?.querySelector('[data-node]');
+    if (row) cfgSelect(row.dataset.node, 'tree');
+    if (!b || b.disabled) return;
+    if (b.dataset.act) cfgNodeAct(b.closest('[data-node]').dataset.node, b.dataset.act);
+    else cfgMachineAct(b.closest('[data-mid]').dataset.mid, b.dataset.mact);
+  });
+  tree.addEventListener('focusin', (e) => {
+    const row = e.target.closest('[data-node]');
+    if (row && row.dataset.node !== S.cfg.sel) cfgSelect(row.dataset.node, 'tree');
+  });
+  tree.addEventListener('keydown', (e) => {
+    const row = e.target.closest('.cfg-node');
+    if (row && e.key === 'Enter' && e.target.dataset.f === 'text') {
+      e.preventDefault();
+      return cfgNodeAct(row.dataset.node, 'add');
+    }
+    if (!e.altKey || !row || e.target.dataset.f === 'lines') return;
+    const act = { ArrowLeft: 'out', ArrowRight: 'in', ArrowUp: 'up', ArrowDown: 'down' }[e.key];
+    if (!act) return;
+    e.preventDefault();
+    cfgNodeAct(row.dataset.node, act);
+    $(`#cfg-tree [data-node="${CSS.escape(row.dataset.node)}"] [data-f="${e.target.dataset.f || 'text'}"]`)?.focus();
+  });
+  $('#cfg-src', box).addEventListener('click', (e) => {
+    const b = e.target.closest('.src-line');
+    if (!b) return;
+    const ids = b.dataset.nodes.split(' ').filter(Boolean);
+    if (ids.length) return cfgSelect(ids[ids.length > 1 && ids[0] === S.cfg.sel ? 1 : 0], 'src');
+    const li = $$('#cfg-issues [data-unplaced]').find((x) => cfgSrcKey(S.cfg.draft.unplaced[Number(x.dataset.unplaced)]) === b.dataset.src);
+    li?.scrollIntoView({ block: 'center' });
+    $('[data-place]', li || document.createElement('i'))?.focus();
+  });
+  $('#cfg-doc', box).addEventListener('click', (e) => {
+    const tr = e.target.closest('[data-cfg]');
+    if (tr) cfgSelect(tr.dataset.cfg, 'prev');
+  });
+  $('#cfg-sort', box).addEventListener('click', () => {
+    cfgSnap('Đã sắp xếp máy theo STT');
+    S.cfg.draft.machines.sort((a, b) => naturalSort(String(a.stt), String(b.stt)));
+    cfgRender();
+    cfgSave(0);
+  });
+}
+
+async function cfgExport() {
+  await cfgSaveNow();
+  try {
+    const r = await api(`/api/certs/${S.cert.id}/cfg/export`);
+    const blob = await r.blob();
+    const cd = r.headers.get('content-disposition') || '';
+    const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || 'chung-thu.docx');
+    const url = URL.createObjectURL(blob);
+    Object.assign(document.createElement('a'), { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    announce(`Đã tải ${name}`);
+  } catch (e) {
+    toast(`Xuất thất bại: ${e.message}`, true);
+  }
+}
+
+// the draft as the step-2 device list (groups), so photos, label review and the usual export work on it
+const CFG_FIELD = [[/^model(\s*\/\s*ký mã hiệu)?\s*:/i, 'model'], [/^ký mã hiệu\s*:/i, 'ky_ma_hieu'], [/^nhãn hiệu\s*:/i, 'nhan_hieu'],
+  [/^hãng,? nước chủ sở hữu\s*:/i, 'chu_so_huu'], [/^hãng (sản xuất|sx)[^:]*:/i, 'hang_sx'], [/^(xuất xứ|nước (sản xuất|sx))\s*:/i, 'nuoc_sx']];
+function cfgFields(lines) {
+  const out = {};
+  for (const line of lines || []) {
+    const hit = CFG_FIELD.find(([re]) => re.test(line));
+    if (hit && !out[hit[1]]) out[hit[1]] = line.replace(/^[^:]*:\s*/, '').trim();
+  }
+  return out;
+}
+function cfgGroup(m) {
+  const units = Math.max(1, Number(m.qty?.n) || 1);
+  const head = cfgFields(m.lines);
+  const nodes = cfgFlat(m.children, []).filter((n, i) => !(i === 0 && (n.main || /^máy chính$/i.test((n.text || '').trim()))));
+  const phu_kien = nodes.map((n, i) => {
+    const f = cfgFields(n.lines);
+    const per = cfgNum(n.qty?.per_machine) ?? (n.qty?.n != null ? n.qty.n / units : 1);
+    const model = f.model || f.ky_ma_hieu || '';
+    return { key: `a${i + 1}`, ten: ['', '- ', '+ '][Math.min(3, n.level) - 1] + (n.text || ''), ghi_chu: '', sl_moi_may: per, don_vi: n.qty?.unit || 'cái',
+      co_tem: !!model, tem_src: 'cfg', cong_thuc: '', ky_ma_hieu: f.ky_ma_hieu || '', ref: '', lot: '', sn_doc: [], model, hang: f.hang_sx || '', nuoc: f.nuoc_sx || '',
+      ...(model ? { truong: ['model', 'sn', 'year', 'maker', 'country'], nhan_dien: '' } : {}),
+      dong_them: (n.lines || []).filter((l) => !CFG_FIELD.some(([re]) => re.test(l))) };
+  });
+  const item = { ...newItem(m.title || ''), key: head.model || m.title || '', model: head.model || '', ky_ma_hieu: head.ky_ma_hieu || '', nhan_hieu: head.nhan_hieu || '',
+    hang_sx: head.hang_sx || '', chu_so_huu: head.chu_so_huu || '', nuoc_sx: head.nuoc_sx || '', don_vi: m.qty?.unit || 'cái', phu_kien };
+  const src = m.source || {};
+  const g = { id: uid('g'), model_key: item.key, item, units, source: { file: src.file || '', stt: String(m.stt || ''), kind: 'cfg', cfg: m.id }, overrides: {}, cells: {}, tray: [] };
+  ensureCells(g);
+  return g;
+}
+async function cfgToGroups() {
+  const d = S.cert.data;
+  const machines = S.cfg.draft?.machines || [];
+  if (!machines.length) return;
+  const withPhotos = d.groups.filter((g) => S.images.some((i) => i.group_id === g.id));
+  if (withPhotos.length) return toast(`Chứng thư đã có ảnh cho ${withPhotos.length} thiết bị – không thay danh sách thiết bị được. Tạo chứng thư mới cho bản nháp này.`, true);
+  if (d.groups.length && !await ask(`Thay ${d.groups.length} thiết bị hiện có?`, '<p>Danh sách thiết bị ở bước 2 sẽ là các máy của bản nháp cấu hình.</p>', { ok: 'Thay danh sách', danger: true })) return;
+  await cfgSaveNow();
+  d.groups = machines.map(cfgGroup);
+  await saveNow();
+  toast(`Đã tạo ${d.groups.length} thiết bị từ bản nháp cấu hình. Tải ảnh tem ở bước này.`);
+  location.hash = `#/cert/${S.cert.id}/2`;
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
