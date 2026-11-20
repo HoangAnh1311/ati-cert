@@ -3525,6 +3525,98 @@ function chipLocation(g, chipId) {
   return key ? `${key}|${g.cells[key].findIndex((c) => c.includes(chipId))}` : 'tray';
 }
 
+function moveChip(g, chipId, value) {
+  const d = S.cert.data;
+  const chip = d.chips[chipId];
+  if (!chip || !value) return false;
+  g.tray = g.tray.filter((id) => id !== chipId);
+  for (const cols of Object.values(g.cells)) for (const col of cols) { const i = col.indexOf(chipId); if (i >= 0) col.splice(i, 1); }
+  if (value === 'tray') { g.tray.push(chipId); return true; }
+  let [key, unit] = value.split('|');
+  const acc = (g.item.phu_kien || []).find((a) => a.key === key);
+  if (acc && !acc.co_tem) {
+    acc.co_tem = true;
+    acc.tem_src = 'user';
+    acc.truong ||= [...TEM_FIELDS];
+    ensureCells(g);
+  }
+  if (unit === 'auto') {
+    const col = pickColumn(g, key, -1);
+    unit = col >= 0 ? col : 0;
+  }
+  g.cells[key][Number(unit)].push(chipId);
+  Object.assign(chip, { kind: key, modelChecked: true, userMoved: true });
+  delete chip.seq;
+  delete chip.wrongModel;
+  delete chip.dupOf;
+  learnPlacement(g, chip, key);
+  return true;
+}
+
+function placeChip(g, chipId, value) {
+  const snap = snapshotCert();
+  if (!moveChip(g, chipId, value)) return;
+  save();
+  renderReview();
+  const loc = chipLocation(g, chipId).split('|');
+  const row = labeledRows(g).find((r) => r.key === loc[0]);
+  undoable(`Đã xếp tem ${S.cert.data.chips[chipId]?.sn || ''} vào ${row?.ten || ''} · Máy ${Number(loc[1]) + 1}`, snap);
+}
+
+async function rereadGroup(g) {
+  const d = S.cert.data;
+  const imgs = S.images.filter((x) => x.group_id === g.id);
+  if (!imgs.length) return toast('Thiết bị này chưa có ảnh', true);
+  const readable = imgs.filter((x) => x.has_main !== false);
+  const manual = groupChipIds(g).filter((id) => d.chips[id]?.src === 'manual');
+  const msg = `<p>${readable.length === imgs.length
+    ? `AI sẽ đọc lại ${imgs.length} ảnh và xếp lại bảng từ đầu.`
+    : `${imgs.length - readable.length} ảnh đã xoá bản lớn nên chỉ xếp lại theo kết quả cũ; ${readable.length} ảnh còn lại AI sẽ đọc lại.`}</p>
+    <p>${manual.length ? `Giữ nguyên ${manual.length} SN bạn đã nhập tay. ` : ''}Có thể hoàn tác ngay sau đó.</p>`;
+  if (!await ask('Đọc & xếp lại toàn bộ?', msg, { ok: 'Đọc & xếp lại' })) return;
+  const snap = snapshotCert();
+  const keep = manual.map((id) => [id, d.chips[id], chipLocation(g, id)]);
+  resetGroupChips(g);
+  for (const [id, chip, loc] of keep) {
+    d.chips[id] = chip;
+    for (const imgId of chip.images || []) d.placed[imgId] = id;
+    moveChip(g, id, loc);
+  }
+  await saveNow();
+  const res = await retryImages(readable);
+  startPolling();
+  renderReview();
+  const certId = S.cert.id;
+  toast(retrySummary(res) || 'Đã xếp lại theo kết quả AI đã đọc', false, {
+    label: 'Hoàn tác',
+    run: () => {
+      if (S.cert?.id !== certId) return;
+      Object.assign(S.cert.data, clone(snap));
+      // keep the restored layout even when the re-reads finish
+      for (const img of S.images.filter((x) => x.group_id === g.id)) if (S.cert.data.placed[img.id]) S.cert.data.placedAt[img.id] = img.attempt || 0;
+      save();
+      renderReview();
+    },
+  });
+}
+
+function candidateStrip(g, r, cands) {
+  const shown = cands.slice(0, 8);
+  const n = cands.reduce((s, c) => s + c.imgs.length, 0);
+  return `<div class="cands">
+    <div class="cands-head"><span class="badge info">✦ AI gợi ý</span> <b>${n} ảnh chưa đọc được SN</b> <span class="muted small">– AI thấy các ảnh này giống ${esc(r.ten)}. Kiểm tra ảnh rồi bấm để dùng số làm SN.</span></div>
+    <div class="cand-list">
+      ${shown.map((c, i) => `<div class="cand">
+        <button type="button" class="cand-img" data-cand-view="${c.imgs[0].id}"><img loading="lazy" alt="" src="/files/${c.imgs[0].id}/thumb">${c.imgs.length > 1 ? `<span class="chip-count">×${c.imgs.length}</span>` : ''}<span class="sr-only">Xem ảnh ${esc(c.imgs[0].filename || '')}</span></button>
+        <div class="cand-body">
+          ${c.num ? `<span class="mono">${esc(c.num)}</span>${c.user ? '<span class="small muted">bạn đã bỏ trước đó</span>' : ''}
+            <button type="button" class="small ghost" data-cand-use="${i}" data-focus="cand:${r.key}:${i}">Dùng số này làm SN</button>`
+          : `<span class="small muted">Không đọc được số</span><button type="button" class="small ghost" data-cand-type="${i}" data-focus="cand:${r.key}:${i}">Nhập SN…</button>`}
+        </div></div>`).join('')}
+      ${cands.length > shown.length ? `<span class="muted small">+${cands.length - shown.length} nhóm ảnh nữa trong “Ảnh không dùng”</span>` : ''}
+    </div></div>`;
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
