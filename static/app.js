@@ -4194,6 +4194,246 @@ function infoDialog(after) {
   });
 }
 
+// ---------------- step 1: draft from configuration files (three columns) ----------------
+// Server: app/routes_cfg.py. The draft is a CertDraft (app/certdraft.py) kept in cert data cfg_draft; source snapshots in
+// cfg_sources, chosen STTs in cfg_stts. Left: source lines, middle: editable tree, right: the certificate as Word prints it.
+
+const CFG_KEYS = ['cfg_sources', 'cfg_stts', 'cfg_draft'];
+const CFG_MAX_LEVEL = 4;
+const CFG_QTY = /^(.*?):\s*(\d+(?:[.,]\d+)?)\s*([^\d():]*?)\s*(\([^()]*\))?\s*$/;
+const cfgNum = (s) => { const m = String(s || '').match(/^\s*(\d+(?:[.,]\d+)?)/); return m ? Number(m[1].replace(',', '.')) : null; };
+const cfgFmt = (n, unit) => (n == null ? '' : `${Number.isInteger(n) ? String(n).padStart(2, '0') : n} ${unit || ''}`.trim());
+const cfgQty = (raw, per = '') => {
+  const n = cfgNum(raw);
+  return { n, unit: n == null ? '' : String(raw).replace(/^\s*\d+(?:[.,]\d+)?\s*/, '').trim(), raw: String(raw || '').trim(), per_machine: per };
+};
+const cfgSrcKey = (s) => (s ? [s.file, s.table ?? '', s.row ?? '', s.para ?? ''].join('|') : '');
+const cfgPos = (s) => `bảng ${(s.table ?? 0) + 1} · dòng ${s.row ?? '?'}${s.para != null ? ` · đoạn ${s.para + 1}` : ''}`;
+const cfgNorm = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/^[\s\-–+•]+/, '').replace(/\s+/g, '');
+
+function cfgFlat(nodes, out = []) {
+  for (const n of nodes || []) { out.push(n); cfgFlat(n.children, out); }
+  return out;
+}
+// rebuild children from a flat DFS list of nodes with .level: a node is a child of the nearest row above with level - 1
+function cfgTree(list) {
+  const root = [];
+  const stack = [];
+  for (const n of list) {
+    n.children = [];
+    n.level = Math.max(1, Math.min(n.level || 1, (stack.length ? stack[stack.length - 1].level : 0) + 1, CFG_MAX_LEVEL));
+    while (stack.length && stack[stack.length - 1].level >= n.level) stack.pop();
+    (stack.length ? stack[stack.length - 1].children : root).push(n);
+    stack.push(n);
+  }
+  for (const n of list) if (n.children.length) n.intro = true;
+  return root;
+}
+const cfgBlockEnd = (list, i) => { let j = i + 1; while (j < list.length && list[j].level > list[i].level) j++; return j; };
+function cfgFind(id) {
+  for (const m of S.cfg.draft?.machines || []) {
+    if (m.id === id) return { m, node: null, list: cfgFlat(m.children), i: -1 };
+    const list = cfgFlat(m.children);
+    const i = list.findIndex((n) => n.id === id);
+    if (i >= 0) return { m, node: list[i], list, i };
+  }
+  return null;
+}
+const cfgLabel = (id) => {
+  const f = cfgFind(id);
+  return !f ? '' : f.node ? `STT ${f.m.stt} · ${f.node.text || '(dòng trống)'}` : `STT ${f.m.stt} · ${f.m.title}`;
+};
+
+function cfgSync(res) {
+  if (!S.cfg || !S.cert) return;
+  S.cfg.files = res.files || S.cfg.files;
+  S.cfg.machines = res.machines || S.cfg.machines;
+  S.cfg.stts = res.stts || S.cfg.stts;
+  if ('draft' in res) S.cfg.draft = res.draft;
+  if (res.engine) S.cfg.engine = res.engine;
+  Object.assign(S.cert.data, { cfg_sources: S.cfg.files, cfg_stts: S.cfg.stts, cfg_draft: S.cfg.draft });
+}
+
+let cfgTimer, cfgSeq = 0;
+function cfgSave(delay = 400) {
+  S.cfg.dirty = true;
+  clearTimeout(cfgTimer);
+  cfgTimer = setTimeout(cfgSaveNow, delay);
+}
+async function cfgSaveNow() {
+  clearTimeout(cfgTimer);
+  if (!S.cfg?.dirty || !S.cert) return;
+  S.cfg.dirty = false;
+  const seq = ++cfgSeq;
+  const certId = S.cert.id;
+  const status = $('#cfg-saved');
+  if (status) status.textContent = 'Đang lưu…';
+  try {
+    const r = await api(`/api/certs/${certId}/cfg/draft`, { method: 'PUT', json: S.cfg.draft });
+    if (seq !== cfgSeq || S.cert?.id !== certId) return;
+    cfgSetPreview(r.html);
+    if (status) status.textContent = '✓ Đã lưu';
+  } catch (e) {
+    S.cfg.dirty = true;
+    if (status) status.textContent = '';
+    toast('Lưu bản nháp thất bại: ' + e.message, true);
+  }
+}
+function cfgSnap(msg) {
+  S.cfg.undo.push(clone(S.cfg.draft));
+  if (S.cfg.undo.length > HIST_MAX) S.cfg.undo.shift();
+  if (msg) toast(msg, false, { label: 'Hoàn tác', run: cfgUndo });
+}
+function cfgUndo() {
+  if (!S.cfg?.undo.length) return announce('Không còn thao tác để hoàn tác');
+  S.cfg.draft = S.cert.data.cfg_draft = S.cfg.undo.pop();
+  cfgRender();
+  cfgSave(0);
+  announce('Đã hoàn tác');
+}
+
+async function renderCfg() {
+  const certId = S.cert.id;
+  S.cfg = { files: [], machines: [], stts: [], draft: null, engine: {}, undo: [], sel: null, pick: null };
+  $('#step').innerHTML = '<p class="muted">Đang tải…</p>';
+  const res = await api(`/api/certs/${certId}/cfg/draft`);
+  if (S.cert?.id !== certId || S.view !== 'cfg') return;
+  cfgSync(res);
+  S.cfg.pick = new Set(cfgDefaultStts());
+  $('#step').innerHTML = `
+    <section class="card" id="cfg-files" aria-labelledby="cfg-files-h">
+      <div class="card-head"><h2 id="cfg-files-h">1. File cấu hình và máy của chứng thư</h2><a class="link-btn" href="#/cert/${certId}/1">← Thông tin chung</a></div>
+      <p class="muted small">Tải bảng đáp ứng kỹ thuật rồi chọn STT cần đưa vào chứng thư.</p>
+      ${dropZone('cfg-drop', '📄 Kéo thả file cấu hình (.docx, .doc)', 'hoặc bấm để chọn – chọn được nhiều file cùng lúc', '.docx,.doc', true)}
+      <div id="cfg-file-list" aria-live="polite"></div>
+      <div id="cfg-pick"></div>
+    </section>
+    <section class="card cfg-issues" id="cfg-issues" aria-labelledby="cfg-issues-h" hidden></section>
+    <section class="card cfg-editor" id="cfg-editor" aria-labelledby="cfg-editor-h" hidden></section>
+    <div class="actionbar"><a class="btn ghost" href="#/cert/${certId}/1">← Thông tin chung</a>
+      <span class="row tight"><button type="button" class="ghost" id="cfg-use">Dùng làm danh sách thiết bị (bước 2) →</button>
+      ${S.cert.data.groups.some((g) => g.source?.file && g.source.kind !== 'cfg') ? `<a class="btn" href="#/cert/${certId}/4">Xuất chứng thư ở bước 4</a>` : ''}
+      <button type="button" id="cfg-export">Chỉ tải bản cấu hình (.docx)</button></span></div>`;
+  bindDrop($('#cfg-drop'), (dt) => cfgUpload([...dt.files]), (input) => cfgUpload([...input.files]));
+  $('#cfg-export').addEventListener('click', (e) => withBusy(e.currentTarget, 'Đang tạo file…', cfgExport));
+  $('#cfg-use').addEventListener('click', cfgToGroups);
+  cfgRender();
+}
+
+function cfgDefaultStts() {
+  if (S.cfg.stts.length) return S.cfg.stts;
+  const ms = S.cfg.machines;
+  const fromRequest = new Set(S.cert.data.groups.map((g) => String(g.source?.stt || '')).filter(Boolean));
+  const requested = ms.filter((m) => fromRequest.has(m.stt)).map((m) => m.stt);
+  if (requested.length) return requested;
+  // a file with one machine is there for that machine; from a file listing several the user picks
+  const per = {};
+  ms.forEach((m) => { per[m.file] = (per[m.file] || 0) + 1; });
+  return ms.filter((m) => per[m.file] === 1).map((m) => m.stt);
+}
+
+function cfgRender() {
+  if (!$('#cfg-files')) return;
+  cfgRenderFiles();
+  cfgRenderIssues();
+  cfgRenderEditor();
+  $('#cfg-export').disabled = !S.cfg.draft?.machines?.length;
+  $('#cfg-use').disabled = !S.cfg.draft?.machines?.length;
+}
+
+function cfgRenderFiles() {
+  const files = S.cfg.files;
+  $('#cfg-file-list').innerHTML = files.map((f) => `
+    <div class="file-row"><span class="badge success">✓ Đã tải lên</span>
+      <div class="grow"><b>📄 ${esc(f.name)}</b><div class="small muted">${f.machines.length ? f.machines.map((m) => esc(`STT ${m.stt} · ${m.title}`)).join(' · ') : '<span class="danger-text">Không thấy máy chính nào</span>'} · ${f.lines.length} dòng</div></div>
+      <button type="button" class="link-btn danger-text" data-cfg-del="${esc(f.sha)}">Xoá file…</button></div>`).join('');
+  $$('[data-cfg-del]').forEach((b) => b.addEventListener('click', async () => {
+    const f = files.find((x) => x.sha === b.dataset.cfgDel);
+    if (!await ask(`Xoá file ${f.name}?`, '<p>Các máy của file này không còn để chọn. Bản nháp đã tạo giữ nguyên cho tới khi bạn tạo lại.</p>', { ok: 'Xoá file', danger: true })) return;
+    cfgSync(await api(`/api/certs/${S.cert.id}/cfg/files/${encodeURIComponent(f.sha)}`, { method: 'DELETE' }));
+    f.machines.forEach((m) => S.cfg.pick.delete(m.stt));
+    cfgRender();
+  }));
+  const ms = S.cfg.machines;
+  const pick = S.cfg.pick;
+  const box = $('#cfg-pick');
+  if (!ms.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `
+    <fieldset class="cfg-stts"><legend>Chọn máy (STT) cho chứng thư này</legend>
+      <div class="cfg-mlist">${ms.map((m) => `<label class="check cfg-m"><input type="checkbox" data-stt="${esc(m.stt)}" ${pick.has(m.stt) ? 'checked' : ''}>
+        <span><b>STT ${esc(m.stt)}</b> · ${esc(m.title)} <span class="small muted">(${esc(m.file)})</span></span></label>`).join('')}</div>
+      <div class="row cfg-build-row">
+        <label class="field cfg-stt-field"><span>Hoặc gõ STT, cách nhau bằng dấu phẩy</span><input id="cfg-stt-text" placeholder="vd. 47, 199" value="${esc([...pick].join(', '))}" autocomplete="off"></label>
+        <button type="button" id="cfg-build">${S.cfg.draft ? 'Tạo lại bản nháp' : 'Tạo bản nháp'} (${pick.size} máy)</button>
+      </div>
+      <div id="cfg-stt-note" class="small danger-text" role="status"></div>
+    </fieldset>`;
+  const refresh = () => {
+    $$('[data-stt]', box).forEach((c) => { c.checked = pick.has(c.dataset.stt); });
+    $('#cfg-build').textContent = `${S.cfg.draft ? 'Tạo lại bản nháp' : 'Tạo bản nháp'} (${pick.size} máy)`;
+    $('#cfg-build').disabled = !pick.size;
+  };
+  $$('[data-stt]', box).forEach((c) => c.addEventListener('change', () => {
+    c.checked ? pick.add(c.dataset.stt) : pick.delete(c.dataset.stt);
+    $('#cfg-stt-text').value = [...pick].join(', ');
+    $('#cfg-stt-note').textContent = '';
+    refresh();
+  }));
+  $('#cfg-stt-text').addEventListener('input', (e) => {
+    const typed = e.target.value.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+    const known = new Set(ms.map((m) => m.stt));
+    pick.clear();
+    typed.filter((s) => known.has(s)).forEach((s) => pick.add(s));
+    const unknown = typed.filter((s) => !known.has(s));
+    $('#cfg-stt-note').textContent = unknown.length ? `Không có STT ${unknown.join(', ')} trong các file đã tải lên` : '';
+    refresh();
+  });
+  $('#cfg-build').addEventListener('click', (e) => withBusy(e.currentTarget, 'Đang đọc file…', cfgBuild));
+  refresh();
+}
+
+async function cfgUpload(files) {
+  files = files.filter((f) => /\.docx?$/i.test(f.name) && !f.name.startsWith('~$'));
+  if (!files.length) return toast('Chỉ hỗ trợ file Word .docx hoặc .doc', true);
+  const fd = new FormData();
+  files.forEach((f) => fd.append('files', f, f.name));
+  const before = new Set(S.cfg.machines.map((m) => `${m.file}|${m.stt}`));
+  $('#cfg-file-list').insertAdjacentHTML('afterbegin', `<p class="small" id="cfg-busy">⏳ Đang đọc ${files.length} file…</p>`);
+  try {
+    const res = await api(`/api/certs/${S.cert.id}/cfg/machines`, { method: 'POST', body: fd });
+    cfgSync(res);
+    const fresh = S.cfg.machines.filter((m) => !before.has(`${m.file}|${m.stt}`));
+    const per = {};
+    fresh.forEach((m) => { per[m.file] = (per[m.file] || 0) + 1; });
+    if (!S.cfg.stts.length) fresh.filter((m) => per[m.file] === 1).forEach((m) => S.cfg.pick.add(m.stt));
+    cfgRender();
+    if (res.errors?.length) toast(res.errors.join(' · '), true);
+    else toast(`Đã đọc ${files.length} file: ${fresh.length} máy chính. Chọn STT rồi bấm “Tạo bản nháp”.`);
+  } catch (e) {
+    $('#cfg-busy')?.remove();
+    toast(`Không tải được file cấu hình: ${e.message}`, true);
+  }
+}
+
+async function cfgBuild() {
+  const stts = [...S.cfg.pick];
+  if (!stts.length) return toast('Chọn ít nhất một máy (STT)', true);
+  if (S.cfg.draft && S.cfg.undo.length && !await ask('Tạo lại bản nháp?', '<p>Các chỉnh sửa trên bản nháp hiện tại sẽ mất (bấm “Hoàn tác” ngay sau đó để lấy lại).</p>', { ok: 'Tạo lại' })) return;
+  await cfgSaveNow();
+  const prev = S.cfg.draft && clone(S.cfg.draft);
+  const res = await api(`/api/certs/${S.cert.id}/cfg/build`, { method: 'POST', json: { stts } }).catch((e) => { toast(e.message, true); return null; });
+  if (!res) return;
+  if (prev) { S.cfg.undo.push(prev); }
+  cfgSync(res);
+  cfgRender();
+  cfgSetPreview(res.html);
+  const d = S.cfg.draft;
+  const rows = d.machines.reduce((s, m) => s + cfgFlat(m.children).length, 0);
+  toast(`Đã tạo bản nháp: ${d.machines.length} máy, ${rows} dòng cung cấp${d.unplaced?.length ? ` – ${d.unplaced.length} dòng nguồn cần xếp (màu đỏ)` : ''}.`);
+  $('#cfg-editor').scrollIntoView({ block: 'start' });
+}
+
+// where an unplaced source line most likely belongs: after the last node above it in the same file and table
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
