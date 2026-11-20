@@ -3617,6 +3617,583 @@ function candidateStrip(g, r, cands) {
     </div></div>`;
 }
 
+function reviewCard(g, i) {
+  if (!g.item) return `<div class="card"><h2>Thiết bị ${pad2(i + 1)}</h2><div class="muted">Chưa chọn model.</div></div>`;
+  ensureCells(g);
+  const d = S.cert.data;
+  const rows = labeledRows(g);
+  const imgs = S.images.filter((x) => x.group_id === g.id);
+  const b = imageBuckets(g, imgs);
+  const skipped = [...b.unread, ...b.notlabel, ...b.deleted];
+  const trayChips = g.tray.map((id) => d.chips[id]).filter(Boolean);
+  const accs = (g.item.phu_kien || []).filter((a) => !MAIN_BODY_RE.test(accName(a)));
+  const temOn = accs.filter((a) => a.co_tem).length + 1;
+  const counts = Object.fromEntries(rows.map((r) => [r.key, rowCount(g, r.key)]));
+  const openRows = rows.filter((r) => counts[r.key] !== r.need).length;
+  const filter = (S.reviewFilter ||= {})[g.id] || (openRows || trayChips.length ? 'issues' : 'all');
+  const suggest = temSuggestions(g);
+  const rejects = S.rejects[g.id] || [];
+  const unitName = g.item.don_vi || 'máy';
+  return `
+    <section class="card review" data-review="${g.id}" aria-labelledby="rv-${g.id}">
+      <div class="card-head">
+        <h2 id="rv-${g.id}">Thiết bị ${pad2(i + 1)} · ${esc(g.item.ten_hang)} <span class="muted">(${esc(g.item.model)}) · ${g.units} ${esc(unitName)}</span></h2>
+        <div class="menu">
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">⋯</button>
+          <div class="menu-pop" role="menu" hidden><button type="button" role="menuitem" data-act="reread">🔄 Đọc & xếp lại toàn bộ…</button></div>
+        </div>
+      </div>
+      ${imageAudit(g, imgs, b)}
+      <div class="progress-line"></div>
+      ${suggest.map((s) => `<div class="suggest" role="group" aria-label="AI gợi ý">
+        <span>Ghi SN cho <b>${esc(accName(s.acc))}</b>? · ${s.imgs.length} ảnh</span>
+        <span class="row tight"><button type="button" class="small" data-tem-yes="${esc(s.acc.key)}">Có</button><button type="button" class="small ghost" data-tem-no="${esc(s.acc.key)}">Không</button></span>
+      </div>`).join('')}
+
+      <div class="matrix-toolbar">
+        <div class="segmented" role="group" aria-label="Lọc dòng">
+          <button type="button" class="${filter === 'issues' ? 'on' : ''}" aria-pressed="${filter === 'issues'}" data-filter="issues">Cần xử lý <span class="count">${openRows}</span></button>
+          <button type="button" class="${filter === 'all' ? 'on' : ''}" aria-pressed="${filter === 'all'}" data-filter="all">Tất cả <span class="count">${rows.length}</span></button>
+        </div>
+        ${LEGEND}
+        <details class="tem-map">
+          <summary>Thiết bị ghi SN: <b>${temOn}/${accs.length + 1}</b> <span class="link">bật/tắt</span></summary>
+          <div class="tem-list">
+            ${accs.length ? '<label class="tem-item tem-all"><input type="checkbox" data-tem-all aria-label="Tất cả thiết bị đi kèm"> Tất cả</label>' : ''}
+            <span class="tem-item on"><b>Máy chính</b></span>
+            ${accs.map((a) => `<label class="tem-item ${a.co_tem ? 'on' : ''}">
+              <input type="checkbox" data-tem="${esc(a.key)}" ${a.co_tem ? 'checked' : ''}> ${esc(accName(a))}</label>`).join('')}
+          </div>
+          <div class="muted small">Đánh dấu = chứng thư ghi Model / SN / Năm / Hãng / Nước cho thiết bị đó.</div>
+        </details>
+      </div>
+      <div class="matrix-wrap" tabindex="-1"><table class="matrix ${filter === 'issues' ? 'only-issues' : ''}">
+        <thead><tr><th scope="col">Thiết bị</th>${Array.from({ length: g.units }, (_, u) => `<th scope="col">Máy ${u + 1}</th>`).join('')}</tr></thead>
+        <tbody>
+          ${rows.map((r) => {
+            const count = counts[r.key];
+            const ok = count === r.need;
+            const cands = ok ? [] : rowCandidates(g, r.key);
+            const pill = ok ? ['success', '✓ Đủ'] : count < r.need ? ['danger', `✕ Thiếu ${r.need - count}`] : ['danger', `✕ Thừa ${count - r.need}`];
+            return `<tr class="${ok ? 'done' : 'open'}" data-key="${esc(r.key)}">
+              <th scope="row" class="rowhead">
+                <div class="rowhead-title">${esc(r.ten)}</div>
+                <div class="row tight rowhead-meta">
+                  ${statusBadgeHtml(pill, 'data-pill')}<span class="small muted">${count}/${r.need} SN</span>
+                  <span class="row-actions"><button type="button" class="link-btn" data-row-edit="${r.key}" title="Sửa tên, model, hãng, nước, năm, danh sách SN">✎ Sửa</button>
+                  <button type="button" class="link-btn" data-add="${r.key}" title="Thêm SN nhập tay">+ SN</button></span>
+                </div>
+                <div class="checks" data-checks="${r.key}"></div>
+              </th>
+              ${Array.from({ length: g.units }, (_, u) => {
+                const ids = (g.cells[r.key][u] || []).filter((id) => d.chips[id]);
+                return `<td><div class="cell ${ids.length ? '' : 'empty'}" role="group" data-row="${r.key}" data-unit="${u}" aria-label="${esc(r.ten)} · Máy ${u + 1}${ids.length ? '' : ': chưa có tem'}">${ids.map((id) => chipHtml(d.chips[id])).join('')}</div></td>`;
+              }).join('')}
+            </tr>${cands.length ? `<tr class="cand-row open" data-cands="${esc(r.key)}"><td colspan="${g.units + 1}">${candidateStrip(g, r, cands)}</td></tr>` : ''}`;
+          }).join('')}
+        </tbody>
+      </table></div>
+      <div class="all-done">✓ Không còn dòng nào cần xử lý. <button type="button" class="link-btn" data-filter="all">Xem tất cả các dòng</button></div>
+
+      ${trayChips.length ? `<section class="todo" data-tray-section aria-labelledby="tray-${g.id}">
+        <div class="row spread">
+          <h3 id="tray-${g.id}">⚠ Tem chưa xếp <span class="count-badge">${trayChips.length}</span></h3>
+          ${pickBar()}
+          ${trayChips.some((c) => c.wrongModel) ? `<button type="button" class="ghost small" data-act="del-wrong">Xoá ${trayChips.filter((c) => c.wrongModel).length} tem sai model</button>` : ''}
+        </div>
+        <p class="small muted">Kéo tem vào đúng dòng. Tem chưa xếp sẽ không được xuất.</p>
+        <div class="tray" data-tray="1">${trayChips.map((c) => trayCard(g, c)).join('')}</div>
+      </section>` : '<div class="tray empty-tray" data-tray="none"><span class="small success-text">✓ Mọi tem AI đọc được đã nằm trong bảng</span></div>'}
+
+      ${b.failed.length ? `<section class="sub-section" data-failed><h3 class="danger-text">✕ Ảnh AI chưa đọc được (${b.failed.length})</h3>
+        <button type="button" class="small ghost" data-act="retry-failed">Đọc lại ${b.failed.length} ảnh lỗi</button>
+        <div class="thumbs info">${b.failed.map((x) => infoThumb(x, '✕ Lỗi', 'danger', x.error || '')).join('')}</div></section>` : ''}
+      ${rejects.length ? `<details class="sub-section" data-rejects><summary><b class="danger-text">✕ ${rejects.length} file không tải được</b></summary>
+        <ul class="small">${rejects.map((r) => `<li><b>${esc(r.name)}</b> – ${esc(r.reason)}</li>`).join('')}</ul></details>` : ''}
+      ${skipped.length ? `<section class="skipped">
+        <h3>Ảnh không dùng (${skipped.length}) <span class="muted small">– để kiểm tra không sót tem; tên file và giờ chụp giúp tìm lại ảnh trên máy</span></h3>
+        ${SKIP_GROUPS.map(([k, title, hint]) => {
+          const list = b[k];
+          return list.length ? `<details data-skip-group="${k}">
+            <summary><b>${title}</b> <span class="muted">(${list.length})</span></summary>
+            <p class="muted small">${hint}</p>
+            ${k === 'unread'
+              ? Object.entries(list.reduce((m, x) => {
+                const name = (kindOf(x) && kindOf(x) !== 'none' && kindOf(x) !== 'other' && kindName(g, kindOf(x))) || x.ai?.product || 'Chưa rõ thiết bị';
+                (m[name] ||= []).push(x);
+                return m;
+              }, {})).sort((a, c) => c[1].length - a[1].length).map(([name, xs]) => `
+                <div class="skip-sub"><b>${esc(name)}</b> <span class="muted">(${xs.length} ảnh)</span></div>
+                <div class="thumbs info">${xs.map((x) => infoThumb(x, x.ai?.photo === 'khong_model' ? '? Model' : '? SN', 'warning', skipReason(x))).join('')}</div>`).join('')
+              : `<div class="thumbs info">${list.map((x) => infoThumb(x, k === 'deleted' ? 'Đã bỏ' : '–', 'neutral', k === 'deleted' ? '' : photoLabel(x))).join('')}</div>`}
+          </details>` : '';
+        }).join('')}
+      </section>` : ''}
+    </section>`;
+}
+
+function trayCard(g, chip) {
+  const likely = likelyRows(g, chip);
+  const guess = chip.product || kindLabel(chip);
+  return `<div class="tray-card">
+    <label class="pick-wrap">${pickBox(`tray:${g.id}`, chip.id, `Chọn tem ${chip.sn || '(chưa có SN)'}`)}</label>
+    ${chipHtml(chip)}
+    <div class="q">
+      <b>Tem này của thiết bị nào?</b>
+      <div class="q-btns">${likely.map((r) => `<button type="button" class="ghost q-btn" data-place-row="${esc(r.key)}" data-chip="${chip.id}">${esc(r.ten)}</button>`).join('')}</div>
+      <label class="sr-only" for="pl-${chip.id}">Chọn dòng khác cho tem ${esc(chip.sn || '')}</label>
+      <select class="place" id="pl-${chip.id}" data-place="${chip.id}"><option value="">Dòng khác…</option>${targetOptions(g, chip, '')}</select>
+      <details class="plain"><summary class="small">ⓘ chi tiết</summary><div class="small muted">
+        ${esc(trayReason(g, chip))}.${guess ? ` AI đoán: ${esc(guess)}${chip.match ? ` (${esc(MATCH_LABEL[chip.match] || '')})` : ''}.` : ''}
+        ${chip.check ? `<br>${esc(chip.check)}` : ''}</div></details>
+    </div>
+  </div>`;
+}
+
+function bindReview(g) {
+  const card = $(`[data-review="${g.id}"]`);
+  if (!card) return;
+  const d = S.cert.data;
+  bindMenus(card);
+  const lists = [...$$('.cell', card), ...$$('.tray', card)];
+  if (window.Sortable) {
+    lists.forEach((el) => Sortable.create(el, {
+      group: `chips-${g.id}`,
+      filter: 'select, .chip-del, .q, summary, .pick-wrap',
+      preventOnFilter: false,
+      // chips are <button>s, which never start a native HTML5 drag
+      forceFallback: true,
+      fallbackTolerance: 5,
+      animation: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 150,
+      ghostClass: 'sortable-ghost',
+      chosenClass: 'sortable-chosen',
+      onStart: () => { dragging = true; card.classList.add('dragging'); },
+      onEnd: () => { dragging = false; card.classList.remove('dragging'); readMatrix(g, card); },
+    }));
+  }
+  $$('.chip', card).forEach((el) => {
+    const chip = d.chips[el.dataset.id];
+    $('.chip-open', el).addEventListener('click', () => chipDialog(g, chip));
+    $('.chip-open', el).addEventListener('keydown', (e) => {
+      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); quickDeleteChip(g, chip.id); }
+    });
+    $('[data-quick-del]', el).addEventListener('click', () => quickDeleteChip(g, chip.id));
+  });
+  $$('[data-place]', card).forEach((sel) => sel.addEventListener('change', () => placeChip(g, sel.dataset.place, sel.value)));
+  $$('[data-place-row]', card).forEach((b) => b.addEventListener('click', () => placeChip(g, b.dataset.chip, `${b.dataset.placeRow}|auto`)));
+  $$('[data-tem-yes]', card).forEach((b) => b.addEventListener('click', () => answerTem(g, b.dataset.temYes, true)));
+  $$('[data-tem-no]', card).forEach((b) => b.addEventListener('click', () => answerTem(g, b.dataset.temNo, false)));
+  const jump = (el) => { if (!el) return; if (el.tagName === 'DETAILS') el.open = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+  $$('[data-jump-seg]', card).forEach((a) => a.addEventListener('click', (e) => {
+    e.preventDefault();
+    const k = a.dataset.jumpSeg;
+    if (k === 'used') {
+      (S.reviewFilter ||= {})[g.id] = 'all';
+      $('[data-filter="all"]', card).click();
+      return jump($('.matrix-wrap', card));
+    }
+    jump(k === 'failed' ? $('[data-failed]', card) : k === 'rejects' ? $('[data-rejects]', card) : k === 'pending' ? $('.matrix-wrap', card) : $(`[data-skip-group="${k}"]`, card));
+  }));
+  $('[data-jump-tray]', card)?.addEventListener('click', (e) => { e.preventDefault(); jump($('[data-tray-section]', card)); });
+  $$('[data-filter]', card).forEach((b) => b.addEventListener('click', () => {
+    (S.reviewFilter ||= {})[g.id] = b.dataset.filter;
+    $('.matrix', card).classList.toggle('only-issues', b.dataset.filter === 'issues');
+    $$('.segmented [data-filter]', card).forEach((x) => { x.classList.toggle('on', x.dataset.filter === b.dataset.filter); x.setAttribute('aria-pressed', String(x.dataset.filter === b.dataset.filter)); });
+    updateReviewProgress(card);
+  }));
+  $$('[data-tem]', card).forEach((b) => b.addEventListener('change', () => {
+    const acc = g.item.phu_kien.find((a) => a.key === b.dataset.tem);
+    if (!acc) return;
+    acc.co_tem = !acc.co_tem;
+    acc.tem_src = 'user';
+    delete acc.autoTem;
+    delete acc.temNo;
+    if (acc.co_tem) acc.truong ||= [...TEM_FIELDS];
+    ensureCells(g);
+    save();
+    renderReview();
+    $(`[data-review="${g.id}"] .tem-map`).open = true;
+    $(`[data-review="${g.id}"] [data-tem="${CSS.escape(acc.key)}"]`)?.focus();
+  }));
+  pickTemMap(g, card);
+  pickTray(g, card);
+  $('[data-act="reread"]', card)?.addEventListener('click', () => rereadGroup(g));
+  $('[data-act="retry-failed"]', card)?.addEventListener('click', async (e) => {
+    const res = await withBusy(e.currentTarget, 'Đang gửi…', () => retryImages(S.images.filter((x) => x.group_id === g.id && x.status === 'error')));
+    toast(retrySummary(res), !!res.failed);
+    startPolling();
+  });
+  $('[data-act="del-wrong"]', card)?.addEventListener('click', () => {
+    const ids = g.tray.filter((id) => d.chips[id]?.wrongModel);
+    const snap = snapshotCert();
+    for (const id of ids) quickDeleteChip(g, id, true);
+    save();
+    renderReview();
+    undoable(`Đã xoá ${ids.length} tem sai model (ảnh chuyển xuống “Đã bỏ”)`, snap);
+  });
+  updateReviewProgress(card);
+  $$('[data-row-edit]', card).forEach((b) => b.addEventListener('click', () => rowDialog(g, b.dataset.rowEdit, renderReview)));
+  $$('[data-add]', card).forEach((b) => b.addEventListener('click', () => {
+    const key = b.dataset.add;
+    const chip = { id: uid('c'), sn: '', model: '', year: '', maker: '', country: '', images: [], conf: 1, src: 'manual', kind: key };
+    const cols = g.cells[key];
+    const empty = cols.findIndex((c) => !c.filter((id) => d.chips[id]).length);
+    chipDialog(g, chip, null, `${key}|${empty >= 0 ? empty : 0}`);
+  }));
+  $$('[data-cands]', card).forEach((tr) => {
+    const cands = rowCandidates(g, tr.dataset.cands);
+    $$('[data-cand-use]', tr).forEach((b) => b.addEventListener('click', () => useCandidate(g, tr.dataset.cands, cands[Number(b.dataset.candUse)])));
+    $$('[data-cand-type]', tr).forEach((b) => b.addEventListener('click', () => newChipFromImages(g, cands[Number(b.dataset.candType)].imgs, tr.dataset.cands)));
+    $$('[data-cand-view]', tr).forEach((b) => b.addEventListener('click', () => skippedDialog(g, S.images.find((x) => x.id === b.dataset.candView), tr.dataset.cands)));
+  });
+  $$('[data-img]', card).forEach((t) => t.addEventListener('click', () => {
+    const img = S.images.find((x) => x.id === t.dataset.img);
+    if (!t.dataset.skip) return imageDialog(img);
+    skippedDialog(g, img);
+  }));
+}
+
+function bestRowFor(g, img) {
+  const ai = img.ai || {};
+  const rows = labeledRows(g);
+  return rows.find((r) => r.key === ai.kind)?.key
+    || rows.find((r) => { const w = expectedModel(g, r.key); return w && ai.model && normSn(ai.model).length >= 4 && modelLike(ai.model, w); })?.key
+    || rows.find((r) => rowCount(g, r.key) < r.need)?.key || 'main';
+}
+
+function newChipFromImages(g, imgs, key = bestRowFor(g, imgs[0])) {
+  const ai = imgs[0].ai || {};
+  const chip = {
+    id: uid('c'), sn: candNum(imgs[0]), model: ai.model || '', year: ai.year || '', maker: ai.maker || '',
+    country: ai.country || '', ref: ai.ref || '', lot: ai.lot || '', product: ai.product || '', images: imgs.map((x) => x.id), conf: 1, src: 'manual', kind: key, userConfirmed: true,
+  };
+  const col = pickColumn(g, key, -1);
+  chipDialog(g, chip, null, `${key}|${col >= 0 ? col : 0}`);
+}
+
+function skippedDialog(g, img, key = null) {
+  if (!img) return;
+  const cat = skipCategory(img);
+  const body = dialog(`
+    <h2>${cat === 'deleted' ? 'Tem đã bỏ' : 'Ảnh chưa dùng'}: ${esc(skipReason(img))}</h2>
+    <div class="muted small file-info">📄 ${esc(imageInfo(img))} – tìm file này trên máy nếu cần tải lại</div>
+    <img class="preview-img" src="/files/${img.id}/main" alt="Ảnh ${esc(img.filename || '')}">
+    <div class="row spread dlg-actions">
+      <span class="muted small">Nếu ảnh này là tem của thiết bị trong chứng thư, thêm vào bảng và kiểm tra SN.</span>
+      <div class="row"><button type="button" class="ghost" data-close>Đóng</button><button type="button" data-act="make">Thêm vào bảng…</button></div>
+    </div>`, 'wide');
+  $('[data-act="make"]', body).addEventListener('click', () => newChipFromImages(g, [img], key || bestRowFor(g, img)));
+}
+
+function quickDeleteChip(g, chipId, silent = false) {
+  const d = S.cert.data;
+  const chip = d.chips[chipId];
+  if (!chip) return;
+  const snap = silent ? null : snapshotCert();
+  for (const imgId of chip.images) { d.placed[imgId] = 'skip'; (d.userSkip ||= {})[imgId] = true; }
+  removeChip(g, chipId);
+  if (silent) return;
+  save();
+  renderReview();
+  undoable(`Đã xoá tem ${chip.sn || '(chưa có SN)'}`, snap);
+}
+
+function readMatrix(g, card) {
+  const before = groupChipIds(g);
+  const rowBefore = Object.fromEntries(before.map((id) => [id, chipRow(g, id)]));
+  for (const el of $$('.cell', card)) {
+    const ids = $$('.chip', el).map((c) => c.dataset.id);
+    g.cells[el.dataset.row][Number(el.dataset.unit)] = ids;
+    for (const id of ids) {
+      const chip = S.cert.data.chips[id];
+      if (!chip) continue;
+      chip.modelChecked = true;
+      delete chip.wrongModel;
+      if (rowBefore[id] !== el.dataset.row) {
+        chip.kind = el.dataset.row;
+        learnPlacement(g, chip, el.dataset.row);
+      }
+    }
+  }
+  g.tray = $$('.tray .chip', card).map((c) => c.dataset.id);
+  const now = new Set(groupChipIds(g));
+  for (const id of before) if (!now.has(id) && S.cert.data.chips[id]) g.tray.push(id);
+  save();
+  renderReview();
+}
+
+function chipDialog(g, chip, onSave, target = null) {
+  if (!chip) return;
+  const d = S.cert.data;
+  let shown = chip.images[0];
+  const inGroup = !!d.chips[chip.id];
+  const where = target || (inGroup ? chipLocation(g, chip.id) : 'tray');
+  const mergeTargets = inGroup
+    ? groupChipIds(g).map((id) => d.chips[id]).filter((c) => c && c.id !== chip.id && c.sn)
+      .sort((a, b) => (b.id === chip.dupOf) - (a.id === chip.dupOf))
+    : [];
+  const st = chipStatus(chip);
+  const body = dialog(`
+    <h2>${inGroup ? `Tem ${esc(chip.sn || '(chưa có SN)')}` : 'Thêm tem'}</h2>
+    <div class="small muted">
+      ${chip.src === 'manual' ? (chip.userConfirmed ? '✎ Bạn nhập / xác nhận' : '✎ Nhập tay') : `AI đọc từ tem · độ tin cậy ${Math.round((chip.conf || 0) * 100)}%`}
+      ${chip.product ? ` · Thiết bị: <b>${esc(chip.product)}</b>` : ''} ${st && st[0] !== 'neutral' ? statusBadgeHtml([st[0], st[1]]) : ''}
+    </div>
+    <div class="dlg-split">
+      <div>${chip.images.length ? `<img class="preview-img" id="chip-img" src="/files/${shown}/main" alt="Ảnh tem ${esc(chip.sn || '')}">
+        ${chip.images.length > 1 ? `<div class="thumbs mini">${chip.images.map((id, i) => `<button type="button" class="thumb" data-pick="${id}" aria-label="Ảnh ${i + 1}"><img alt="" src="/files/${id}/thumb"></button>`).join('')}</div>` : ''}`
+        : '<div class="muted no-img">Tem nhập tay, không có ảnh.</div>'}</div>
+      <div class="dlg-form">
+        <label class="field"><span>SN</span><input name="sn" class="mono" value="${esc(chip.sn)}" autofocus></label>
+        <label class="field"><span>Chuyển tới…</span><select name="move"><option value="tray" ${where === 'tray' ? 'selected' : ''}>Tem chưa xếp</option>${targetOptions(g, chip, where)}</select></label>
+        <div class="grid two-col">
+          <label class="field"><span>Model</span><input name="model" value="${esc(chip.model)}"></label>
+          <label class="field"><span>REF</span><input name="ref" class="mono" value="${esc(chip.ref || '')}"></label>
+          <label class="field"><span>LOT</span><input name="lot" class="mono" value="${esc(chip.lot || '')}"></label>
+          <label class="field"><span>Năm sản xuất</span><input name="year" value="${esc(chip.year)}"></label>
+          <label class="field"><span>Nước sản xuất</span><input name="country" value="${esc(chip.country)}"></label>
+        </div>
+        <label class="field"><span>Hãng</span><input name="maker" value="${esc(chip.maker)}"></label>
+        <p class="muted small">Model, hãng, nước trong chứng thư lấy theo file yêu cầu / danh mục sản phẩm (sửa ở “✎ Sửa” của dòng). Giá trị ở đây chỉ dùng khi chỗ đó để trống.</p>
+        ${chip.check ? `<details class="plain"><summary class="small">ⓘ chi tiết kỹ thuật</summary><div class="small muted">${esc(chip.check)}</div></details>` : ''}
+      </div>
+    </div>
+    ${mergeTargets.length ? `<div class="decide">
+      <b>Ảnh này chụp trùng một tem khác?</b> Gộp vào tem đó (ảnh được giữ, tem này bị bỏ):
+      <div class="row tight">
+        <label class="sr-only" for="merge-into">Gộp vào tem</label>
+        <select name="merge-into" id="merge-into">${mergeTargets.map((c) => `<option value="${c.id}" ${c.id === chip.dupOf ? 'selected' : ''}>SN ${esc(c.sn)}${c.model ? ` · ${esc(c.model)}` : ''}${c.id === chip.dupOf ? ' (nghi trùng)' : ''}</option>`).join('')}</select>
+        <button type="button" class="small ghost" data-act="merge">Gộp</button>
+        ${chip.dupOf ? '<button type="button" class="ghost small" data-act="not-dup">Không trùng, là tem khác</button>' : ''}
+      </div></div>` : ''}
+    <div class="row spread dlg-actions">
+      ${inGroup ? '<button type="button" class="danger" data-act="del">Xoá tem</button>' : '<span></span>'}
+      <div class="row"><button type="button" class="ghost" data-close>Huỷ</button><button type="button" data-act="ok">Lưu</button></div>
+    </div>`, 'wide');
+  $$('[data-pick]', body).forEach((t) => t.addEventListener('click', () => { shown = t.dataset.pick; $('#chip-img').src = `/files/${shown}/main`; }));
+  $('[name="sn"]', body).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('[data-act="ok"]', body).click(); } });
+  $('[data-act="ok"]', body).addEventListener('click', () => {
+    const snap = snapshotCert();
+    for (const f of ['sn', 'model', 'ref', 'lot', 'year', 'maker', 'country']) chip[f] = $(`[name="${f}"]`, body).value.trim();
+    chip.sn = chip.sn.replace(/\s+/g, '');
+    chip.conf = 1;
+    if (!inGroup) {
+      d.chips[chip.id] = chip;
+      for (const imgId of chip.images) {
+        d.placed[imgId] = chip.id;
+        const img = S.images.find((x) => x.id === imgId);
+        (d.placedAt ||= {})[imgId] = img?.attempt || 0;
+        delete d.userSkip?.[imgId];
+      }
+    }
+    onSave?.();
+    const move = $('[name="move"]', body).value;
+    if (!inGroup || move !== where) moveChip(g, chip.id, move);
+    save();
+    trainCollect(trainPairs([chip]), true).catch(() => {});
+    closeDialog();
+    renderReview();
+    if (!inGroup || move !== where) undoable(inGroup ? `Đã chuyển tem ${chip.sn}` : `Đã thêm tem ${chip.sn || '(chưa có SN)'}`, snap);
+  });
+  $('[data-act="merge"]', body)?.addEventListener('click', () => {
+    const snap = snapshotCert();
+    mergeChip(g, chip.id, $('[name="merge-into"]', body).value);
+    save();
+    closeDialog();
+    renderReview();
+    undoable('Đã gộp hai tem', snap);
+  });
+  $('[data-act="not-dup"]', body)?.addEventListener('click', () => {
+    delete chip.dupOf;
+    save();
+    closeDialog();
+    renderReview();
+  });
+  $('[data-act="del"]', body)?.addEventListener('click', () => {
+    closeDialog();
+    quickDeleteChip(g, chip.id);
+  });
+}
+
+const MAIN_MUC = [
+  { f: 'model', label: 'Mã sản phẩm' }, { f: 'ky_ma_hieu', label: 'Ký mã hiệu' }, { f: 'ref', label: 'REF' }, { f: 'lot', label: 'LOT' }, { f: 'sn', label: 'SN' },
+  { f: 'year', label: 'Năm sản xuất' }, { f: 'maker', label: 'Hãng sản xuất' },
+  { f: 'chu_so_huu', label: 'Hãng, nước chủ sở hữu' }, { f: 'country', label: 'Nước sản xuất' },
+];
+const ACC_MUC = [
+  { f: 'ky_ma_hieu', label: 'Ký mã hiệu' }, { f: 'model', label: 'Model' }, { f: 'ref', label: 'REF' }, { f: 'lot', label: 'LOT' }, { f: 'sn', label: 'SN' },
+  { f: 'year', label: 'Năm sản xuất' }, { f: 'maker', label: 'Hãng' }, { f: 'country', label: 'Nước sản xuất' },
+];
+const MUC_SOURCE = {
+  model: 'Model', ky_ma_hieu: 'Ký mã hiệu', ref: 'REF', lot: 'LOT', sn: 'danh sách SN', year: 'Năm sản xuất',
+  maker: 'Hãng sản xuất', chu_so_huu: 'Hãng, nước chủ sở hữu', country: 'Nước sản xuất',
+};
+
+function rowSns(g, key) {
+  ensureCells(g);
+  return (g.cells[key] || []).flat().map((id) => S.cert.data.chips[id]?.sn).filter(Boolean);
+}
+
+function setRowSns(g, key, list) {
+  const d = S.cert.data;
+  ensureCells(g);
+  const cols = g.cells[key];
+  if (!cols?.length) return;
+  const acc = g.item.phu_kien.find((a) => a.key === key);
+  const perUnit = key === 'main' ? 1 : Math.max(1, Math.round(Number(acc?.sl_moi_may) || 1));
+  const assigned = cols.map(() => []);
+  list.forEach((sn, i) => assigned[Math.min(Math.floor(i / perUnit), cols.length - 1)].push(sn));
+  cols.forEach((ids, u) => {
+    const existing = ids.filter((id) => d.chips[id]);
+    const keep = assigned[u].map((sn, j) => {
+      let chip = d.chips[existing[j]];
+      if (chip) {
+        if (chip.sn !== sn) Object.assign(chip, { sn, conf: 1 });
+      } else {
+        chip = { id: uid('c'), sn, model: '', year: '', maker: '', country: '', images: [], conf: 1, src: 'manual', kind: key };
+        d.chips[chip.id] = chip;
+      }
+      return chip.id;
+    });
+    for (const id of existing.slice(assigned[u].length)) {
+      if (d.chips[id].images?.length) g.tray.push(id);
+      else delete d.chips[id];
+    }
+    cols[u] = keep;
+  });
+}
+
+function rowDialog(g, key, after = fillReviewChecks, onCancel = null) {
+  const main = key === 'main';
+  const acc = main ? null : g.item.phu_kien.find((a) => a.key === key);
+  if (!main && !acc) return;
+  const ov = (g.overrides[key] ||= {});
+  const unitName = g.item.don_vi || 'máy';
+  const base = main
+    ? { model: g.item.model, maker: g.item.hang_sx, country: g.item.nuoc_sx }
+    : { model: acc.model, maker: acc.hang, country: acc.nuoc };
+  const labeled = main || acc.co_tem;
+  const snText = labeled ? rowSns(g, key).join('; ') : '';
+  const f = (name, label, value, attrs = '') =>
+    `<label class="field"><span>${esc(label)}</span><input name="${name}" value="${esc(value ?? '')}" ${attrs}></label>`;
+  const body = dialog(`
+    <h2>Sửa dòng · ${esc(main ? `Máy chính ${g.item.ten_hang || ''}` : accName(acc))}</h2>
+    <div class="grid">
+      ${main
+        ? f('ten_hang', 'Tên hàng', g.item.ten_hang) + f('mo_ta', 'Mô tả (trong ngoặc)', g.item.mo_ta)
+          + f('chu_so_huu', 'Hãng, nước chủ sở hữu', g.item.chu_so_huu)
+          + f('tieu_de_pk', 'Tiêu đề phần đi kèm', g.item.tieu_de_pk, 'placeholder="Cung cấp bao gồm:"')
+          + f('units', `Số lượng (${unitName})`, g.units, 'type="number" min="1" step="1"') + f('don_vi', 'Đơn vị tính', g.item.don_vi)
+        : f('ten', 'Tên thiết bị', acc.ten) + f('ghi_chu', 'Ghi chú (trong ngoặc)', acc.ghi_chu)
+          + f('sl_moi_may', `Số lượng / 1 ${unitName} (tổng = ${g.units} × số này)`, acc.sl_moi_may, 'type="number" min="0" step="any"')
+          + f('don_vi', 'Đơn vị tính', acc.don_vi)}
+      ${f('model', 'Model', ov.model, `placeholder="${esc(base.model || '')}"`)}
+      ${f('ky_ma_hieu', 'Ký mã hiệu', main ? g.item.ky_ma_hieu : acc.ky_ma_hieu)}
+      ${['ref', 'lot'].map((k) => f(k, `${k.toUpperCase()} (để trống = lấy từ tem nếu có)`, (main ? g.item : acc)[k], `class="mono" placeholder="${esc([...new Set((g.cells[key] || []).flat().map((id) => S.cert.data.chips[id]?.[k]).filter(Boolean))].join('; '))}"`)).join('')}
+      ${snNote(main ? g.item : acc, g)}
+      ${f('maker', 'Hãng sản xuất', ov.maker, `placeholder="${esc(base.maker || '')}"`)}
+      ${f('country', 'Nước sản xuất', ov.country, `placeholder="${esc(base.country || '')}"`)}
+      ${f('year', 'Năm sản xuất (điền vào = ghi đè năm đọc từ tem)', ov.year, `placeholder="${esc([...new Set((g.cells[key] || []).flat().map((id) => S.cert.data.chips[id]?.year).filter(Boolean))].join('; ') || 'tem không có năm')}"`)}
+    </div>
+    <div class="muted small">Model / hãng / nước để trống = dùng theo file yêu cầu (chữ mờ); nếu ảnh tem khác, cột Check sẽ hỏi bạn chọn theo ảnh hay giữ theo yêu cầu. Điền vào = luôn dùng giá trị bạn nhập.</div>
+    <div class="muc-box">
+      <div class="row spread"><b>Các mục ghi trong chứng thư</b>
+        <span class="row" style="gap:4px"><button type="button" class="ghost small" data-muc="add">+ Thêm mục</button><button type="button" class="ghost small" data-muc="reset">↺ Mặc định</button></span></div>
+      <div class="muted small">Sửa tên mục, xoá mục, đổi thứ tự (↑ ↓) hoặc thêm mục tự nhập. Mục trống giá trị sẽ không in ra.</div>
+      <div data-muc-list></div>
+    </div>
+    <label class="field"><span>SN (cách nhau bằng dấu chấm phẩy, theo thứ tự Máy 1, Máy 2…)${main ? '' : ' – chỉ ghi vào chứng thư khi tick “Có tem”'}</span><textarea name="sns" rows="3">${esc(snText)}</textarea></label>
+    ${main ? '' : `
+      <label class="field"><span>Dòng bổ sung bên dưới tên (mỗi dòng một ý)</span><textarea name="dong_them" rows="2">${esc((acc.dong_them || []).join('\n'))}</textarea></label>
+      <label class="check"><input type="checkbox" name="co_tem" ${acc.co_tem ? 'checked' : ''}> Có tem: ghi model / SN / năm / hãng / nước cho thiết bị này</label>`}
+    <label class="check"><input type="checkbox" name="keep_doc" ${ov.keep_doc ? 'checked' : ''}> Giữ theo file yêu cầu cho cả dòng (không hỏi lại khi tem khác)</label>
+    <label class="check"><input type="checkbox" name="phu_luc" ${ov.phu_luc ? 'checked' : ''}> Ghi SN ở phụ lục kể cả khi dưới 30 SN</label>
+    <p class="small muted">Từ 30 SN trên một dòng, chứng thư tự chuyển SN xuống phụ lục.</p>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="ghost" data-close>Huỷ</button><button type="button" data-act="ok">Lưu</button></div>`);
+  const val = (name) => $(`[name="${name}"]`, body)?.value.trim() ?? '';
+  let saved = false;
+  const defaults = main ? MAIN_MUC : ACC_MUC.filter((m) => ['ky_ma_hieu', 'ref', 'lot'].includes(m.f) || (acc.truong || ['model', 'sn', 'year', 'maker', 'country']).includes(m.f));
+  let muc = structuredClone((main ? g.item.muc : acc.muc) || defaults);
+  const mucList = $('[data-muc-list]', body);
+  const readMuc = () => $$('[data-muc-row]', mucList).forEach((el, i) => {
+    muc[i].label = $('[data-muc-label]', el).value;
+    const v = $('[data-muc-value]', el);
+    if (v) muc[i].value = v.value;
+  });
+  const drawMuc = () => {
+    const missing = defaults.filter((m) => !muc.some((x) => x.f === m.f));
+    mucList.innerHTML = muc.map((m, i) => `<div class="muc-row" data-muc-row>
+        <input data-muc-label value="${esc(m.label || '')}" placeholder="Tên mục">
+        ${m.f ? `<span class="muted small muc-src">tự lấy: ${esc(MUC_SOURCE[m.f] || m.f)}</span>` : `<input data-muc-value value="${esc(m.value || '')}" placeholder="Nội dung">`}
+        <button type="button" class="ghost small" data-muc="up" data-i="${i}" ${i ? '' : 'disabled'}>↑</button>
+        <button type="button" class="ghost small" data-muc="down" data-i="${i}" ${i < muc.length - 1 ? '' : 'disabled'}>↓</button>
+        <button type="button" class="ghost small danger-text" data-muc="del" data-i="${i}" title="Xoá mục">🗑</button>
+      </div>`).join('') + (missing.length ? `<div class="row small" style="gap:4px;margin-top:4px"><span class="muted">Thêm lại mục có sẵn:</span>
+        ${missing.map((m) => `<button type="button" class="linklike" data-muc="restore" data-f="${m.f}">+ ${esc(m.label)}</button>`).join('')}</div>` : '');
+  };
+  drawMuc();
+  $('.muc-box', body).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-muc]');
+    if (!b) return;
+    readMuc();
+    const i = Number(b.dataset.i);
+    if (b.dataset.muc === 'add') muc.push({ label: '', value: '' });
+    else if (b.dataset.muc === 'reset') muc = structuredClone(defaults);
+    else if (b.dataset.muc === 'del') muc.splice(i, 1);
+    else if (b.dataset.muc === 'up') [muc[i - 1], muc[i]] = [muc[i], muc[i - 1]];
+    else if (b.dataset.muc === 'down') [muc[i + 1], muc[i]] = [muc[i], muc[i + 1]];
+    else if (b.dataset.muc === 'restore') muc.push(structuredClone(defaults.find((m) => m.f === b.dataset.f)));
+    drawMuc();
+    if (b.dataset.muc === 'add') $$('[data-muc-label]', mucList).at(-1)?.focus();
+  });
+  if (onCancel) $('#dialog').addEventListener('close', () => { if (!saved) onCancel(); }, { once: true });
+  $('[data-act="ok"]', body).addEventListener('click', () => {
+    if (main) {
+      const units = Math.round(Number(val('units')));
+      if (!(units >= 1)) return toast('Số lượng máy phải từ 1 trở lên', true);
+      for (const k of ['ten_hang', 'mo_ta', 'chu_so_huu', 'don_vi', 'tieu_de_pk', 'ky_ma_hieu', 'ref', 'lot']) g.item[k] = val(k);
+      g.units = units;
+    } else {
+      for (const k of ['ten', 'ghi_chu', 'don_vi', 'ky_ma_hieu', 'ref', 'lot']) acc[k] = val(k);
+      acc.sl_moi_may = Number(val('sl_moi_may')) || 0;
+      acc.dong_them = val('dong_them').split('\n').map((s) => s.trim()).filter(Boolean);
+      acc.co_tem = $('[name="co_tem"]', body).checked;
+      acc.tem_src = 'user';
+      if (acc.co_tem) acc.truong ||= ['model', 'sn', 'year', 'maker', 'country'];
+    }
+    readMuc();
+    const cleaned = muc.filter((m) => m.f || (m.label || '').trim() || (m.value || '').trim());
+    const target = main ? g.item : acc;
+    if (JSON.stringify(cleaned) === JSON.stringify(defaults)) delete target.muc;
+    else target.muc = cleaned;
+    for (const k of ['model', 'maker', 'country', 'year']) ov[k] = val(k);
+    ov.keep_doc = $('[name="keep_doc"]', body).checked;
+    ov.phu_luc = $('[name="phu_luc"]', body).checked;
+    ensureCells(g);
+    if ((main || acc.co_tem) && val('sns') !== snText) {
+      setRowSns(g, key, val('sns').split(/[;,\n]+/).map((s) => s.replace(/\s+/g, '')).filter(Boolean));
+    }
+    saved = true;
+    save();
+    closeDialog();
+    after();
+  });
+}
+
+function infoDialog(after) {
+  const info = S.cert.data.info;
+  const body = dialog(`
+    <h2>Sửa thông tin chung</h2>
+    <div class="grid two">${INFO_FIELDS.map((f) => infoField(f, 'name')).join('')}</div>
+    <div class="row dlg-actions"><button type="button" class="ghost" data-close>Huỷ</button><button type="button" data-act="ok">Lưu</button></div>`, 'wide');
+  $('[data-act="ok"]', body).addEventListener('click', () => {
+    for (const [k] of INFO_FIELDS) info[k] = $(`[name="${k}"]`, body).value;
+    save();
+    closeDialog();
+    after();
+  });
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
