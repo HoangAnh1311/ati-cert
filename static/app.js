@@ -4434,6 +4434,255 @@ async function cfgBuild() {
 }
 
 // where an unplaced source line most likely belongs: after the last node above it in the same file and table
+function cfgTarget(src) {
+  let best = null;
+  for (const m of S.cfg.draft.machines) {
+    for (const n of [m, ...cfgFlat(m.children)]) {
+      const s = n.source;
+      if (!s || s.file !== src.file || s.table !== src.table || (s.row ?? 0) > (src.row ?? 0)) continue;
+      if (!best || (s.row ?? 0) >= (best.s.row ?? 0)) best = { m, n, s };
+    }
+  }
+  if (best) return { m: best.m, after: best.n === best.m ? null : best.n };
+  const m = S.cfg.draft.machines.find((x) => x.source?.file === src.file) || S.cfg.draft.machines[S.cfg.draft.machines.length - 1];
+  return m ? { m, after: null } : null;
+}
+
+function cfgNodeFrom(src, m) {
+  const [first = '', ...rest] = String(src.text || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  const q = first.match(CFG_QTY);
+  const node = { id: uid('n'), text: first, lines: rest, qty: { n: null, unit: '', raw: '', per_machine: '' }, level: 1, intro: false, children: [], label: {}, source: src };
+  if (q) {
+    const per = Number(q[2].replace(',', '.'));
+    const n = per * (Number(m.qty?.n) || 1);
+    node.text = [q[1].trim(), q[4]].filter(Boolean).join(' ');
+    node.qty = { n, unit: q[3].trim(), raw: cfgFmt(n, q[3].trim()), per_machine: `${q[2]} ${q[3].trim()}`.trim() };
+  }
+  if (!q && /bao gồm\s*:?\s*$/i.test(first)) node.intro = true;
+  return node;
+}
+
+function cfgPlace(index, where) {
+  const d = S.cfg.draft;
+  const src = d.unplaced[index];
+  const m = d.machines.find((x) => x.id === where.m) || d.machines[0];
+  if (!src || !m) return;
+  cfgSnap();
+  const list = cfgFlat(m.children);
+  const node = cfgNodeFrom(src, m);
+  const at = where.after ? list.findIndex((n) => n.id === where.after) : -1;
+  if (at >= 0) {
+    node.level = list[at].level;
+    list.splice(cfgBlockEnd(list, at), 0, node);
+  } else list.push(node);
+  m.children = cfgTree(list);
+  d.unplaced.splice(index, 1);
+  cfgRender();
+  cfgSave(0);
+  cfgSelect(node.id);
+  toast(`Đã thêm “${node.text}” vào STT ${m.stt}`, false, { label: 'Hoàn tác', run: cfgUndo });
+}
+
+function cfgRenderIssues() {
+  const box = $('#cfg-issues');
+  const d = S.cfg.draft;
+  const un = d?.unplaced || [];
+  const warns = d?.warnings || [];
+  box.hidden = !un.length && !warns.length;
+  if (box.hidden) { box.innerHTML = ''; return; }
+  const options = (sel) => d.machines.map((m) => [
+    `<option value="${esc(m.id)}|" ${sel === `${m.id}|` ? 'selected' : ''}>cuối STT ${esc(m.stt)}</option>`,
+    ...cfgFlat(m.children).map((n) => `<option value="${esc(m.id)}|${esc(n.id)}" ${sel === `${m.id}|${n.id}` ? 'selected' : ''}>STT ${esc(m.stt)} · sau “${esc((n.text || '').slice(0, 50))}”</option>`),
+  ].join('')).join('');
+  box.innerHTML = `
+    <h2 id="cfg-issues-h" class="danger-text">⚠ Cần xử lý: ${un.length ? `${un.length} dòng nguồn chưa có trong bản nháp` : ''}${un.length && warns.length ? ' · ' : ''}${warns.length ? `${warns.length} cảnh báo` : ''}</h2>
+    ${un.length ? `<p class="small">Mọi dòng của phần cấu hình phải nằm trong chứng thư. Bấm “thêm vào …” để đưa dòng vào bản nháp (sửa lại sau ở cột giữa), hoặc chọn chỗ khác.</p>
+    <ul class="cfg-unplaced">${un.map((s, i) => {
+      const t = cfgTarget(s);
+      const sel = t ? `${t.m.id}|${t.after?.id || ''}` : '';
+      return `<li data-unplaced="${i}">
+        <div class="grow"><div class="cfg-src-text">${esc(s.text)}</div><div class="small muted">📄 ${esc(s.file)} · ${esc(cfgPos(s))}</div></div>
+        <span class="row tight"><button type="button" class="small" data-place="${i}">thêm vào ${t ? `STT ${esc(t.m.stt)}${t.after ? ` sau “${esc((t.after.text || '').slice(0, 30))}”` : ''}` : '…'}</button>
+        <select class="place" data-place-to="${i}" aria-label="Chỗ thêm dòng “${esc(String(s.text).split('\n')[0].slice(0, 60))}”">${options(sel)}</select></span>
+      </li>`;
+    }).join('')}</ul>` : ''}
+    ${warns.length ? `<ul class="cfg-warn">${warns.map((w, i) => `<li><span>⚠ ${esc(w)}</span> <button type="button" class="link-btn" data-warn-ok="${i}">Đã xem</button></li>`).join('')}</ul>` : ''}`;
+  $$('[data-place]', box).forEach((b) => b.addEventListener('click', () => {
+    const [m, after] = $(`[data-place-to="${b.dataset.place}"]`, box).value.split('|');
+    cfgPlace(Number(b.dataset.place), { m, after });
+  }));
+  $$('[data-place-to]', box).forEach((s) => s.addEventListener('change', () => {
+    const b = $(`[data-place="${s.dataset.placeTo}"]`, box);
+    b.textContent = `thêm vào ${s.selectedOptions[0].textContent}`;
+  }));
+  $$('[data-warn-ok]', box).forEach((b) => b.addEventListener('click', () => {
+    cfgSnap();
+    d.warnings.splice(Number(b.dataset.warnOk), 1);
+    cfgRenderIssues();
+    cfgSave(0);
+  }));
+}
+
+function cfgSourceCol() {
+  const d = S.cfg.draft;
+  const entries = new Map();
+  const add = (s, id, unplaced = false) => {
+    if (!s) return;
+    const key = cfgSrcKey(s);
+    const e = entries.get(key) || { s, ids: [], unplaced: false };
+    if (id) e.ids.push(id);
+    e.unplaced ||= unplaced;
+    entries.set(key, e);
+  };
+  for (const m of d.machines) { add(m.source, m.id); cfgFlat(m.children).forEach((n) => add(n.source, n.id)); }
+  (d.unplaced || []).forEach((s) => add(s, null, true));
+  const order = [...new Set([...(d.files || []), ...S.cfg.files.map((f) => f.name)])];
+  const list = [...entries.values()].sort((a, b) => (order.indexOf(a.s.file) - order.indexOf(b.s.file)) || ((a.s.table ?? 0) - (b.s.table ?? 0))
+    || ((a.s.row ?? 0) - (b.s.row ?? 0)) || ((a.s.para ?? -1) - (b.s.para ?? -1)));
+  const byFile = order.map((file) => [file, list.filter((e) => e.s.file === file)]).filter(([, l]) => l.length);
+  return byFile.map(([file, l]) => {
+    const full = S.cfg.files.find((f) => f.name === file);
+    return `<div class="src-file"><h4>📄 ${esc(file)}</h4>
+      <ol class="src-lines">${l.map((e) => {
+        const machine = d.machines.find((m) => m.id === e.ids[0]);
+        return `<li${machine ? ' class="src-machine"' : ''}><button type="button" class="src-line${e.unplaced ? ' unplaced' : ''}" data-nodes="${esc(e.ids.join(' '))}" data-src="${esc(cfgSrcKey(e.s))}">
+          <span class="src-pos">${esc(cfgPos(e.s))}</span><span class="src-text">${esc(e.s.text)}</span>
+          <span class="src-to">${e.unplaced ? '<span class="danger-text">✕ chưa có trong bản nháp</span>' : `→ ${esc(e.ids.map(cfgLabel).join(' · '))}`}</span></button></li>`;
+      }).join('')}</ol>
+      ${full ? `<details class="plain"><summary>Toàn văn file (${full.lines.length} dòng)</summary><ol class="src-full">${full.lines.map((t) => `<li>${esc(t)}</li>`).join('')}</ol></details>` : ''}
+    </div>`;
+  }).join('') || '<p class="muted small">Chưa có dòng nguồn.</p>';
+}
+
+const CFG_TOOLS = [['out', '⇤', 'Lùi ra một cấp (Alt+←)'], ['in', '⇥', 'Thụt vào một cấp (Alt+→)'], ['up', '↑', 'Lên trên (Alt+↑)'], ['down', '↓', 'Xuống dưới (Alt+↓)'],
+  ['add', '＋', 'Thêm dòng bên dưới'], ['del', '✕', 'Xoá dòng']];
+
+function cfgNodeRow(m, n, list, i) {
+  const prev = list[i - 1];
+  const can = { out: n.level > 1, in: !!prev && n.level <= prev.level && n.level < CFG_MAX_LEVEL,
+    up: list.slice(0, i).reverse().find((x) => x.level <= n.level)?.level === n.level, down: list[cfgBlockEnd(list, i)]?.level === n.level, add: true, del: true };
+  const name = n.text || 'dòng trống';
+  const lines = n.lines || [];
+  return `<li class="cfg-node lv-${n.level}${n.source ? '' : ' manual'}" data-node="${esc(n.id)}">
+    <div class="cfg-node-main">
+      <span class="cfg-bullet" aria-hidden="true">${n.level > 1 ? '–' : '•'}</span>
+      <textarea class="ol-name cfg-text" data-f="text" rows="${Math.max(1, Math.ceil((n.text || '').length / 42))}" aria-label="Nội dung dòng (cấp ${n.level})" placeholder="Tên thiết bị / phụ kiện">${esc(n.text)}</textarea>
+      <input class="cfg-qty compact" data-f="qty" value="${esc(n.qty?.raw || '')}" aria-label="Số lượng của “${esc(name)}”" placeholder="SL">
+    </div>
+    <div class="cfg-node-meta">
+      <label class="check small" title="Dòng có các mục con, kết thúc bằng “Cung cấp bao gồm:”"><input type="checkbox" data-f="intro" ${n.intro ? 'checked' : ''}> <i>Cung cấp bao gồm:</i></label>
+      ${lines.length ? '' : '<button type="button" class="link-btn" data-act="lines">+ dòng phụ</button>'}
+      ${n.source ? '' : '<span class="badge neutral" title="Dòng thêm tay, không có trong file cấu hình">Thêm tay</span>'}
+      <span class="ol-tools">${CFG_TOOLS.map(([a, ico, t]) => `<button type="button" class="icon-btn${a === 'del' ? ' danger-text' : ''}" data-act="${a}" title="${t}" aria-label="${t}: ${esc(name)}" ${can[a] ? '' : 'disabled'}>${ico}</button>`).join('')}</span>
+    </div>
+    ${lines.length ? `<textarea class="cfg-lines" data-f="lines" rows="${Math.min(6, lines.length)}" aria-label="Dòng phụ của “${esc(name)}”, mỗi dòng một ý">${esc(lines.join('\n'))}</textarea>` : ''}
+  </li>`;
+}
+
+function cfgMachineBlock(m, k, n) {
+  const list = cfgFlat(m.children);
+  return `<div class="cfg-machine" data-mid="${esc(m.id)}">
+    <div class="cfg-mhead" data-node="${esc(m.id)}">
+      <span class="ol-stt" title="STT theo file cấu hình">${esc(m.stt)}</span>
+      <input class="ol-name ol-title" data-mf="title" value="${esc(m.title)}" aria-label="Tên máy STT ${esc(m.stt)}">
+      <span class="ol-tools">
+        <button type="button" class="icon-btn" data-mact="up" title="Đưa máy lên trên" aria-label="Đưa máy STT ${esc(m.stt)} lên trên" ${k ? '' : 'disabled'}>↑</button>
+        <button type="button" class="icon-btn" data-mact="down" title="Đưa máy xuống dưới" aria-label="Đưa máy STT ${esc(m.stt)} xuống dưới" ${k < n - 1 ? '' : 'disabled'}>↓</button>
+        <button type="button" class="icon-btn danger-text" data-mact="del" title="Bỏ máy khỏi bản nháp" aria-label="Bỏ máy STT ${esc(m.stt)} khỏi bản nháp">✕</button>
+      </span>
+    </div>
+    <details class="cfg-mmeta plain"><summary>STT, số lượng, các dòng thông tin của máy</summary>
+      <div class="grid two">
+        <label class="field"><span>STT</span><input data-mf="stt" value="${esc(m.stt)}" inputmode="numeric"></label>
+        <label class="field"><span>Số lượng máy</span><input data-mf="qty" value="${esc(m.qty?.raw || '')}"></label>
+        <label class="field wide"><span>Các dòng thông tin (mỗi dòng một ý, giữ nguyên văn)</span><textarea data-mf="lines" rows="${Math.min(8, Math.max(2, (m.lines || []).length))}">${esc((m.lines || []).join('\n'))}</textarea></label>
+        <label class="field wide"><span>Dòng kết (in nghiêng)</span><input data-mf="intro" value="${esc(m.intro || 'Cung cấp bao gồm:')}"></label>
+      </div>
+    </details>
+    <ol class="cfg-nodes">${list.map((x, i) => cfgNodeRow(m, x, list, i)).join('')}</ol>
+    <button type="button" class="link-btn" data-mact="add">+ Thêm dòng vào STT ${esc(m.stt)}</button>
+  </div>`;
+}
+
+function cfgRenderEditor() {
+  const box = $('#cfg-editor');
+  const d = S.cfg.draft;
+  box.hidden = !d;
+  if (!d) { box.innerHTML = ''; return; }
+  const sorted = d.machines.every((m, i, a) => !i || naturalSort(String(a[i - 1].stt), String(m.stt)) <= 0);
+  const focus = document.activeElement?.closest?.('#cfg-tree') ? { id: document.activeElement.closest('[data-node]')?.dataset.node, f: document.activeElement.dataset.f || document.activeElement.dataset.mf, act: document.activeElement.dataset.act } : null;
+  const scroll = $('#cfg-tree')?.scrollTop || 0;
+  box.innerHTML = `
+    <div class="card-head"><h2 id="cfg-editor-h">2. Bản nháp chứng thư</h2>
+      <span class="row tight"><span class="small muted" id="cfg-saved" role="status"></span>
+        <button type="button" class="ghost small" id="cfg-sort" ${sorted ? 'disabled title="Các máy đã theo thứ tự STT"' : ''}>Sắp xếp máy theo STT</button></span></div>
+    ${S.cfg.engine?.parser === 'stub' || S.cfg.engine?.writer === 'stub' ? '<p class="small muted">Bộ đọc / bộ ghi chứng thư đang là bản thử (stub): kết quả chỉ để thử giao diện.</p>' : ''}
+    <p class="small muted">Bấm một dòng ở bất kỳ cột nào để thấy nó ở hai cột kia. Cột giữa: sửa chữ, số lượng; ⇤ ⇥ đổi cấp (mục con in “- …”), ↑ ↓ đổi thứ tự, ＋ thêm, ✕ xoá (dòng nguồn quay về danh sách đỏ). Phím tắt: Alt + mũi tên.</p>
+    <div class="cfg3">
+      <section class="cfg-col" aria-labelledby="cfg-src-h"><h3 id="cfg-src-h">Nguồn: file cấu hình</h3><div class="cfg-scroll" id="cfg-src">${cfgSourceCol()}</div></section>
+      <section class="cfg-col" aria-labelledby="cfg-tree-h"><h3 id="cfg-tree-h">Bản nháp (sửa được)</h3><div class="cfg-scroll" id="cfg-tree">${d.machines.map((m, k) => cfgMachineBlock(m, k, d.machines.length)).join('') || '<p class="muted small">Bản nháp chưa có máy nào.</p>'}</div></section>
+      <section class="cfg-col" aria-labelledby="cfg-prev-h"><h3 id="cfg-prev-h">Xem trước chứng thư (như file Word)</h3><div class="cfg-scroll" tabindex="0" aria-labelledby="cfg-prev-h" role="region"><div class="doc cfg-doc" id="cfg-doc">${S.cfg.html || '<p class="muted">Đang tạo bản xem trước…</p>'}</div></div></section>
+    </div>`;
+  $('#cfg-tree').scrollTop = scroll;
+  cfgBindEditor(box);
+  cfgMapPreview();
+  if (S.cfg.html == null) api(`/api/certs/${S.cert.id}/cfg/preview`).then((r) => cfgSetPreview(r.html)).catch(() => {});
+  if (focus?.id) {
+    const row = $(`#cfg-tree [data-node="${CSS.escape(focus.id)}"]`);
+    const el = row && ((focus.f && $(`[data-f="${focus.f}"], [data-mf="${focus.f}"]`, row)) || (focus.act && $(`[data-act="${focus.act}"]:not([disabled])`, row)) || $('input', row));
+    el?.focus();
+  }
+  if (S.cfg.sel) cfgSelect(S.cfg.sel, 'tree');
+}
+
+function cfgSetPreview(html) {
+  S.cfg.html = html || '<p class="danger-text">Không tạo được bản xem trước.</p>';
+  const doc = $('#cfg-doc');
+  if (!doc) return;
+  doc.innerHTML = S.cfg.html;
+  cfgMapPreview();
+  if (S.cfg.sel) {
+    const row = $(`#cfg-doc [data-cfg="${CSS.escape(S.cfg.sel)}"]`);
+    row?.classList.add('is-sel');
+  }
+}
+
+// preview rows -> draft ids: the writer's data-node when present, else the rows in draft order matched by their text
+function cfgMapPreview() {
+  const doc = $('#cfg-doc');
+  if (!doc || !S.cfg.draft) return;
+  const order = [];
+  for (const m of S.cfg.draft.machines) { order.push([m.id, m.title]); cfgFlat(m.children).forEach((n) => order.push([n.id, n.text])); }
+  const ids = new Set(order.map(([id]) => id));
+  const rows = $$('tr', doc).filter((tr) => tr.querySelector('td'));
+  if (rows.some((tr) => ids.has(tr.dataset.node))) {
+    rows.forEach((tr) => { if (ids.has(tr.dataset.node)) tr.dataset.cfg = tr.dataset.node; });
+    return;
+  }
+  let at = 0;
+  for (const [id, text] of order) {
+    const want = cfgNorm(text).slice(0, 40);
+    if (!want) continue;
+    for (let k = at; k < rows.length; k++) {
+      if (cfgNorm(rows[k].textContent).includes(want)) { rows[k].dataset.cfg = id; at = k + 1; break; }
+    }
+  }
+}
+
+function cfgSelect(id, from) {
+  S.cfg.sel = id;
+  $$('#cfg-editor .is-sel').forEach((el) => el.classList.remove('is-sel'));
+  if (!id) return;
+  const tree = $(`#cfg-tree [data-node="${CSS.escape(id)}"]`);
+  const src = $$('#cfg-src [data-nodes]').filter((b) => b.dataset.nodes.split(' ').includes(id));
+  const row = $(`#cfg-doc [data-cfg="${CSS.escape(id)}"]`);
+  [tree, ...src, row].forEach((el) => el?.classList.add('is-sel'));
+  const near = (el) => el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (from !== 'tree') near(tree);
+  if (from !== 'src') near(src[0]);
+  if (from !== 'prev') near(row);
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
