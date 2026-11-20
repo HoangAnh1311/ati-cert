@@ -3124,6 +3124,86 @@ function xhr(method, url, body, onProgress) {
   });
 }
 
+// ---------------- polling ----------------
+
+let pollTimer = null;
+const hasWorkInProgress = () => S.images.some((i) => i.status === 'pending' || i.status === 'analyzing') || S.pending.some((p) => !p.failed);
+
+let polling = false;
+let dragging = false;
+let reviewDirty = false;
+let reviewRenderedAt = 0;
+
+// 2s while uploads / AI reads are running, 8s otherwise (15s in a background tab)
+function startPolling(delay = 2000) {
+  if (pollTimer) { if (delay > 2000) return; clearTimeout(pollTimer); }
+  pollTimer = setTimeout(pollOnce, delay);
+}
+
+async function pollOnce() {
+  pollTimer = null;
+  if (!S.cert) return;
+  if (polling) return startPolling();
+  polling = true;
+  try {
+    if (await fetchImages()) {
+      renderSide();
+      await autoDetectModels();
+      if (S.step === 2) { S.cert.data.groups.forEach((g) => { for (let u = -1; u < g.units; u++) paintUnit(g.id, u); }); paintPool(); }
+      if (S.step === 3 && !dragging && syncChips()) reviewDirty = true;
+    }
+    const idle = !hasWorkInProgress();
+    if (reviewDirty && S.step === 3 && !dragging && !document.querySelector('dialog[open]') && !document.activeElement?.matches?.('select, input')
+        && (idle || Date.now() - reviewRenderedAt > (S.images.length > 150 ? 6000 : 2000))) {
+      reviewDirty = false;
+      reviewRenderedAt = Date.now();
+      renderReview();
+    }
+    updateBar();
+  } catch (_) { /* retry next tick */ } finally {
+    polling = false;
+  }
+  if (S.cert && !pollTimer) startPolling(hasWorkInProgress() || reviewDirty ? 2000 : document.hidden ? 15000 : 8000);
+}
+
+const normModel = (s) => (s || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+
+async function autoDetectModels() {
+  for (const g of S.cert.data.groups) {
+    if (g.model_key) continue;
+    const mains = S.images.filter((i) => i.group_id === g.id && i.status === 'done' && i.ai?.kind === 'main' && i.ai.model);
+    if (!mains.length) continue;
+    let match = null;
+    for (const img of mains) {
+      const m = normModel(img.ai.model);
+      if (!m) continue;
+      match = S.catalog.find((c) => normModel(c.key) === m || normModel(c.model) === m)
+        || S.catalog.find((c) => {
+          const cm = normModel(c.model);
+          return cm.length >= 3 && m.length >= 3 && (m.includes(cm) || cm.includes(m));
+        });
+      if (match) break;
+    }
+    if (!match) {
+      if (!g.unknownModel) {
+        g.unknownModel = mains[0].ai.model;
+        toast(`AI đọc được model “${mains[0].ai.model}” nhưng chưa có trong danh mục sản phẩm. Thêm model ở trang Danh mục sản phẩm rồi chọn lại.`, true);
+        save();
+      }
+      continue;
+    }
+    g.model_key = match.key;
+    g.item = clone(match);
+    delete g.unknownModel;
+    resetGroupChips(g);
+    await saveNow();
+    const res = await retryImages(S.images.filter((i) => i.group_id === g.id));
+    toast(`AI đã nhận ra model ${match.key}. ${retrySummary(res)}`);
+    startPolling();
+    if (S.step === 2) renderGroups();
+  }
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
