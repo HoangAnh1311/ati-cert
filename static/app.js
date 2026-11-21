@@ -4921,6 +4921,276 @@ async function cfgToGroups() {
   location.hash = `#/cert/${S.cert.id}/2`;
 }
 
+// ---------------- step 4: preview ----------------
+
+function dedupeSns() {
+  const d = S.cert.data;
+  const allowed = new Set(d.dupSnOk || []);
+  const seen = new Map();
+  const removed = [];
+  for (const g of d.groups) {
+    if (!g.item) continue;
+    ensureCells(g);
+    for (const r of labeledRows(g)) for (const col of g.cells[r.key] || []) for (const id of [...col]) {
+      const chip = d.chips[id];
+      const sn = normSn(chip?.sn);
+      if (!sn || allowed.has(sn)) continue;
+      const first = seen.get(sn);
+      if (!first) { seen.set(sn, { g, id }); continue; }
+      removed.push(chip.sn);
+      for (const imgId of chip.images || []) {
+        const keep = d.chips[first.id];
+        if (!keep.images.includes(imgId)) keep.images.push(imgId);
+        d.placed[imgId] = first.id;
+      }
+      removeChip(g, id);
+    }
+  }
+  return removed;
+}
+
+async function renderPreview() {
+  const cert = S.cert;
+  const expanded = new Set($$('#step details[open][id]').map((el) => el.id));
+  syncChips();
+  const before = JSON.stringify({ groups: S.cert.data.groups, chips: S.cert.data.chips, placed: S.cert.data.placed });
+  const removed = dedupeSns();
+  if (removed.length) {
+    toast(`Đã xoá ${removed.length} SN trùng: ${[...new Set(removed)].join('; ')}`, false, {
+      label: 'Hoàn tác',
+      run: () => {
+        Object.assign(S.cert.data, JSON.parse(before));
+        S.cert.data.dupSnOk = [...new Set([...(S.cert.data.dupSnOk || []), ...removed.map(normSn)])];
+        save();
+        renderPreview();
+      },
+    });
+  }
+  await saveNow();
+  const fromDraft = S.cert.data.groups.some(isDraftGroup);
+  const [p, plan, draftDoc] = await Promise.all([api(`/api/certs/${S.cert.id}/preview`),
+    fromDraft ? api(`/api/certs/${S.cert.id}/draft-changes`).catch(() => null) : null,
+    fromDraft ? api(`/api/certs/${S.cert.id}/draft-preview`).catch(() => null) : null]);
+  if (S.step !== 4 || S.cert !== cert) return;
+  const draftHtml = draftDoc?.html || '';
+  const info = p.info;
+  const line = ([text, style]) => `<div class="line">${style === true ? `<b>${esc(text)}</b>` : style === 'italic' ? `<i>${esc(text)}</i>` : esc(text)}</div>`;
+  const rowId = (r) => `row-${r.group_id}-${r.key}`;
+  const flagged = p.rows.filter((r) => r.issues?.length);
+  const general = p.general || [];
+  const total = flagged.reduce((n, r) => n + r.issues.length, 0) + general.length;
+  const unplacedImages = trayImgs().length;
+  const unplacedTags = cert.data.groups.reduce((n, g) => n + (g.tray || []).filter((id) => cert.data.chips[id]?.sn?.trim()).length, 0);
+  const omitted = [unplacedImages && `${unplacedImages} ảnh`, unplacedTags && `${unplacedTags} tem`].filter(Boolean).join(', ');
+  const issueItems = [
+    ...flagged.flatMap((r) => r.issues.map((x) => ({ r, x }))),
+  ];
+  const done = S.cert.status === 'exported' ? (S.lastExport?.[S.cert.id] || { at: S.cert.exported_at }) : null;
+  $('#step').innerHTML = `
+    ${done ? `<section class="done-panel" role="status" aria-labelledby="done-title">
+      <div class="row spread">
+        <div><h3 id="done-title"><span class="badge success">✓ Đã xuất</span> ${done.name ? esc(done.name) : 'Chứng thư đã được xuất'}</h3>
+          <div class="small muted">${done.at ? `Lúc ${esc(fmtWhen(done.at))} · ` : ''}Ảnh sẽ tự xoá sau 90 ngày kể từ lần xuất cuối. Sửa tiếp rồi xuất lại nếu cần.</div></div>
+        <button type="button" class="ghost" id="redownload">${done.url ? '⬇ Tải lại file' : '⬇ Xuất & tải lại'}</button>
+      </div>
+      ${done.warnings?.length ? `<details class="plain"><summary class="small">Đã xuất kèm ${done.warnings.length} cảnh báo bạn chấp nhận</summary><ul class="small">${done.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
+    </section>` : ''}
+    ${total ? `<details id="export-issues" class="review-summary notice">
+      <summary>Cần kiểm tra · ${total} mục${omitted ? ` · ${omitted} chưa xếp, không xuất` : ''}</summary>
+      ${flagged.map((r) => `<div class="review-line">
+        <a href="#" data-jump="${esc(rowId(r))}">${esc([r.stt, r.lines[0]?.[0]].filter(Boolean).join('. '))}</a>
+        <ul>${r.issues.map((x) => `<li class="${lvl(x.level)}-text">${esc(x.text)}</li>`).join('')}</ul>
+        <a class="fix-link" data-fix-group="${esc(r.group_id)}" data-fix-key="${esc(r.key)}">Sửa</a>
+      </div>`).join('')}
+      ${general.length ? `<ul class="general-issues">${general.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+    </details>` : '<div class="banner success" role="status">Không có cảnh báo.</div>'}
+    ${plan?.base ? draftPanel(plan) : ''}
+    ${fromDraft && (!plan?.base || !draftHtml) ? '<div class="banner warning">Không xem được bản nháp Word. Hãy kiểm tra tệp gốc trước khi xuất.</div>' : ''}
+    ${draftHtml ? `<div class="doc draft-doc">${draftHtml}</div>
+    <details class="plain row-check" id="row-check"><summary>Kiểm tra và sửa từng dòng</summary>` : ''}
+    <div class="doc">
+      <h1>CHỨNG THƯ GIÁM ĐỊNH</h1>
+      <div class="center">Số: ${esc(info.so)}</div>
+      <div class="center">Ngày: ${esc(info.ngay)}</div>
+      <h3 style="margin-top:16px">THÔNG TIN CHUNG</h3>
+      <table class="info">
+        <tr><td>Đơn vị yêu cầu giám định:</td><td><b>${esc(info.don_vi)}</b></td></tr>
+        <tr><td>Tên hàng:</td><td>${esc(info.ten_hang)}</td></tr>
+        <tr><td>Số lượng:</td><td>${esc(p.count_label)}</td></tr>
+        <tr><td>Nội dung yêu cầu giám định:</td><td>${esc(info.noi_dung)}</td></tr>
+      </table>
+      <h3 style="margin-top:16px">KẾT QUẢ GIÁM ĐỊNH</h3>
+      <p>Theo yêu cầu của ${esc(info.cong_ty_yc || info.don_vi)}, chúng tôi - Giám định viên đã tiến hành kiểm tra thực tế toàn bộ hàng hóa nêu trên. Kết quả như sau:</p>
+      <p><b>Bao bì:</b> ${esc(info.bao_bi)}</p>
+      <p><b>${esc(info.de_muc_kq)}</b></p>
+      <table class="result">
+        <thead><tr><th>STT</th><th>Tên hàng, chủng loại</th><th>Số lượng</th><th class="webonly">Kiểm tra</th></tr></thead>
+        <tbody>${p.rows.map((r) => `<tr id="${esc(rowId(r))}" class="${r.issues?.length ? 'flag' : ''}">
+          <td class="stt"><b>${esc(r.stt)}</b></td>
+          <td>${r.lines.map(line).join('')}</td>
+          <td class="qty">${esc(r.qty)}</td>
+          <td class="webonly">
+            <div class="row-actions">
+              <button type="button" class="link-btn" data-edit-row="${esc(r.group_id)}" data-key="${esc(r.key)}">✎ Sửa</button>
+              ${r.kind === 'main' ? `<button type="button" class="link-btn" data-add-acc="${esc(r.group_id)}" title="Thêm thiết bị đi kèm">+ Đi kèm</button>` : ''}
+              <button type="button" class="icon-btn" data-del-row="${esc(r.group_id)}" data-key="${esc(r.key)}" title="${r.kind === 'main' ? 'Xoá cả thiết bị (máy chính và thiết bị đi kèm)' : 'Xoá dòng này'}" aria-label="${r.kind === 'main' ? 'Xoá cả thiết bị' : 'Xoá dòng này'}">🗑</button>
+            </div>
+            ${checkTags(r.checks, false, { group: r.group_id, row: r.key }, r.issues)}
+            ${r.formula ? `<div class="muted small" title="Cách tính số lượng">${esc(r.formula)}</div>` : ''}
+          </td>
+        </tr>`).join('')}</tbody>
+      </table>
+      <p><b>Tình trạng:</b> ${esc(info.tinh_trang)}</p>
+      <table class="info">
+        <tr><td>Địa điểm giám định:</td><td>${esc(info.dia_diem)}</td></tr>
+        <tr><td>Thời gian giám định:</td><td>${esc(info.thoi_gian)}</td></tr>
+      </table>
+      <table class="info" style="margin-top:24px"><tr>
+        <td class="center"><b>GIÁM ĐỊNH VIÊN</b><br><br><br>${esc(info.gdv)}</td>
+        <td class="center"><b>GIÁM ĐỐC</b><br><br><br>${esc(info.giam_doc)}</td>
+      </tr></table>
+      ${p.appendix?.length ? `<h2 class="center appendix-title">PHỤ LỤC SERIAL NUMBER</h2>
+        ${p.appendix.map((a) => `<div class="appendix-item"><b>${esc(a.title)}</b>${a.code ? `<div>${esc(a.code)}</div>` : ''}
+          <table class="sn-grid"><thead><tr>${'<th>STT</th><th>Serial</th>'.repeat(a.pairs)}</tr></thead><tbody>
+          ${Array.from({ length: Math.ceil(a.total / a.pairs) }, (_, r) => `<tr>${Array.from({ length: a.pairs }, (_, k) => {
+            const n = r * a.pairs + k;
+            return n < a.total ? `<td>${n + 1}</td><td class="mono${a.sns[n] ? '' : ' blank'}">${esc(a.sns[n] || '')}</td>` : '<td></td><td></td>';
+          }).join('')}</tr>`).join('')}
+          </tbody></table></div>`).join('')}` : ''}
+    </div>
+    ${draftHtml ? '</details>' : ''}
+    <div class="actionbar">
+      <a class="btn ghost back" href="#/cert/${S.cert.id}/3">←<span class="back-lbl"> Quay lại sắp xếp tem</span></a>
+      <div class="row">
+        <button type="button" class="ghost" id="add-group-preview">+ Thêm thiết bị</button>
+        <button type="button" class="ghost" id="edit-info">✎ Thông tin chung</button>
+        <button type="button" id="export">${done ? 'Xuất lại (.docx)' : total ? `Xuất chứng thư (còn ${total} cảnh báo)` : 'Xuất chứng thư (.docx)'}</button>
+      </div>
+    </div>`;
+  $$('#step details[id]').forEach((el) => { if (expanded.has(el.id)) el.open = true; });
+  $$('[data-jump]').forEach((a) => a.addEventListener('click', (e) => {
+    e.preventDefault();
+    const tr = document.getElementById(a.dataset.jump);
+    if (!tr) return;
+    const box = tr.closest('details');
+    if (box) box.open = true;
+    tr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    tr.classList.remove('pulse');
+    void tr.offsetWidth;
+    tr.classList.add('pulse');
+  }));
+  $('#edit-info').addEventListener('click', () => infoDialog(() => openCert(S.cert.id, 4)));
+  $('#add-group-preview').addEventListener('click', () => {
+    const d = S.cert.data;
+    const g = {
+      id: uid('g'), model_key: uid('m'), units: 1, overrides: {}, cells: {}, tray: [],
+      item: { ten_hang: 'Thiết bị mới', mo_ta: '', model: '', ky_ma_hieu: '', hang_sx: '', nuoc_sx: '', chu_so_huu: '', don_vi: 'máy', nhan_dien: '', phu_kien: [] },
+    };
+    d.groups.push(g);
+    ensureCells(g);
+    rowDialog(g, 'main', renderPreview, () => { d.groups = d.groups.filter((x) => x !== g); });
+  });
+  $$('[data-add-acc]').forEach((b) => b.addEventListener('click', () => {
+    const g = S.cert.data.groups.find((x) => x.id === b.dataset.addAcc);
+    if (!g?.item) return;
+    const acc = { key: uid('a'), ten: '', ghi_chu: '', sl_moi_may: 1, don_vi: 'cái', co_tem: false, cong_thuc: '', ky_ma_hieu: '', dong_them: [] };
+    g.item.phu_kien.push(acc);
+    rowDialog(g, acc.key, renderPreview, () => { g.item.phu_kien = g.item.phu_kien.filter((a) => a !== acc); });
+  }));
+  $$('[data-edit-row]').forEach((b) => b.addEventListener('click', () => {
+    const g = S.cert.data.groups.find((x) => x.id === b.dataset.editRow);
+    if (g?.item) rowDialog(g, b.dataset.key, renderPreview);
+  }));
+  $$('[data-del-row]').forEach((b) => b.addEventListener('click', async () => {
+    const g = S.cert.data.groups.find((x) => x.id === b.dataset.delRow);
+    if (!g) return;
+    const done = await withBusy(b, 'Đang xoá…', async () => (b.dataset.key === 'main' ? deleteGroup(g) : deleteAccessory(g, b.dataset.key)));
+    if (done) {
+      b.closest('tr')?.remove();
+      renderPreview();
+    }
+  }));
+  $$('[data-fix-group]').forEach((a) => a.addEventListener('click', (e) => {
+    e.preventDefault();
+    S.focusRow = { group: a.dataset.fixGroup, key: a.dataset.fixKey };
+    (S.reviewFilter ||= {})[a.dataset.fixGroup] = 'all';
+    location.hash = `#/cert/${S.cert.id}/3`;
+  }));
+  $('#redownload')?.addEventListener('click', () => {
+    const last = S.lastExport?.[S.cert.id];
+    if (last?.url) Object.assign(document.createElement('a'), { href: last.url, download: last.name }).click();
+    else exportDocx([]);
+  });
+  $$('[data-pick]').forEach((box) => box.addEventListener('change', () => {
+    const d = S.cert.data;
+    const picks = new Set(d.draft_picks || []);
+    if (box.checked) picks.add(box.dataset.pick);
+    else picks.delete(box.dataset.pick);
+    d.draft_picks = [...picks];
+    renderPreview();
+  }));
+  $('#export').addEventListener('click', async () => {
+    const warnings = [...issueItems.map(({ r, x }) => `${r.lines[0]?.[0] || ''}: ${x.text}`), ...general];
+    if (plan?.base) {
+      if (!await ask(`Xuất bản nháp · ${plan.changes.length} thay đổi`, draftChangeList(plan, true) + noticeList(warnings), { ok: total ? 'Vẫn xuất' : 'Xuất chứng thư', cancel: 'Quay lại' })) return;
+    } else if (total && !await ask(`Cần kiểm tra · ${total} mục`, `${omitted ? `<p>${omitted} chưa xếp, không xuất.</p>` : ''}${noticeList(warnings, 'Chi tiết')}`, { ok: 'Vẫn xuất', cancel: 'Quay lại sửa' })) return;
+    await withBusy($('#export'), 'Đang tạo file…', () => exportDocx(warnings));
+  });
+}
+
+// ---------------- export into the draft certificate ----------------
+// A certificate made from a draft exports the draft itself (server app/draft_export.py): only SN and values the draft left
+// blank or the user changed are written into it, everything else stays as drafted.
+
+function draftChangeList(plan, short = false) {
+  const changes = plan.changes.map((c) => `<li><b>${esc(c.row)} · ${esc(c.label)}</b>
+    <span>${c.old ? `${esc(c.old)} → ` : ''}${esc(c.new)}</span></li>`);
+  const kept = plan.conflicts.filter((c) => !c.picked).length;
+  return `${changes.length ? `<ul class="draft-changes">${changes.join('')}</ul>` : '<p class="small">Giữ nguyên bản nháp.</p>'}
+    ${short && kept ? `<p class="small">Giữ dữ liệu bản nháp tại ${kept} mục khác ảnh.</p>` : ''}
+    ${short ? noticeList(plan.notes, 'Lưu ý khi xuất') : ''}`;
+}
+
+function draftPanel(plan) {
+  const files = [...new Set(S.cert.data.groups.filter(isDraftGroup).map((g) => g.source.file))];
+  return `<section class="draft-export" aria-label="Bản nháp Word">
+    <details class="notice" id="draft-edits"><summary>Thay đổi trong bản nháp · ${plan.changes.length}</summary>
+      <p class="small muted">${esc(files.join(', '))}</p>${draftChangeList(plan)}
+    </details>
+    ${plan.conflicts.length ? `<details class="notice" id="draft-diffs"><summary>Khác với ảnh · ${plan.conflicts.length} mục</summary>
+      <p class="small muted">Giữ bản nháp nếu không chọn ảnh.</p>
+      <div class="table-scroll"><table class="list small"><thead><tr><th>Mục</th><th>Bản nháp</th><th>Ảnh</th><th>Dùng ảnh</th></tr></thead>
+      <tbody>${plan.conflicts.map((c) => `<tr><td>${esc(c.row)} · ${esc(c.label)}</td><td>${esc(c.draft)}</td><td>${esc(c.photo)}</td>
+        <td>${c.pickable ? `<input type="checkbox" aria-label="Dùng ảnh: ${esc(c.row)} · ${esc(c.label)}" data-pick="${esc(c.id)}" ${c.picked ? 'checked' : ''}>` : 'Sửa trong Word'}</td></tr>`).join('')}</tbody>
+      </table></div></details>` : ''}
+    ${noticeList(plan.notes, 'Lưu ý khi xuất')}
+  </section>`;
+}
+
+async function exportDocx(warnings) {
+  try {
+    const r = await api(`/api/certs/${S.cert.id}/export`, { method: 'POST' });
+    const blob = await r.blob();
+    const cd = r.headers.get('content-disposition') || '';
+    const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || 'chung-thu.docx');
+    const prev = S.lastExport?.[S.cert.id];
+    if (prev?.url) URL.revokeObjectURL(prev.url);
+    const url = URL.createObjectURL(blob);
+    Object.assign(document.createElement('a'), { href: url, download: name }).click();
+    (S.lastExport ||= {})[S.cert.id] = { name, url, at: Date.now() / 1000, warnings };
+    S.cert.status = 'exported';
+    S.cert.exported_at = Date.now() / 1000;
+    const st = $('#cert-status');
+    if (st) st.innerHTML = statusBadge();
+    renderSide();
+    announce(`Đã xuất ${name}`);
+    trainCollectCert();
+    if (S.step === 4) renderPreview();
+  } catch (e) {
+    toast(`Xuất thất bại: ${e.message}`, true);
+  }
+}
+
 // ---------------- catalog ----------------
 
 const MAIN_FIELDS = [
