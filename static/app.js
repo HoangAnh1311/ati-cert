@@ -5339,3 +5339,138 @@ function bindCatalogForm(item) {
   }
 }
 
+// ---------------- select several: “Select all / Clear selection”, “Delete selection” ----------------
+// Pick lists: a root holds item boxes input.pick[data-pick] and header boxes [data-pick-all] (checked / indeterminate /
+// unchecked); the picked ids live in PICK[scope] so they survive re-renders. Property lists (“Has a label”, fields shown): the
+// item boxes are the values and one header box sets them all. Only items on screen count: a filter or a closed section
+// never lets hidden items be picked, changed or deleted.
+const PICK = {};
+const picked = (scope) => (PICK[scope] ||= new Set());
+const onScreen = (el) => el.getClientRects().length > 0;
+
+const pickBox = (scope, id, label) => `<input type="checkbox" class="pick" data-pick="${esc(id)}" ${picked(scope).has(id) ? 'checked' : ''} aria-label="${esc(label)}">`;
+const pickAll = (label) => `<input type="checkbox" class="pick-all" data-pick-all ${label ? `aria-label="${esc(label)}"` : ''}>`;
+
+// cls 'm-only': a table header box covers wide screens, the bar's own box is for the card layout on phones
+function pickBar({ all = true, cls = '', extra = '' } = {}) {
+  return `<div class="pick-bar" data-pick-bar>
+    ${all ? `<label class="check pick-all-wrap ${cls}">${pickAll()}<span data-pick-text>Chọn tất cả</span></label>` : ''}
+    <span class="pick-count small" data-pick-count hidden></span>
+    <button type="button" class="link-btn small" data-pick-clear hidden>Bỏ chọn</button>
+    <button type="button" class="small danger" data-pick-del hidden>Xoá đã chọn</button>${extra}
+  </div>`;
+}
+
+function bulkNames(names, max = 8) {
+  return `<ul class="bulk-names">${names.slice(0, max).map((n) => `<li>${esc(n)}</li>`).join('')}${names.length > max ? `<li class="muted">… và ${names.length - max} mục khác</li>` : ''}</ul>`;
+}
+
+// opts.what(ids) -> { title, names, note, ok } for the one confirmation; opts.run(ids) deletes and re-renders
+function bindPick(root, scope, opts) {
+  if (!root) return;
+  root.dataset.pickRoot = scope;
+  root._pick = opts;
+  const sync = () => {
+    const set = picked(root.dataset.pickRoot);
+    const boxes = $$('input.pick', root);
+    const vis = boxes.filter(onScreen);
+    const ids = new Set(vis.map((b) => b.dataset.pick));
+    for (const id of [...set]) if (!ids.has(id)) set.delete(id);
+    for (const b of boxes) {
+      b.checked = set.has(b.dataset.pick);
+      b.closest('tr, .thumb, .tray-card, .pick-row, .acc')?.classList.toggle('picked', b.checked);
+    }
+    const n = set.size;
+    for (const h of $$('[data-pick-all]', root)) {
+      h.checked = n > 0 && n === vis.length;
+      h.indeterminate = n > 0 && n < vis.length;
+      h.disabled = !boxes.length;
+    }
+    $$('[data-pick-text]', root).forEach((t) => { t.textContent = `Chọn tất cả${vis.length ? ` (${vis.length})` : ''}`; });
+    $$('[data-pick-count]', root).forEach((c) => { c.hidden = !n; c.textContent = `Đã chọn ${n}/${vis.length}`; });
+    $$('[data-pick-clear]', root).forEach((b) => { b.hidden = !n; });
+    $$('[data-pick-del]', root).forEach((b) => { b.hidden = !n; b.textContent = `Xoá đã chọn (${n})`; });
+    $$('[data-pick-bar]', root).forEach((b) => b.classList.toggle('on', n > 0));
+    root.classList.toggle('picking', n > 0);
+    return { n, total: vis.length };
+  };
+  root._pickSync = sync;
+  sync();
+  if (root._pickBound) return;
+  root._pickBound = true;
+  let last = null;
+  const tell = () => { const { n, total } = sync(); announce(n ? `Đã chọn ${n} trên ${total}` : 'Đã bỏ chọn tất cả'); };
+  const setAll = (on) => {
+    const set = picked(root.dataset.pickRoot);
+    set.clear();
+    if (on) $$('input.pick', root).filter(onScreen).forEach((b) => set.add(b.dataset.pick));
+    tell();
+  };
+  root.addEventListener('click', async (e) => {
+    const t = e.target;
+    const set = picked(root.dataset.pickRoot);
+    if (t.matches?.('input.pick')) {
+      const vis = $$('input.pick', root).filter(onScreen);
+      const i = vis.indexOf(t), j = vis.findIndex((b) => b.dataset.pick === last);
+      for (const b of e.shiftKey && j >= 0 ? vis.slice(Math.min(i, j), Math.max(i, j) + 1) : [t]) t.checked ? set.add(b.dataset.pick) : set.delete(b.dataset.pick);
+      last = t.dataset.pick;
+      tell();
+    } else if (t.matches?.('[data-pick-all]')) {
+      setAll(t.checked);
+    } else if (t.closest?.('[data-pick-clear]')) {
+      setAll(false);
+      $$('[data-pick-all]', root).find(onScreen)?.focus();
+    } else if (t.closest?.('[data-pick-del]')) {
+      const ids = $$('input.pick', root).filter((b) => onScreen(b) && set.has(b.dataset.pick)).map((b) => b.dataset.pick);
+      if (!ids.length) return;
+      const { title, names, note = '', ok } = root._pick.what(ids);
+      if (!await ask(title, bulkNames(names) + note, { ok, danger: true })) return;
+      const scope = root.dataset.pickRoot;
+      set.clear();
+      await withBusy(t.closest('[data-pick-del]'), 'Đang xoá…', () => root._pick.run(ids));
+      setTimeout(() => {
+        const r = $(`[data-pick-root="${CSS.escape(scope)}"]`);
+        r?._pickSync?.();
+        (r && $$('[data-pick-all]', r).find(onScreen))?.focus();
+      }, 60);
+    }
+  });
+  root.addEventListener('keydown', (e) => {
+    if (!e.target.matches?.('input.pick, [data-pick-all]')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); setAll(true); }
+    else if (e.key === 'Escape' && picked(root.dataset.pickRoot).size) { e.preventDefault(); e.stopPropagation(); setAll(false); }
+  });
+  root.addEventListener('toggle', () => root._pickSync(), true);
+}
+
+// one header box over property boxes (“Has a label”…): all / some / none on screen, and sets them all at once via apply(changed, on)
+function bindAllBox(header, boxes, apply, countEl = null) {
+  if (!header) return;
+  const vis = () => boxes().filter((b) => onScreen(b) && !b.disabled);
+  const sync = () => {
+    const v = vis();
+    const n = v.filter((b) => b.checked).length;
+    header.checked = v.length > 0 && n === v.length;
+    header.indeterminate = n > 0 && n < v.length;
+    header.disabled = !boxes().length;
+    if (countEl) countEl.textContent = v.length ? `${n}/${v.length}` : '';
+  };
+  header.addEventListener('change', () => {
+    const on = header.checked;
+    const changed = vis().filter((b) => b.checked !== on);
+    if (changed.length) apply(changed, on);
+    if (header.isConnected) sync();
+  });
+  boxes().forEach((b) => b.addEventListener('change', sync));
+  header.closest('details')?.addEventListener('toggle', sync);
+  sync();
+}
+
+// a repaint (polling) replaces the thumbs: put the keyboard focus back on the same box / photo
+function keepFocus(root) {
+  const a = document.activeElement;
+  if (!a || !root.contains(a)) return () => {};
+  const sel = a.dataset.pick ? `input.pick[data-pick="${CSS.escape(a.dataset.pick)}"]` : a.matches('[data-pick-all]') ? '[data-pick-all]' : a.dataset.img ? `[data-img="${CSS.escape(a.dataset.img)}"]` : '';
+  return () => { if (sel && !root.contains(document.activeElement)) $(sel, root)?.focus({ preventScroll: true }); };
+}
+
