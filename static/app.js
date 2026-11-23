@@ -6081,3 +6081,119 @@ async function trainZip() {
   });
 }
 
+async function renderTrain() {
+  await TRAIN.ready;
+  const fsOk = 'showDirectoryPicker' in window;
+  const perm = TRAIN.mode === 'folder' && TRAIN.dir ? await trainPermission(false) : false;
+  const index = perm ? await trainIndex().catch(() => null) : null;
+  const u = await trainUsage();
+  const copies = await idbAll('copies');
+  const copyBytes = copies.reduce((n, c) => n + (c.size || 0), 0);
+  const stats = index?.stats || {};
+  const conf = Object.entries(stats.confusions || {}).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const pct = Math.min(100, (100 * u.bytes) / TRAIN.cap);
+  const where = TRAIN.mode === 'folder' && TRAIN.dir
+    ? `<span class="badge success">✓ Thư mục</span> <b>${esc(TRAIN.dir.name)}</b> ${perm ? '' : '<span class="badge warning">Chưa cho phép ghi</span>'}`
+    : TRAIN.mode === 'zip' ? '<span class="badge info">Lưu trong trình duyệt</span> <span class="small muted">tải .zip để chép về máy</span>'
+      : '<span class="badge neutral">Chưa bật</span>';
+  if (location.hash.replace(/^#\/?/, '').split('/')[0] !== 'train') return;
+  $('#app').innerHTML = `
+    <div class="page-head"><h1>Dữ liệu train</h1></div>
+    <div class="card">
+      <h2>Nơi lưu trên máy bạn</h2>
+      <p class="small muted">Khi bạn bấm “Lưu” ở một tem hoặc xuất chứng thư, ảnh cắt vùng tem và vùng SN cùng chữ đã xác nhận được lưu trên máy này để train AI đọc tem (nhất là 0/O). Server không giữ các ảnh này.</p>
+      <p id="train-where">${where}</p>
+      <div class="row">
+        ${fsOk ? `<button type="button" id="train-pick">${TRAIN.mode === 'folder' ? 'Đổi thư mục…' : 'Chọn thư mục…'}</button>` : ''}
+        ${TRAIN.mode === 'folder' && TRAIN.dir && !perm ? '<button type="button" id="train-perm">Cho phép ghi vào thư mục</button>' : ''}
+        ${TRAIN.mode !== 'zip' ? '<button type="button" class="ghost" id="train-zipmode">Lưu trong trình duyệt, tải .zip</button>' : ''}
+        ${TRAIN.mode ? `<button type="button" class="ghost" id="train-off">${TRAIN.mode === 'folder' ? 'Bỏ thư mục, tắt lưu' : 'Tắt lưu'}</button>` : ''}
+      </div>
+      ${fsOk ? '' : '<p class="small muted">Trình duyệt này không cho chọn thư mục (chỉ Chrome / Edge) – dùng “Tải dữ liệu train (.zip)”.</p>'}
+    </div>
+    <div class="card">
+      <h2>Dung lượng</h2>
+      <p id="train-usage"><b>Dữ liệu train: ${trainSize(u.bytes)} / ${trainSize(TRAIN.cap)} · ${u.count.toLocaleString('vi-VN')} ảnh chưa train</b>${TRAIN.mode === 'folder' && !perm ? ' <span class="small muted">(chưa đọc được thư mục)</span>' : ''}</p>
+      <div class="progress" role="progressbar" aria-label="Dung lượng dữ liệu train" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><div class="${pct >= 100 ? 'bad' : ''}" style="width:${pct}%"></div></div>
+      ${u.bytes >= TRAIN.cap ? '<div class="banner warning" role="status" style="margin-top:12px">⚠ Đã đầy – ngừng lưu ảnh mới. Ảnh chưa train không bao giờ bị tự xoá: train xong rồi bấm “Đã train xong”, hoặc tăng giới hạn.</div>' : ''}
+      ${u.staged ? `<p class="small">${u.staged.toLocaleString('vi-VN')} ảnh cắt đang chờ trong trình duyệt${TRAIN.mode === 'folder' ? ' (sẽ ghi vào thư mục khi được phép)' : ' – bấm “Tải dữ liệu train (.zip)”'}.</p>` : ''}
+      <p class="small muted" id="train-copies">Ảnh tạm trong trình duyệt (chờ cắt): ${copies.length.toLocaleString('vi-VN')} ảnh · ${trainSize(copyBytes)} – tự xoá sau khi cắt hoặc sau ${TRAIN_COPY_DAYS} ngày.</p>
+      <div class="row" style="align-items:flex-end">
+        <label class="field"><span>Giới hạn dung lượng (GB)</span><input type="number" id="train-cap" min="0.1" step="0.1" value="${+(TRAIN.cap / 2 ** 30).toFixed(2)}"></label>
+        <button type="button" class="ghost" id="train-zip" ${u.staged ? '' : 'disabled'}>Tải dữ liệu train (.zip)</button>
+        ${TRAIN.mode === 'folder' && perm ? `<button type="button" class="ghost" id="train-done" ${index && Object.values(index.entries).some((e) => !e.trained) ? '' : 'disabled'}>Đã train xong…</button>` : ''}
+        <button type="button" class="ghost" id="train-clean">Dọn ngay</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Sau khi train</h2>
+      <p class="small">Bấm “Đã train xong” để xoá ảnh cắt đã dùng (chỉ giữ thống kê chữ), hoặc chạy trên máy:
+        <code>python scripts/train_mark.py "đường dẫn thư mục"</code> (thêm <code>--until 2026-11-30</code> để chỉ đánh dấu ảnh lưu tới ngày đó). File .zip giải nén vào cùng thư mục rồi chạy script là được gộp vào.</p>
+      ${stats.trained ? `<p class="small">Đã train: <b>${stats.trained.toLocaleString('vi-VN')}</b> ảnh · SN AI đọc sai: ${(stats.fields?.sn?.corrected || 0).toLocaleString('vi-VN')}
+        ${conf.length ? `· Hay nhầm: ${conf.map(([k, n]) => `<span class="badge neutral mono">${esc(k)} (${n})</span>`).join(' ')}` : ''}</p>` : ''}
+    </div>`;
+  const rerender = () => renderTrain().catch((e) => toast(e.message, true));
+  const on = (sel, ev, fn) => $(sel)?.addEventListener(ev, async (e) => {
+    try { await fn(e); } catch (err) { toast(`Lỗi dữ liệu train: ${err.message}`, true); }
+  });
+  on('#train-pick', 'click', async () => {
+    let dir;
+    try { dir = await window.showDirectoryPicker({ id: 'gskt-train', mode: 'readwrite' }); } catch (_) { return; }
+    await idbPut('kv', 'dir', dir);
+    await trainSettings({ mode: 'folder', dir });
+    TRAIN.warned = TRAIN.asked = false;
+    const n = await trainFlush(true);
+    toast(n ? `Đã chọn thư mục “${dir.name}” và lưu ${n} ảnh train đang chờ` : `Đã chọn thư mục “${dir.name}”`);
+    rerender();
+  });
+  on('#train-perm', 'click', async () => {
+    const n = await trainFlush(true);
+    if (n) toast(`Đã lưu ${n} ảnh train vào thư mục “${TRAIN.dir.name}”`);
+    rerender();
+  });
+  on('#train-zipmode', 'click', async () => {
+    await idbDel('kv', 'dir');
+    await trainSettings({ mode: 'zip', dir: null });
+    toast('Ảnh train sẽ được giữ trong trình duyệt – nhớ tải .zip thường xuyên');
+    rerender();
+  });
+  on('#train-off', 'click', async () => {
+    if (!await ask('Tắt lưu dữ liệu train?', '<p>Không lưu ảnh train mới nữa; ảnh tạm chờ cắt bị xoá. Ảnh cắt đã lưu trong thư mục hoặc đang chờ tải .zip vẫn giữ nguyên.</p>', { ok: 'Tắt lưu' })) return;
+    await idbDel('kv', 'dir');
+    await trainSettings({ mode: '', dir: null });
+    for (const c of await idbAll('copies')) await idbDel('copies', c.key);
+    rerender();
+  });
+  on('#train-cap', 'change', async (e) => {
+    const gb = Number(e.target.value);
+    if (!(gb > 0)) { e.target.value = +(TRAIN.cap / 2 ** 30).toFixed(2); return; }
+    await trainSettings({ cap: Math.round(gb * 2 ** 30) });
+    TRAIN.warned = false;
+    rerender();
+  });
+  on('#train-zip', 'click', (e) => withBusy(e.currentTarget, 'Đang tạo file…', async () => {
+    const n = await trainZip();
+    toast(n ? `Đã tải ${n} ảnh train (.zip) – giải nén vào thư mục dữ liệu train trên máy` : 'Không có ảnh nào đang chờ');
+    rerender();
+  }));
+  on('#train-done', 'click', async () => {
+    const open = Object.values(index.entries).filter((e) => !e.trained);
+    const body = `<p>Ảnh cắt đã train sẽ bị xoá khỏi thư mục, chỉ giữ thống kê chữ (số ảnh, các lỗi hay nhầm như O→0).</p>
+      <label class="field"><span>Đánh dấu ảnh lưu đến hết ngày</span><input type="date" id="train-until" value="${trainToday()}"></label>
+      <p class="small muted">${open.length.toLocaleString('vi-VN')} ảnh chưa train, lưu từ ${esc(open.map((e) => e.date).sort()[0] || '')} đến ${esc(open.map((e) => e.date).sort().pop() || '')}.</p>`;
+    let until = trainToday();
+    const answer = ask('Đánh dấu đã train xong?', body, { ok: 'Đã train xong, xoá ảnh cắt', danger: true });
+    on('#train-until', 'change', (ev) => { until = ev.target.value || until; });
+    if (!await answer) return;
+    const n = await trainMarkTrained(until);
+    toast(`Đã đánh dấu ${n} ảnh đã train và xoá ảnh cắt của chúng`);
+    rerender();
+  });
+  on('#train-clean', 'click', (e) => withBusy(e.currentTarget, 'Đang dọn…', async () => {
+    const r = await trainCleanup();
+    toast(`Đã dọn: ${r.copies} ảnh tạm hết hạn${TRAIN.mode === 'folder' ? `, ${r.files} file ảnh cắt đã train` : ''}`);
+    rerender();
+  }));
+}
+
+boot();

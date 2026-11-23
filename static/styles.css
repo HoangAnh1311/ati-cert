@@ -531,6 +531,103 @@ dialog pre { white-space: pre-wrap; background: var(--surface-2); padding: var(-
 .ol-tools .menu { display: inline-block; }
 .ol-tools .menu-pop { min-width: 260px; white-space: nowrap; }
 
+/* responsive */
+@media (max-width: 900px) {
+  :root { --topbar-h: 52px; }
+  .shell, .shell.side-collapsed { --side-w: 280px; grid-template-columns: minmax(0, 1fr); }
+  .mobile-bar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: var(--sp-3); height: var(--topbar-h); padding: 0 var(--sp-3); background: var(--surface); border-bottom: 1px solid var(--border); }
+  .mobile-ctx { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--text-muted); }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: var(--side-w); max-width: 85vw; transform: translateX(-100%); visibility: hidden; transition: transform .2s ease, visibility .2s; box-shadow: var(--shadow-3); z-index: 40; }
+  .side-open .sidebar { transform: none; visibility: visible; }
+  .side-open .side-backdrop { display: block; position: fixed; inset: 0; background: var(--scrim-dialog); z-index: 30; }
+  .side-collapsed .sidebar { padding: var(--sp-3); align-items: stretch; }
+  .side-collapsed .side-label, .side-collapsed .side-foot .ai-status, .side-collapsed #logout { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; }
+  .side-collapsed .side-head { flex-direction: row; }
+  .side-collapsed .side-nav a, .side-collapsed .side-step { justify-content: flex-start; }
+  .side-collapsed .side-foot { align-items: flex-start; }
+  .side-collapsed .side-foot::before { content: none; }
+  .side-collapsed .side-steps li:not(:last-child) .side-step::after { left: 19px; margin-left: 0; }
+  .dlg-split { grid-template-columns: minmax(0, 1fr); }
+  .tem-map { margin-left: 0; }
+}
+@media (max-width: 760px) {
+  main { padding: var(--sp-3); }
+  .ai-status.ok { font-size: 0; }
+  .actionbar:has(.row) { position: static; }
+  .review-summary .badge { white-space: normal; }
+  .actionbar .back { flex: none; min-width: 44px; justify-content: center; }
+  .actionbar .back-lbl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .ai-status.ok::before { font-size: 12px; }
+  .card { padding: var(--sp-3); }
+  .actionbar { margin: var(--sp-4) calc(-1 * var(--sp-3)) 0; padding: var(--sp-2) var(--sp-3); }
+  .catalog-layout { grid-template-columns: 1fr; }
+  .doc { padding: var(--sp-4); }
+  .grid.two-col { grid-template-columns: minmax(0, 1fr); }
+  .muc-row { grid-template-columns: 1fr auto auto auto; }
+  .muc-row .muc-src, .muc-row [data-muc-value] { grid-column: 1 / -1; }
+  .field-choice { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .field-choice > span { grid-column: 1 / -1; }
+  .doc table.result td, .doc table.result th { padding: 4px; }
+  .matrix-toolbar .segmented { max-width: 100%; }
+  .matrix-toolbar .segmented button { padding: 5px 8px; }
+  .upload-bar { left: var(--sp-3); right: var(--sp-3); width: auto; top: calc(var(--topbar-h) + var(--sp-3)); }
+  /* certificate list as cards */
+  .cert-list thead { display: none; }
+  .cert-list, .cert-list tbody, .cert-list tr, .cert-list td { display: block; width: 100%; }
+  .cert-list tr { position: relative; padding: var(--sp-3); border-bottom: 1px solid var(--border); }
+  .cert-list td { border: 0; padding: 2px 0; }
+  .cert-list td[data-label="Đơn vị"], .cert-list td[data-label="Tiến độ"], .cert-list td[data-label="Trạng thái"] { font-size: var(--fs-sm); }
+  .cert-list .menu-cell { position: absolute; top: var(--sp-2); right: var(--sp-2); width: auto; }
+  .cert-list tbody tr:hover td { background: none; }
+  .fix-link { margin-left: 0; }
+  .ol-main { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .ol-main .ol-q { grid-column: 2; grid-row: 2; }
+  .ol-acc { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 2px; }
+  .ol-acc .ol-q { grid-column: 2; grid-row: 2; }
+  .ol-acc .ol-total { display: none; }
+  .toast { width: calc(100vw - 32px); bottom: 72px; }
+  .toast-msg { min-width: 0; }
+  .ol-acc .ol-tem { grid-column: 3; grid-row: 2; }
+  .ol-meta, .ol-warn { padding-left: 0; margin-left: 0; }
+  .ol-meta input { width: 120px; }
+  .ol-accs { padding-left: 12px; margin-left: 4px; }
+  .ol-acc.cap-2 { margin-left: 18px; }
+  .ol-acc.cap-3 { margin-left: 36px; }
+  .ol-group > .link-btn { margin-left: 0; }
+}
+/* zoomed in / short viewports: nothing sticky that hides content */
+@media (max-height: 600px) {
+  .mobile-bar, .sidebar, .actionbar { position: static; }
+  .sidebar { height: auto; }
+  .actionbar { margin-left: 0; margin-right: 0; }
+  .upload-bar { position: static; width: auto; margin: var(--sp-3); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+.tick-drag, .tick-drag * { user-select: none; cursor: cell; }
+.drop-extra { margin-top: var(--sp-1); }
+.sn-note { margin-top: 2px; color: var(--info-text); }
+.review-block + .review-block { margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--border); }
+.review-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-3); }
+.review-table td.mono { word-break: break-word; }
+.review-table td:first-child { min-width: 12em; }
+
+.seq-note { color: var(--warning-text); margin-top: 2px; }
+.appendix-title { margin-top: 32px; padding-top: 16px; border-top: 2px dashed var(--border-strong); }
+.appendix-item { margin: 12px 0; scroll-margin-bottom: 88px; }
+.sn-grid { border-collapse: collapse; width: 100%; margin-top: 4px; table-layout: fixed; }
+.sn-grid th:nth-child(odd) { width: 6%; }
+.sn-grid th, .sn-grid td { border: 1px solid #999; padding: 2px 6px; text-align: center; }
+.sn-grid td.blank { background: var(--warning-soft); }
+@media (max-width: 1050px) {
+  .sn-grid, .sn-grid tbody { display: block; }
+  .sn-grid thead { display: none; }
+  .sn-grid tr { display: grid; grid-template-columns: 3em minmax(0, 1fr); }
+  .sn-grid td.mono { text-align: left; }
+}
+
 /* select several: “Select all / Clear selection”, “Delete selection” */
 .pick-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); }
 .pick-bar.on { background: var(--brand-soft); border-radius: var(--radius); padding: var(--sp-1) var(--sp-2); }
