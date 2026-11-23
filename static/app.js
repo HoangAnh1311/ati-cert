@@ -5960,3 +5960,124 @@ function trainAddStats(stats, lines) {
 }
 
 // crops of trained entries are deleted; only counters stay in index.stats. Untrained crops are never deleted.
+async function trainPurgeTrained(index) {
+  let files = 0;
+  for (const [id, e] of Object.entries(index.entries)) {
+    if (!e.trained) continue;
+    for (const f of e.files || []) { await trainRemove(f); files++; }
+    trainAddStats(index.stats, e.lines);
+    delete index.entries[id];
+  }
+  try {
+    const crops = await TRAIN.dir.getDirectoryHandle('crops');
+    const used = new Set(Object.values(index.entries).map((e) => e.date));
+    for await (const [name, h] of crops.entries()) {
+      if (h.kind !== 'directory' || used.has(name)) continue;
+      let empty = true;
+      for await (const _ of h.keys()) { empty = false; break; }
+      if (empty) await crops.removeEntry(name);
+    }
+  } catch (_) { /* no crops folder yet */ }
+  return files;
+}
+
+async function trainMarkTrained(until) {
+  return trainLocked(async () => {
+    const index = await trainIndex();
+    let n = 0;
+    for (const e of Object.values(index.entries)) if (!e.trained && e.date <= until) { e.trained = true; n++; }
+    await trainPurgeTrained(index);
+    index.stats.last_trained = new Date().toISOString();
+    await trainSaveIndex(index);
+    return n;
+  });
+}
+
+async function trainCleanup() {
+  const copies = await trainSweep();
+  let files = 0;
+  if (TRAIN.mode === 'folder' && await trainPermission(true)) {
+    files = await trainLocked(async () => {
+      const index = await trainIndex();
+      const n = await trainPurgeTrained(index);
+      await trainSaveIndex(index);
+      return n;
+    });
+  }
+  return { copies, files };
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// store-only zip (no compression: the members are JPEGs), UTF-8 names, no zip64 (stays far below 4 GB with the size cap)
+async function makeZip(files) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const day = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const data = typeof f.data === 'string' ? new Blob([enc.encode(f.data)]) : f.data;
+    const crc = crc32(new Uint8Array(await data.arrayBuffer()));
+    const name = enc.encode(f.name);
+    const head = new DataView(new ArrayBuffer(30));
+    const cen = new DataView(new ArrayBuffer(46));
+    head.setUint32(0, 0x04034b50, true);
+    cen.setUint32(0, 0x02014b50, true);
+    cen.setUint16(4, 20, true);
+    for (const [v, at] of [[head, 4], [cen, 6]]) {
+      v.setUint16(at, 20, true);
+      v.setUint16(at + 2, 0x0800, true);
+      v.setUint16(at + 6, time, true);
+      v.setUint16(at + 8, day, true);
+      v.setUint32(at + 10, crc, true);
+      v.setUint32(at + 14, data.size, true);
+      v.setUint32(at + 18, data.size, true);
+      v.setUint16(at + 22, name.length, true);
+    }
+    cen.setUint32(42, offset, true);
+    parts.push(head, name, data);
+    central.push(cen, name);
+    offset += 30 + name.length + data.size;
+  }
+  const size = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, size, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: 'application/zip' });
+}
+
+// zip of the crops waiting in the browser; once handed to the download they leave IndexedDB
+async function trainZip() {
+  return trainLocked(async () => {
+    const staged = await idbAll('crops');
+    if (!staged.length) return 0;
+    const t = new Date();
+    const stamp = `${trainToday().replace(/-/g, '')}-${pad2(t.getHours())}${pad2(t.getMinutes())}${pad2(t.getSeconds())}`;
+    const files = [];
+    for (const rec of staged) {
+      if (rec.label) files.push({ name: rec.files.label, data: rec.label });
+      if (rec.sn) files.push({ name: rec.files.sn, data: rec.sn });
+    }
+    files.push({ name: `labels-${stamp}.jsonl`, data: staged.flatMap((r) => r.lines).map((l) => JSON.stringify(l)).join('\n') + '\n' });
+    const url = URL.createObjectURL(await makeZip(files));
+    Object.assign(document.createElement('a'), { href: url, download: `gskt-train-${stamp}.zip` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    for (const rec of staged) await idbDel('crops', rec.id);
+    return staged.length;
+  });
+}
+
