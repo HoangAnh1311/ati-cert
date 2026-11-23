@@ -5474,3 +5474,209 @@ function keepFocus(root) {
   return () => { if (sel && !root.contains(document.activeElement)) $(sel, root)?.focus({ preventScroll: true }); };
 }
 
+function pickCertList(certs) {
+  bindPick($('#cert-card'), 'certs', {
+    what: (ids) => {
+      const exported = ids.filter((id) => certs.find((c) => c.id === id)?.status === 'exported').length;
+      return {
+        title: `Xoá ${ids.length} chứng thư?`, ok: `Xoá ${ids.length} chứng thư`,
+        names: ids.map((id) => $(`[data-cert="${CSS.escape(id)}"] .cert-name`)?.textContent.trim() || id),
+        note: `${exported ? `<p><b>Trong đó ${exported} chứng thư đã xuất.</b> File Word đã tải về không bị ảnh hưởng.</p>` : ''}<p>Toàn bộ ảnh đã tải lên của các chứng thư này cũng bị xoá. <b>Không hoàn tác được.</b></p>`,
+      };
+    },
+    run: async (ids) => {
+      let failed = 0;
+      await mapLimit(ids, 3, (id) => api(`/api/certs/${id}`, { method: 'DELETE' }).catch(() => { failed++; }));
+      toast(failed ? `Đã xoá ${ids.length - failed} chứng thư · ${failed} chứng thư xoá lỗi` : `Đã xoá ${ids.length} chứng thư`, !!failed);
+      await renderList();
+    },
+  });
+}
+
+const PICK_IMAGES = {
+  what: (ids) => {
+    const imgs = ids.map((id) => S.images.find((i) => i.id === id)).filter(Boolean);
+    const reading = imgs.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
+    const used = imgs.filter((i) => S.cert.data.chips[S.cert.data.placed[i.id]]).length;
+    return {
+      title: `Xoá ${imgs.length} ảnh?`, ok: `Xoá ${imgs.length} ảnh`, names: imgs.map((i) => i.filename || 'Ảnh không tên'),
+      note: `<p>Ảnh bị xoá khỏi server${used ? ` và khỏi bảng tem (${used} ảnh đang dùng cho tem trong bảng)` : ''}.${reading ? ` <b>${reading} ảnh AI đang đọc</b> sẽ dừng đọc.` : ''} Không hoàn tác được.</p>`,
+    };
+  },
+  run: async (ids) => {
+    const certId = S.cert.id;
+    const imgs = S.images.filter((i) => ids.includes(i.id));
+    try {
+      await api(`/api/certs/${certId}/images/delete`, { method: 'POST', json: { ids } });
+    } catch (e) {
+      return toast(`Xoá ảnh thất bại: ${e.message}`, true);
+    }
+    if (S.cert?.id !== certId) return;
+    const gone = new Set(ids);
+    UP.origQueue = UP.origQueue.filter((j) => !gone.has(j.id));
+    S.images = S.images.filter((i) => !gone.has(i.id));
+    ids.forEach((id) => forgetImage(id));
+    save();
+    for (const img of imgs) paintUnit(img.group_id, img.unit);
+    updateBar();
+    if (S.step === 3) renderReview();
+    toast(`Đã xoá ${imgs.length} ảnh`);
+  },
+};
+
+function pickConfig(g, card) {
+  const box = $('[data-config]', card);
+  if (!box) return;
+  bindAllBox($('[data-tem-all]', box), () => $$('input[data-tem]', box), (boxes, on) => {
+    const snap = snapshotCert();
+    for (const b of boxes) {
+      const acc = g.item.phu_kien[Number(b.dataset.tem)];
+      acc.co_tem = on;
+      acc.tem_src = 'user';
+      if (on) acc.truong ||= [...TEM_FIELDS];
+    }
+    ensureCells(g);
+    save();
+    renderGroups();
+    $(`[data-group="${g.id}"] [data-tem-all]`)?.focus();
+    undoable(`Đã ${on ? 'bật' : 'tắt'} có tem cho ${boxes.length} thiết bị`, snap, renderGroups);
+  });
+  bindPick(box, `acc:${g.id}`, {
+    what: (keys) => {
+      const accs = keys.map((k) => g.item.phu_kien.find((a) => a.key === k)).filter(Boolean);
+      const chips = accs.reduce((n, a) => n + (g.cells[a.key] || []).flat().filter((id) => S.cert.data.chips[id]).length, 0);
+      return {
+        title: `Xoá ${accs.length} dòng khỏi chứng thư?`, ok: `Xoá ${accs.length} dòng`, names: accs.map((a) => accName(a) || 'mục phụ'),
+        note: `${chips ? `<p>${chips} tem của các dòng này sẽ chuyển xuống “Tem chưa xếp”.</p>` : ''}<p>Có thể hoàn tác ngay sau đó.</p>`,
+      };
+    },
+    run: (keys) => {
+      const snap = snapshotCert();
+      g.item.phu_kien = g.item.phu_kien.filter((a) => !keys.includes(a.key));
+      for (const k of keys) delete g.overrides?.[k];
+      ensureCells(g);
+      save();
+      renderGroups();
+      undoable(`Đã xoá ${keys.length} dòng khỏi chứng thư`, snap, renderGroups);
+    },
+  });
+}
+
+function pickTemMap(g, card) {
+  const map = $('.tem-map', card);
+  if (!map) return;
+  bindAllBox($('[data-tem-all]', map), () => $$('input[data-tem]', map), (boxes, on) => {
+    const snap = snapshotCert();
+    for (const b of boxes) {
+      const acc = g.item.phu_kien.find((a) => a.key === b.dataset.tem);
+      if (!acc) continue;
+      Object.assign(acc, { co_tem: on, tem_src: 'user' });
+      delete acc.autoTem;
+      delete acc.temNo;
+      if (on) acc.truong ||= [...TEM_FIELDS];
+    }
+    ensureCells(g);
+    save();
+    renderReview();
+    const m = $(`[data-review="${g.id}"] .tem-map`);
+    if (m) { m.open = true; $('[data-tem-all]', m)?.focus(); }
+    undoable(`Đã ${on ? 'bật' : 'tắt'} ghi SN cho ${boxes.length} thiết bị`, snap);
+  });
+}
+
+function pickTray(g, card) {
+  bindPick($('[data-tray-section]', card), `tray:${g.id}`, {
+    what: (ids) => ({
+      title: `Xoá ${ids.length} tem chưa xếp?`, ok: `Xoá ${ids.length} tem`, names: ids.map((id) => S.cert.data.chips[id]?.sn || '(chưa có SN)'),
+      note: '<p>Ảnh của các tem này chuyển xuống “Đã bỏ”, không bị xoá khỏi server. Có thể hoàn tác ngay sau đó.</p>',
+    }),
+    run: (ids) => {
+      const snap = snapshotCert();
+      for (const id of ids) quickDeleteChip(g, id, true);
+      save();
+      renderReview();
+      undoable(`Đã xoá ${ids.length} tem (ảnh chuyển xuống “Đã bỏ”)`, snap);
+    },
+  });
+}
+
+function pickOutline(box) {
+  for (const sec of $$('.ol-group', box)) {
+    const g = S.cert.data.groups.find((x) => x.id === sec.dataset.og);
+    const boxes = () => $$('.ol-acc input[data-a="co_tem"]', sec);
+    if (!g?.item || !boxes().length) continue;
+    const bar = document.createElement('span');
+    bar.className = 'ol-bulk small';
+    bar.innerHTML = `<label class="check"><input type="checkbox" data-tem-all aria-label="Có tem: tất cả mục phụ của mục ${esc($('.ol-stt', sec)?.textContent || '')}"> Có tem: tất cả</label><span class="muted" data-all-count></span>`;
+    // phones: on the “+ Add a child row” line, so the rows never move under the sticky action bar
+    if (matchMedia('(max-width: 760px)').matches) sec.append(bar);
+    else $('.ol-meta', sec).append(bar);
+    bindAllBox($('[data-tem-all]', bar), boxes, (list, on) => {
+      olMutate(`Đã ${on ? 'bật' : 'tắt'} có tem cho ${list.length} mục phụ`, () => {
+        for (const b of list) {
+          const a = g.item.phu_kien.find((x) => x.key === b.closest('[data-acc]').dataset.acc);
+          if (!a) continue;
+          Object.assign(a, { co_tem: on, tem_src: 'user' });
+          if (on) {
+            a.truong ||= TEM_FIELDS.slice();
+            if (a._doc) { Object.assign(a, a._doc); delete a._doc; }
+          }
+        }
+      });
+      $(`[data-og="${g.id}"] [data-tem-all]`, box)?.focus();
+    }, $('[data-all-count]', bar));
+  }
+}
+
+function pickCatalog(item) {
+  bindPick($('#cat-models'), 'models', {
+    what: (keys) => ({
+      title: `Xoá ${keys.length} model?`, ok: `Xoá ${keys.length} model`,
+      names: keys.map((k) => { const c = S.catEdit.find((x) => x.key === k); return c?.ten_hang ? `${k} · ${c.ten_hang}` : k; }),
+      note: '<p>Các model bị xoá khỏi bản đang sửa; bấm “Lưu danh mục” để áp dụng.</p>',
+    }),
+    run: (keys) => {
+      const before = S.catEdit;
+      const after = S.catEdit = before.filter((c) => !keys.includes(c.key));
+      if (keys.includes(S.catKey)) history.replaceState(null, '', '#/catalog');
+      renderCatalog(keys.includes(S.catKey) ? null : S.catKey);
+      toast(`Đã xoá ${keys.length} model khỏi bản đang sửa – bấm “Lưu danh mục” để áp dụng`, false, {
+        label: 'Hoàn tác', run: () => { if (S.catEdit === after) { S.catEdit = before; renderCatalog(S.catKey); } },
+      });
+    },
+  });
+  if (!item) return;
+  const accKey = (a, i) => a.key || `#${i}`;
+  bindPick($('#cat-accs'), 'cat-acc', {
+    what: (ids) => ({
+      title: `Xoá ${ids.length} thiết bị đi kèm của ${item.key}?`, ok: `Xoá ${ids.length} thiết bị`,
+      names: item.phu_kien.filter((a, i) => ids.includes(accKey(a, i))).map((a) => a.ten || '(chưa có tên)'),
+      note: '<p>Bị xoá khỏi bản đang sửa; bấm “Lưu danh mục” để áp dụng.</p>',
+    }),
+    run: (ids) => {
+      const before = item.phu_kien;
+      const after = item.phu_kien = before.filter((a, i) => !ids.includes(accKey(a, i)));
+      renderCatalog(item.key);
+      toast(`Đã xoá ${ids.length} thiết bị đi kèm khỏi bản đang sửa`, false, {
+        label: 'Hoàn tác', run: () => { if (item.phu_kien === after) { item.phu_kien = before; renderCatalog(item.key); } },
+      });
+    },
+  });
+  bindAllBox($('#cat-accs [data-tem-all]'), () => $$('#accs .acc input[data-f="co_tem"]'), (boxes, on) => {
+    for (const b of boxes) {
+      const a = item.phu_kien[Number(b.closest('.acc').dataset.acc)];
+      Object.assign(a, { co_tem: on, tem_src: 'user' });
+      if (on && !a.truong) a.truong = SHOW_FIELDS.map(([k]) => k);
+    }
+    renderCatalog(item.key);
+    $('#cat-accs [data-tem-all]')?.focus();
+  }, $('#cat-accs [data-all-count]'));
+  for (const el of $$('#accs .acc')) {
+    const a = item.phu_kien[Number(el.dataset.acc)];
+    bindAllBox($('[data-show-every]', el), () => $$('[data-show]', el), (boxes, on) => {
+      boxes.forEach((b) => { b.checked = on; });
+      a.truong = $$('[data-show]', el).filter((x) => x.checked).map((x) => x.dataset.show);
+    });
+  }
+}
+
