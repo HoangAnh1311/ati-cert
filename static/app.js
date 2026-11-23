@@ -5807,3 +5807,156 @@ async function trainUsage() {
 }
 
 // (chip, image) pairs worth a crop: a label photo the AI read and, for a multi-SN label, the chip holds its first SN
+function trainPairs(chips) {
+  const d = S.cert.data;
+  const out = [];
+  const seen = new Set();
+  for (const chip of chips) {
+    if (!chip?.sn) continue;
+    for (const id of chip.images || []) {
+      const img = S.images.find((x) => x.id === id);
+      if (!img?.ai || (img.ai.photo !== 'tem' && !img.ai.kind_ai) || seen.has(id)) continue;
+      if (img.ai.sn_list?.length > 1 && d.placed[id] !== chip.id) continue;
+      seen.add(id);
+      out.push({ chip, img });
+    }
+  }
+  return out;
+}
+
+function trainLines({ chip, img }, ctx, date, files) {
+  const ai = img.ai || {};
+  const base = { file: files.label, label_file: files.label, crop: ai.boxes?.label ? 'ai_box' : 'full', maker: chip.maker || ai.maker || '', model: chip.model || ai.model || '', product: ai.product || '',
+    kind: chip.kind || ai.kind || '', cert: ctx.cert, cert_date: ctx.date, date, trained: false };
+  const line = (field, aiValue, final, file) => ({ id: `${img.id}:${field}`, image: img.id, field, ai_value: aiValue, final_value: final, corrected: aiValue !== final, ...base, file });
+  const out = [line('sn', ai.sn || '', chip.sn, files.sn || files.label)];
+  if (files.label && (ai.model || chip.model)) out.push(line('model', ai.model || '', chip.model || '', files.label));
+  return out;
+}
+
+async function trainCrop(bmp, box, maxSide) {
+  const [x0, y0, x1, y1] = box;
+  const sx = Math.max(0, Math.floor(x0 * bmp.width)), sy = Math.max(0, Math.floor(y0 * bmp.height));
+  const sw = Math.min(bmp.width - sx, Math.ceil((x1 - x0) * bmp.width)), sh = Math.min(bmp.height - sy, Math.ceil((y1 - y0) * bmp.height));
+  if (sw < 4 || sh < 4) return null;
+  const scale = Math.min(1, maxSide / Math.max(sw, sh));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(sw * scale));
+  canvas.height = Math.max(1, Math.round(sh * scale));
+  canvas.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
+}
+
+async function trainCropRecord(copy, pair, ctx) {
+  const boxes = pair.img.ai.boxes || {};
+  let bmp;
+  try { bmp = await createImageBitmap(copy.blob); } catch (_) { return null; }
+  try {
+    const label = await trainCrop(bmp, boxes.label || [0, 0, 1, 1], boxes.label ? 1280 : 1600);
+    const sn = boxes.sn && pair.img.ai.sn && looseSn(boxes.sn_text) === looseSn(pair.img.ai.sn) ? await trainCrop(bmp, boxes.sn, 1000) : null;
+    if (!label && !sn) return null;
+    const date = trainToday();
+    const id = pair.img.id;
+    const files = { label: label ? `crops/${date}/${id}_label.jpg` : '', sn: sn ? `crops/${date}/${id}_sn.jpg` : '' };
+    return { id, date, at: Date.now(), label, sn, files, bytes: (label?.size || 0) + (sn?.size || 0), lines: trainLines(pair, ctx, date, files) };
+  } finally {
+    bmp.close();
+  }
+}
+
+// confirmed / exported chips -> crops (staged in IndexedDB, then written to the folder); known images only get their text updated
+async function trainCollect(pairs, quiet = false) {
+  if (!S.cert || !pairs.length) return;
+  const ctx = { certId: S.cert.id, cert: S.cert.data.info?.so || S.cert.id, date: S.cert.data.info?.ngay || '' };
+  await TRAIN.ready;
+  if (!TRAIN.mode) return;
+  const writable = TRAIN.mode === 'folder' && await trainPermission(false);
+  const res = await trainLocked(async () => {
+    const index = writable ? await trainIndex() : null;
+    let { bytes } = await trainUsage();
+    let added = 0, full = false, touchedIndex = false;
+    for (const pair of pairs) {
+      const id = pair.img.id;
+      const staged = await idbGet('crops', id);
+      const entry = index?.entries[id];
+      if (staged || entry) {
+        const known = staged || entry;
+        const lines = trainLines(pair, ctx, known.date, staged ? staged.files : { label: entry.files.find((f) => f.endsWith('_label.jpg')) || '', sn: entry.files.find((f) => f.endsWith('_sn.jpg')) || '' });
+        if (JSON.stringify(lines) === JSON.stringify(known.lines)) continue;
+        known.lines = lines;
+        if (staged) await idbPut('crops', id, staged);
+        else touchedIndex = true;
+        continue;
+      }
+      if (bytes >= TRAIN.cap) { full = true; continue; }
+      const copy = await idbGet('copies', `${ctx.certId}/${id}`);
+      if (!copy) continue;
+      const rec = await trainCropRecord(copy, pair, ctx);
+      if (!rec) continue;
+      if (bytes + rec.bytes > TRAIN.cap) { full = true; continue; }
+      await idbPut('crops', id, rec);
+      await idbDel('copies', copy.key);
+      bytes += rec.bytes;
+      added++;
+    }
+    if (touchedIndex) await trainSaveIndex(index);
+    return { added, full, bytes };
+  });
+  if (res.full && !TRAIN.warned) {
+    TRAIN.warned = true;
+    toast(`Dữ liệu train đã đầy (${trainSize(res.bytes)} / ${trainSize(TRAIN.cap)}) – đã ngừng lưu ảnh mới. Train xong rồi bấm “Đã train xong”, hoặc tăng giới hạn ở trang Dữ liệu train.`, true);
+  }
+  const written = TRAIN.mode === 'folder' ? await trainFlush(false) : 0;
+  if (quiet || res.full || !res.added) return;
+  if (TRAIN.mode === 'folder' && written) toast(`Đã lưu ${written} ảnh train vào thư mục “${TRAIN.dir.name}”`);
+  else if (TRAIN.mode === 'zip') toast(`Đã giữ ${res.added} ảnh train trong trình duyệt – vào “Dữ liệu train” để tải .zip`);
+}
+
+function trainCollectCert() {
+  const d = S.cert.data;
+  const chips = d.groups.flatMap((g) => Object.values(g.cells || {}).flat(2)).map((id) => d.chips[id]).filter(Boolean);
+  return trainCollect(trainPairs(chips)).catch(() => {});
+}
+
+// staged crops -> the folder (needs write permission; without a user gesture we can only ask through a toast button)
+async function trainFlush(ask) {
+  if (TRAIN.mode !== 'folder' || !TRAIN.dir) return 0;
+  if (!await trainPermission(ask)) {
+    if (!ask && !TRAIN.asked && (await idbAll('crops')).length) {
+      TRAIN.asked = true;
+      toast(`Cần cho phép ghi vào thư mục “${TRAIN.dir.name}” để lưu dữ liệu train`, false, {
+        label: 'Cho phép', run: () => trainFlush(true).then((n) => n && toast(`Đã lưu ${n} ảnh train vào thư mục “${TRAIN.dir.name}”`)),
+      });
+    }
+    return 0;
+  }
+  return trainLocked(async () => {
+    const staged = await idbAll('crops');
+    if (!staged.length) return 0;
+    const index = await trainIndex();
+    for (const rec of staged) {
+      if (rec.label) await trainWrite(rec.files.label, rec.label);
+      if (rec.sn) await trainWrite(rec.files.sn, rec.sn);
+      index.entries[rec.id] = { date: rec.date, at: rec.at, files: [rec.files.label, rec.files.sn].filter(Boolean), bytes: rec.bytes, trained: false, lines: rec.lines };
+    }
+    await trainSaveIndex(index);
+    for (const rec of staged) await idbDel('crops', rec.id);
+    return staged.length;
+  });
+}
+
+function trainAddStats(stats, lines) {
+  stats.trained = (stats.trained || 0) + 1;
+  for (const l of lines || []) {
+    const f = ((stats.fields ||= {})[l.field] ||= { n: 0, corrected: 0 });
+    f.n++;
+    if (l.ai_value === l.final_value) continue;
+    f.corrected++;
+    const conf = (stats.confusions ||= {});
+    if (l.ai_value && l.ai_value.length === (l.final_value || '').length) {
+      for (let i = 0; i < l.ai_value.length; i++) if (l.ai_value[i] !== l.final_value[i]) conf[`${l.ai_value[i]}→${l.final_value[i]}`] = (conf[`${l.ai_value[i]}→${l.final_value[i]}`] || 0) + 1;
+    } else conf[l.ai_value ? 'độ dài khác' : 'AI bỏ sót'] = (conf[l.ai_value ? 'độ dài khác' : 'AI bỏ sót'] || 0) + 1;
+  }
+}
+
+// crops of trained entries are deleted; only counters stay in index.stats. Untrained crops are never deleted.
