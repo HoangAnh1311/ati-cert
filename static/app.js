@@ -5680,3 +5680,130 @@ function pickCatalog(item) {
   }
 }
 
+// ---------------- training data on the user's PC ----------------
+// Label + SN crops and the confirmed text go to a folder the user picks (File System Access API, Chrome / Edge) or stay in
+// IndexedDB until downloaded as a .zip. The server keeps none of it. Upload copies wait in IndexedDB until cropped or
+// TRAIN_COPY_DAYS old. Folder layout (also read by scripts/train_mark.py): crops/<date>/<image>_label.jpg|_sn.jpg,
+// labels.jsonl (one line per untrained field), index.json {entries: {<image>: {date, at, files, bytes, trained, lines}}, stats}.
+
+const TRAIN_CAP = 2 ** 30;
+const TRAIN_COPY_DAYS = 14;
+const TRAIN = { db: null, ready: null, mode: '', dir: null, cap: TRAIN_CAP, folderBytes: 0, folderCount: 0, warned: false, asked: false, chain: Promise.resolve() };
+
+function trainDb() {
+  return (TRAIN.db ||= new Promise((resolve, reject) => {
+    const req = indexedDB.open('gskt-train', 1);
+    req.onupgradeneeded = () => { for (const s of ['copies', 'crops', 'kv']) req.result.createObjectStore(s); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }));
+}
+async function idb(store, mode, fn) {
+  const db = await trainDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, mode);
+    const req = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(req?.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+const idbGet = (store, key) => idb(store, 'readonly', (s) => s.get(key));
+const idbPut = (store, key, value) => idb(store, 'readwrite', (s) => s.put(value, key));
+const idbDel = (store, key) => idb(store, 'readwrite', (s) => s.delete(key));
+const idbAll = (store) => idb(store, 'readonly', (s) => s.getAll());
+
+const trainLocked = (fn) => (navigator.locks ? navigator.locks.request('gskt-train', fn) : (TRAIN.chain = TRAIN.chain.catch(() => {}).then(fn)));
+const trainToday = () => { const t = new Date(); return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`; };
+function trainSize(bytes) {
+  if (bytes >= 2 ** 30) return `${(bytes / 2 ** 30).toLocaleString('vi-VN', { maximumFractionDigits: 1 })} GB`;
+  if (bytes > 0 && bytes < 1048576) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / 1048576).toLocaleString('vi-VN', { maximumFractionDigits: bytes < 10 * 1048576 ? 1 : 0 })} MB`;
+}
+
+async function trainInit() {
+  if (!window.indexedDB) return;
+  const set = (await idbGet('kv', 'settings')) || {};
+  TRAIN.mode = set.mode || '';
+  TRAIN.cap = set.cap || TRAIN_CAP;
+  TRAIN.dir = TRAIN.mode === 'folder' ? (await idbGet('kv', 'dir')) || null : null;
+  await trainSweep();
+}
+TRAIN.ready = trainInit().catch(() => {});
+
+async function trainSettings(patch) {
+  Object.assign(TRAIN, patch);
+  await idbPut('kv', 'settings', { mode: TRAIN.mode, cap: TRAIN.cap });
+}
+
+async function trainSweep() {
+  const cutoff = Date.now() - TRAIN_COPY_DAYS * 86400000;
+  const old = (await idbAll('copies')).filter((c) => !(c.at > cutoff));
+  for (const c of old) await idbDel('copies', c.key);
+  return old.length;
+}
+
+// upload: keep the compressed copy the server read, so crops match the AI's boxes
+async function trainKeep(certId, imageId, blob) {
+  await TRAIN.ready;
+  if (!TRAIN.mode || !blob) return;
+  const key = `${certId}/${imageId}`;
+  await idbPut('copies', key, { key, cert: certId, image: imageId, blob, size: blob.size, at: Date.now() }).catch(() => {});
+}
+
+async function trainPermission(ask) {
+  if (!TRAIN.dir) return false;
+  const opts = { mode: 'readwrite' };
+  try {
+    if (await TRAIN.dir.queryPermission(opts) === 'granted') return true;
+    return ask && await TRAIN.dir.requestPermission(opts) === 'granted';
+  } catch (_) {
+    return false;
+  }
+}
+
+async function trainFile(path, create = false) {
+  const parts = path.split('/');
+  let dir = TRAIN.dir;
+  for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create });
+  return dir.getFileHandle(parts[parts.length - 1], { create });
+}
+async function trainWrite(path, data) {
+  const w = await (await trainFile(path, true)).createWritable();
+  await w.write(data);
+  await w.close();
+}
+async function trainRemove(path) {
+  const parts = path.split('/');
+  try {
+    let dir = TRAIN.dir;
+    for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+    await dir.removeEntry(parts[parts.length - 1]);
+  } catch (_) { /* already gone */ }
+}
+
+async function trainIndex() {
+  let idx = {};
+  try { idx = JSON.parse(await (await (await trainFile('index.json')).getFile()).text()); } catch (_) { /* new folder */ }
+  const index = { version: 1, ...idx, entries: idx.entries || {}, stats: idx.stats || {} };
+  const open = Object.values(index.entries).filter((e) => !e.trained);
+  TRAIN.folderBytes = open.reduce((n, e) => n + (e.bytes || 0), 0);
+  TRAIN.folderCount = open.length;
+  return index;
+}
+async function trainSaveIndex(index) {
+  Object.assign(index, { cap_bytes: TRAIN.cap, updated_at: new Date().toISOString() });
+  await trainWrite('index.json', JSON.stringify(index));
+  const lines = Object.values(index.entries).filter((e) => !e.trained).flatMap((e) => e.lines || []);
+  await trainWrite('labels.jsonl', lines.map((l) => JSON.stringify(l)).join('\n') + (lines.length ? '\n' : ''));
+  const open = Object.values(index.entries).filter((e) => !e.trained);
+  TRAIN.folderBytes = open.reduce((n, e) => n + (e.bytes || 0), 0);
+  TRAIN.folderCount = open.length;
+}
+
+async function trainUsage() {
+  const staged = await idbAll('crops');
+  const folder = TRAIN.mode === 'folder' ? { bytes: TRAIN.folderBytes, count: TRAIN.folderCount } : { bytes: 0, count: 0 };
+  return { bytes: folder.bytes + staged.reduce((n, r) => n + r.bytes, 0), count: folder.count + staged.length, staged: staged.length };
+}
+
+// (chip, image) pairs worth a crop: a label photo the AI read and, for a multi-SN label, the chip holds its first SN
