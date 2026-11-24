@@ -207,3 +207,97 @@ class Proxy:
         await send({"type": "http.response.body", "body": body})
 
 
+def bind(host: str, port: int, wait: float) -> socket.socket:
+    """Bind as soon as the port is free (a cutover stops the old server right after starting this)."""
+    deadline = time.monotonic() + wait
+    waiting = False
+    while True:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            sock.listen(2048)
+            sock.set_inheritable(True)
+            return sock
+        except OSError as exc:
+            sock.close()
+            if exc.errno != errno.EADDRINUSE or time.monotonic() > deadline:
+                raise
+            if not waiting:
+                waiting = True
+                log.info("waiting for %s:%s to become free", host, port)
+            time.sleep(0.001)
+
+
+def serve(args) -> None:
+    import uvicorn
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    run_dir = Path(args.run_dir).resolve()
+    (run_dir / "proxy.pid").write_text(str(os.getpid()))
+    sock = bind(args.host, args.port, args.wait)
+    log.info("listening on %s:%s", args.host, args.port)
+    config = uvicorn.Config(Proxy(run_dir), lifespan="on", access_log=False, proxy_headers=False, server_header=False,
+                            date_header=False, timeout_keep_alive=120, log_level="info")
+    uvicorn.Server(config).run(sockets=[sock])
+
+
+def serve_app(args) -> None:
+    """The single app server of before the proxy (cutover.sh --undo), started ahead and binding the moment the proxy lets go."""
+    import uvicorn
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    sys.path.insert(0, os.getcwd())
+    sock = bind(args.host, args.port, args.wait)
+    log.info("listening on %s:%s", args.host, args.port)
+    uvicorn.Server(uvicorn.Config("app.main:app", proxy_headers=True, log_level="info")).run(sockets=[sock])
+
+
+def ctl(args) -> int:
+    request = {"cmd": args.cmd}
+    if args.cmd == "switch":
+        request.update(port=args.args[0], color=args.args[1], release=args.args[2] if len(args.args) > 2 else "")
+    elif args.cmd == "wait-idle":
+        request.update(port=args.args[0], timeout=float(args.args[1]) if len(args.args) > 1 else 900)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(float(request.get("timeout", 10)) + 10)
+    try:
+        client.connect(str(Path(args.run_dir) / "proxy.sock"))
+    except OSError as exc:
+        print(json.dumps({"error": f"proxy not reachable: {exc}"}))
+        return 2
+    client.sendall((json.dumps(request) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = client.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    print(data.decode().strip())
+    return 1 if b'"error"' in data else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="mode", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, required=True)
+    s.add_argument("--run-dir", required=True)
+    s.add_argument("--wait", type=float, default=60, help="seconds to wait for the port to become free")
+    a = sub.add_parser("serve-app")
+    a.add_argument("--host", default="127.0.0.1")
+    a.add_argument("--port", type=int, required=True)
+    a.add_argument("--wait", type=float, default=60)
+    c = sub.add_parser("ctl")
+    c.add_argument("--run-dir", required=True)
+    c.add_argument("cmd", choices=["status", "switch", "wait-idle"])
+    c.add_argument("args", nargs="*")
+    args = parser.parse_args()
+    if args.mode in ("serve", "serve-app"):
+        (serve if args.mode == "serve" else serve_app)(args)
+        return 0
+    return ctl(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
