@@ -160,3 +160,13 @@ print(f"{row[0]} (expires in {row[1] - time.time():.0f} s)" if row else "-")
 EOF
 }
 
+prune_releases() {
+  local keep=" " r
+  for c in blue green; do
+    [ -f "$RUN_DIR/$c.sh" ] && keep+="$(grep -o "GSKT_RELEASE='[^']*'" "$RUN_DIR/$c.sh" | cut -d"'" -f2) "
+  done
+  [ -f "$RUN_DIR/history" ] && keep+="$(tail -n 3 "$RUN_DIR/history" | awk '{print $2}' | tr '\n' ' ')"
+  ls -1 "$RELEASES" | sort -r | tail -n +$((KEEP_RELEASES + 1)) | while read -r r; do
+    case "$keep" in *" $r "*) ;; *) rm -rf "${RELEASES:?}/$r" ;; esac
+  done
+}
