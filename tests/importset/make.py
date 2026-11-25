@@ -29,3 +29,20 @@ expect["A_paragraphs.docx"] = {"groups": [{"units": 1, "model": "CNS-6201", "acc
     ["Cáp đo SpO2", 8, True], ["Bao đo huyết áp", 12, True], ["Máy in nhiệt", 1, False], ["Bộ lưu điện", 1, False]]}],
     "absent": ["Pin lithium", "21.5 inch", "Bảo hành"]}
 
+d = Document()
+d.add_paragraph("DANH MỤC HÀNG HÓA ĐỀ NGHỊ GIÁM ĐỊNH")
+table(d, [["STT", "Tên hàng hóa, cấu hình", "ĐVT", "Số lượng"],
+          ["1", "Máy siêu âm tổng quát LOGIQ P9 (GE Healthcare, Hàn Quốc)", "Máy", "02"],
+          ["1.1", "Đầu dò convex C1-5", "Cái", "01"],
+          ["1.2", "Đầu dò linear L3-12", "Cái", "01"],
+          ["1.3", "Máy in nhiệt đen trắng UP-X898MD", "Cái", "01"],
+          ["2", "Máy điện tim 12 kênh ECG-2350 (Nihon Kohden, Nhật Bản)", "Máy", "01"],
+          ["2.1", "Cáp điện tim 10 đạo trình", "Sợi", "01"],
+          ["2.2", "Điện cực ngực", "Cái", "06"],
+          ["2.3", "Giấy in nhiệt", "Cuộn", "10"]])
+d.save(HERE + "/B_qty_column.docx")
+expect["B_qty_column.docx"] = {"groups": [
+    {"units": 2, "model": "LOGIQ P9", "acc": [["Đầu dò convex", 1, False], ["Đầu dò linear", 1, False], ["Máy in nhiệt", 1, False]]},
+    {"units": 1, "model": "ECG-2350", "acc": [["Cáp điện tim", 1, False], ["Điện cực ngực", 6, False], ["Giấy in nhiệt", 10, False]]}],
+    "absent": []}
+

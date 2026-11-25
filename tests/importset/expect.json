@@ -54,5 +54,58 @@
       "21.5 inch",
       "Bảo hành"
     ]
+  },
+  "B_qty_column.docx": {
+    "groups": [
+      {
+        "units": 2,
+        "model": "LOGIQ P9",
+        "acc": [
+          [
+            "Đầu dò convex",
+            1,
+            false
+          ],
+          [
+            "Đầu dò linear",
+            1,
+            false
+          ],
+          [
+            "Máy in nhiệt",
+            1,
+            false
+          ]
+        ],
+        "fields": {
+          "don_vi": "máy"
+        }
+      },
+      {
+        "units": 1,
+        "model": "ECG-2350",
+        "acc": [
+          [
+            "Cáp điện tim",
+            1,
+            false
+          ],
+          [
+            "Điện cực ngực",
+            6,
+            false
+          ],
+          [
+            "Giấy in nhiệt",
+            10,
+            false
+          ]
+        ],
+        "fields": {
+          "don_vi": "máy"
+        }
+      }
+    ],
+    "absent": []
   }
 }
