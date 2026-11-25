@@ -1,0 +1,58 @@
+{
+  "A_paragraphs.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "model": "CNS-6201",
+        "acc": [
+          [
+            "Màn hình trung tâm",
+            1,
+            false
+          ],
+          [
+            "Trạm theo dõi bệnh nhân",
+            4,
+            false
+          ],
+          [
+            "Máy monitor",
+            4,
+            true
+          ],
+          [
+            "Cáp đo SpO2",
+            8,
+            true
+          ],
+          [
+            "Bao đo huyết áp",
+            12,
+            true
+          ],
+          [
+            "Máy in nhiệt",
+            1,
+            false
+          ],
+          [
+            "Bộ lưu điện",
+            1,
+            false
+          ]
+        ],
+        "fields": {
+          "model": "CNS-6201",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "hệ thống"
+        }
+      }
+    ],
+    "absent": [
+      "Pin lithium",
+      "21.5 inch",
+      "Bảo hành"
+    ]
+  }
+}

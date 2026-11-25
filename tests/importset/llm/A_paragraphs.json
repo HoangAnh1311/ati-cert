@@ -1,0 +1,100 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "12",
+   "ten_hang": "Hệ thống monitor theo dõi bệnh nhân trung tâm",
+   "mo_ta": "Model: CNS-6201; Hãng sản xuất: Nihon Kohden; Xuất xứ: Nhật Bản",
+   "model": "CNS-6201",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Nihon Kohden",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "hệ thống",
+   "phu_kien": [
+    {
+     "ten": "Màn hình trung tâm",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 7,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy monitor BSM-3562",
+     "ghi_chu": "Tích hợp theo máy chính",
+     "sl": 1,
+     "thuoc": "Trạm theo dõi bệnh nhân",
+     "dong": 9,
+     "don_vi": "cái",
+     "model": "BSM-3562",
+     "hang": "Nihon Kohden",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Cáp đo SpO2",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Trạm theo dõi bệnh nhân",
+     "dong": 10,
+     "don_vi": "sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bao đo huyết áp người lớn",
+     "ghi_chu": "",
+     "sl": 3,
+     "thuoc": "Trạm theo dõi bệnh nhân",
+     "dong": 11,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy in nhiệt",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 12,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bộ lưu điện UPS",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 13,
+     "don_vi": "bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}
