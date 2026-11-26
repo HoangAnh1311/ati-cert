@@ -107,5 +107,119 @@
       }
     ],
     "absent": []
+  },
+  "C_nested_cell.docx": {
+    "groups": [
+      {
+        "units": 3,
+        "model": "26003",
+        "acc": [
+          [
+            "Optic 30",
+            1,
+            false
+          ],
+          [
+            "Bộ trocar",
+            2,
+            false
+          ],
+          [
+            "Vỏ trocar",
+            2,
+            true
+          ],
+          [
+            "Nòng trocar",
+            2,
+            true
+          ],
+          [
+            "Van silicon",
+            10,
+            true
+          ],
+          [
+            "Hộp hấp",
+            1,
+            false
+          ]
+        ],
+        "fields": {
+          "model": "26003",
+          "hang_sx": "Karl Storz",
+          "nuoc_sx": "Đức",
+          "don_vi": "bộ"
+        }
+      }
+    ],
+    "absent": [
+      "Camera",
+      "góc nhìn"
+    ]
+  },
+  "D_sub_components.docx": {
+    "groups": [
+      {
+        "units": 4,
+        "model": "AC-5000",
+        "acc": [
+          [
+            "Thân máy chính",
+            1,
+            false
+          ],
+          [
+            "Màn hình LG",
+            1,
+            false
+          ],
+          [
+            "Bộ máy vi tính",
+            1,
+            false
+          ],
+          [
+            "CPU Intel",
+            1,
+            true
+          ],
+          [
+            "RAM 8GB",
+            2,
+            true
+          ],
+          [
+            "Ổ cứng SSD",
+            1,
+            true
+          ],
+          [
+            "Màn hình 22",
+            1,
+            false
+          ],
+          [
+            "Bộ phụ kiện vệ sinh",
+            1,
+            false
+          ],
+          [
+            "Khăn lau",
+            5,
+            true
+          ],
+          [
+            "Dung dịch vệ sinh",
+            1,
+            true
+          ]
+        ],
+        "fields": {
+          "don_vi": "máy"
+        }
+      }
+    ],
+    "absent": []
   }
 }

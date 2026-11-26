@@ -1,0 +1,87 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "5",
+   "ten_hang": "Bộ dụng cụ phẫu thuật nội soi",
+   "mo_ta": "Bộ dụng cụ phẫu thuật nội soi ổ bụng",
+   "model": "26003",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Karl Storz",
+   "hang_sx": "Đức",
+   "nuoc_sx": "Đức",
+   "chu_so_huu": "",
+   "so_luong": 3,
+   "don_vi": "bộ",
+   "phu_kien": [
+    {
+     "ten": "Optic 30 độ 10mm",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ dụng cụ phẫu thuật nội soi",
+     "dong": 5,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Vỏ trocar",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ trocar",
+     "dong": 6,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Nòng trocar",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ trocar",
+     "dong": 6,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Van silicon",
+     "ghi_chu": "",
+     "sl": 5,
+     "thuoc": "Bộ trocar",
+     "dong": 6,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Hộp hấp tiệt trùng",
+     "ghi_chu": "đi kèm",
+     "sl": 1,
+     "thuoc": "Bộ dụng cụ phẫu thuật nội soi",
+     "dong": 7,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,139 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Máy soi cổ tử cung AC-5000",
+   "mo_ta": "Alltion, Trung Quốc",
+   "model": "",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Alltion",
+   "hang_sx": "Trung Quốc",
+   "nuoc_sx": "Trung Quốc",
+   "chu_so_huu": "",
+   "so_luong": 4,
+   "don_vi": "máy",
+   "phu_kien": [
+    {
+     "ten": "Thân máy chính kèm camera tích hợp",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy soi cổ tử cung AC-5000",
+     "dong": 4,
+     "don_vi": "bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Màn hình LG 27U711B-B",
+     "ghi_chu": "Mua ngoài",
+     "sl": 1,
+     "thuoc": "Máy soi cổ tử cung AC-5000",
+     "dong": 5,
+     "don_vi": "chiếc",
+     "model": "27U711B-B",
+     "hang": "LG",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bộ máy vi tính",
+     "ghi_chu": "Mua ngoài",
+     "sl": 1,
+     "thuoc": "Máy soi cổ tử cung AC-5000",
+     "dong": 6,
+     "don_vi": "bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "CPU Intel i3 14100",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ máy vi tính",
+     "dong": 7,
+     "don_vi": "cái",
+     "model": "i3 14100",
+     "hang": "Intel",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "RAM 8GB DDR5",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Bộ máy vi tính",
+     "dong": 8,
+     "don_vi": "thanh",
+     "model": "8GB DDR5",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Ổ cứng SSD 512GB",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ máy vi tính",
+     "dong": 9,
+     "don_vi": "cái",
+     "model": "512GB SSD",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Màn hình 22 inch Dell E2225HM",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy soi cổ tử cung AC-5000",
+     "dong": 10,
+     "don_vi": "cái",
+     "model": "E2225HM",
+     "hang": "Dell",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Khăn lau ống kính",
+     "ghi_chu": "",
+     "sl": 5,
+     "thuoc": "Bộ phụ kiện vệ sinh",
+     "dong": 12,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Dung dịch vệ sinh",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ phụ kiện vệ sinh",
+     "dong": 13,
+     "don_vi": "chai",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}
