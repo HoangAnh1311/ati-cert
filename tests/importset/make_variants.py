@@ -60,3 +60,34 @@ for p in ["YÊU CẦU GIÁM ĐỊNH",
     d.add_paragraph(p)
 d.save(OUT + "V02_qty_words.docx")
 
+# V03 Word auto-numbering (no literal bullets) and a)/b) markers
+d = Document()
+d.add_paragraph("Danh mục 7: Máy siêu âm Doppler màu, Model: Arietta 65, Hãng: Fujifilm, Nước: Nhật Bản; Số lượng: 01 hệ thống")
+d.add_paragraph("Cấu hình gồm:")
+d.add_paragraph("Máy chính: 01 cái", style="List Number")
+d.add_paragraph("Đầu dò: 03 cái, gồm:", style="List Number")
+for s in ["Đầu dò convex C25: 01 cái", "Đầu dò linear L55: 01 cái", "Đầu dò tim S31: 01 cái"]:
+    d.add_paragraph(s, style="List Bullet 2")
+d.add_paragraph("Bộ máy tính: 02 bộ, mỗi bộ gồm:", style="List Number")
+for s in ["Case máy tính: 01 cái", "Màn hình 24 inch: 01 cái"]:
+    d.add_paragraph(s, style="List Bullet 2")
+d.add_paragraph("Bộ phụ kiện gồm:", style="List Number")
+for s in ["a) Dây nguồn: 01 sợi", "b) Túi đựng đầu dò: 03 cái"]:
+    d.add_paragraph(s)
+d.add_paragraph("Máy in màu: 01 cái", style="List Number")
+d.save(OUT + "V03_list_numbering.docx")
+
+# V04 table split across pages, continuation without header
+d = Document()
+d.add_paragraph("DANH MỤC HÀNG HÓA")
+table(d, [["STT", "Tên hàng hóa", "Ký mã hiệu", "Hãng SX", "Xuất xứ", "ĐVT", "Số lượng"],
+          ["1", "Máy điện tim 6 kênh", "ECG-1250", "Nihon Kohden", "Nhật Bản", "Máy", "02"],
+          ["1.1", "Cáp điện tim 10 đạo trình", "", "", "", "Sợi", "01"],
+          ["1.2", "Điện cực ngực", "", "", "", "Bộ", "01"]])
+d.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+table(d, [["1.3", "Giấy in nhiệt", "", "", "", "Cuộn", "10"],
+          ["2", "Máy đo SpO2 cầm tay", "PM-60", "Mindray", "Trung Quốc", "Cái", "05"],
+          ["2.1", "Đầu đo SpO2 người lớn", "", "", "", "Cái", "01"],
+          ["2.2", "Pin sạc", "", "", "", "Viên", "02"]])
+d.save(OUT + "V04_split_table.docx")
+

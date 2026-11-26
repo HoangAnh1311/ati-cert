@@ -1,0 +1,102 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Máy điện tim 6 kênh",
+   "mo_ta": "Tên thương mại: ECG-1250",
+   "model": "ECG-1250",
+   "ky_ma_hieu": "ECG-1250",
+   "nhan_hieu": "Nihon Kohden",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 2,
+   "don_vi": "Máy",
+   "phu_kien": [
+    {
+     "ten": "Cáp điện tim 10 đạo trình",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy điện tim 6 kênh",
+     "dong": 4,
+     "don_vi": "Sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Điện cực ngực",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy điện tim 6 kênh",
+     "dong": 5,
+     "don_vi": "Bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Giấy in nhiệt",
+     "ghi_chu": "",
+     "sl": 10,
+     "thuoc": "Máy điện tim 6 kênh",
+     "dong": 6,
+     "don_vi": "Cuộn",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "2",
+   "ten_hang": "Máy đo SpO2 cầm tay",
+   "mo_ta": "Tên thương mại: PM-60",
+   "model": "PM-60",
+   "ky_ma_hieu": "PM-60",
+   "nhan_hieu": "Mindray",
+   "hang_sx": "Trung Quốc",
+   "nuoc_sx": "Trung Quốc",
+   "chu_so_huu": "",
+   "so_luong": 5,
+   "don_vi": "Cái",
+   "phu_kien": [
+    {
+     "ten": "Đầu đo SpO2 người lớn",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy đo SpO2 cầm tay",
+     "dong": 8,
+     "don_vi": "Cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Pin sạc",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy đo SpO2 cầm tay",
+     "dong": 9,
+     "don_vi": "Viên",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

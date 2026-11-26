@@ -360,5 +360,154 @@
       "Lưu lượng",
       "Áp lực"
     ]
+  },
+  "V03_list_numbering.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "7",
+        "model": "Arietta 65",
+        "fields": {
+          "model": "Arietta 65",
+          "hang_sx": "Fujifilm",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "hệ thống"
+        },
+        "acc": [
+          [
+            "Máy chính",
+            1,
+            false
+          ],
+          [
+            "Đầu dò",
+            3,
+            false
+          ],
+          [
+            "Đầu dò convex",
+            1,
+            true
+          ],
+          [
+            "Đầu dò linear",
+            1,
+            true
+          ],
+          [
+            "Đầu dò tim",
+            1,
+            true
+          ],
+          [
+            "Bộ máy tính",
+            2,
+            false
+          ],
+          [
+            "Case máy tính",
+            2,
+            true
+          ],
+          [
+            "Màn hình 24",
+            2,
+            true
+          ],
+          [
+            "Bộ phụ kiện",
+            1,
+            false
+          ],
+          [
+            "Dây nguồn",
+            1,
+            true,
+            {
+              "don_vi": "sợi"
+            }
+          ],
+          [
+            "Túi đựng đầu dò",
+            3,
+            true
+          ],
+          [
+            "Máy in màu",
+            1,
+            false
+          ]
+        ]
+      }
+    ],
+    "absent": []
+  },
+  "V04_split_table.docx": {
+    "groups": [
+      {
+        "units": 2,
+        "stt": "1",
+        "model": "ECG-1250",
+        "fields": {
+          "model": "ECG-1250",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "máy"
+        },
+        "acc": [
+          [
+            "Cáp điện tim 10",
+            1,
+            false,
+            {
+              "don_vi": "sợi"
+            }
+          ],
+          [
+            "Điện cực ngực",
+            1,
+            false,
+            {
+              "don_vi": "bộ"
+            }
+          ],
+          [
+            "Giấy in nhiệt",
+            10,
+            false,
+            {
+              "don_vi": "cuộn"
+            }
+          ]
+        ]
+      },
+      {
+        "units": 5,
+        "stt": "2",
+        "model": "PM-60",
+        "fields": {
+          "model": "PM-60",
+          "hang_sx": "Mindray",
+          "nuoc_sx": "Trung Quốc",
+          "don_vi": "cái"
+        },
+        "acc": [
+          [
+            "Đầu đo SpO2",
+            1,
+            false
+          ],
+          [
+            "Pin sạc",
+            2,
+            false,
+            {
+              "don_vi": "viên"
+            }
+          ]
+        ]
+      }
+    ],
+    "absent": []
   }
 }
