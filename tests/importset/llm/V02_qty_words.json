@@ -1,0 +1,113 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Máy hút dịch chạy điện",
+   "mo_ta": "Model: DF-760, Hãng: Doctor's Friend, Xuất xứ: Đài Loan",
+   "model": "DF-760",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Doctor's Friend",
+   "hang_sx": "Đài Loan",
+   "nuoc_sx": "Đài Loan",
+   "chu_so_huu": "",
+   "so_luong": 2,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Bình chứa dịch 2 lít",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 5,
+     "don_vi": "bình",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Ống hút silicon",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 6,
+     "don_vi": "ống",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bộ lọc khuẩn",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 7,
+     "don_vi": "hộp",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Dây nguồn",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 8,
+     "don_vi": "chiếc",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Chân đẩy có bánh xe",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 9,
+     "don_vi": "chiếc",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy in nhiệt",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 10,
+     "don_vi": "cái",
+     "model": "898 MD",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Ắc quy dự phòng 12V",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy hút dịch chạy điện",
+     "dong": 11,
+     "don_vi": "bình",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

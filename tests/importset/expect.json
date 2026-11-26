@@ -221,5 +221,144 @@
       }
     ],
     "absent": []
+  },
+  "V01_merged.docx": {
+    "groups": [
+      {
+        "units": 2,
+        "stt": "1",
+        "model": "SV300",
+        "fields": {
+          "model": "SV300",
+          "hang_sx": "Mindray",
+          "nuoc_sx": "Trung Quốc",
+          "don_vi": "máy"
+        },
+        "acc": [
+          [
+            "Bình làm ẩm",
+            1,
+            false
+          ],
+          [
+            "Van thở ra",
+            2,
+            false
+          ],
+          [
+            "Máy nén khí y tế",
+            1,
+            false,
+            {
+              "don_vi": "bộ",
+              "model": "AC-1",
+              "co_tem": true
+            }
+          ]
+        ]
+      },
+      {
+        "units": 3,
+        "stt": "2",
+        "model": "uMEC12",
+        "fields": {
+          "model": "uMEC12",
+          "hang_sx": "Mindray",
+          "nuoc_sx": "Trung Quốc",
+          "don_vi": "cái"
+        },
+        "acc": [
+          [
+            "Cáp đo SpO2",
+            1,
+            false,
+            {
+              "don_vi": "sợi"
+            }
+          ],
+          [
+            "Bao đo huyết áp",
+            1,
+            false
+          ]
+        ]
+      }
+    ],
+    "absent": []
+  },
+  "V02_qty_words.docx": {
+    "groups": [
+      {
+        "units": 2,
+        "model": "DF-760",
+        "fields": {
+          "model": "DF-760",
+          "hang_sx": "Doctor's Friend",
+          "nuoc_sx": "Đài Loan",
+          "don_vi": "cái"
+        },
+        "acc": [
+          [
+            "Bình chứa dịch",
+            2,
+            false,
+            {
+              "don_vi": "bình"
+            }
+          ],
+          [
+            "Ống hút silicon",
+            2,
+            false,
+            {
+              "don_vi": "ống"
+            }
+          ],
+          [
+            "Bộ lọc khuẩn",
+            1,
+            false,
+            {
+              "don_vi": "hộp"
+            }
+          ],
+          [
+            "Dây nguồn",
+            1,
+            false,
+            {
+              "don_vi": "chiếc"
+            }
+          ],
+          [
+            "Chân đẩy",
+            1,
+            false
+          ],
+          [
+            "Máy in nhiệt",
+            1,
+            false,
+            {
+              "don_vi": "cái",
+              "model": "898 MD",
+              "co_tem": true
+            }
+          ],
+          [
+            "Ắc quy",
+            2,
+            false,
+            {
+              "don_vi": "bình"
+            }
+          ]
+        ]
+      }
+    ],
+    "absent": [
+      "Lưu lượng",
+      "Áp lực"
+    ]
   }
 }

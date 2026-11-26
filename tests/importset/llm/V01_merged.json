@@ -1,0 +1,102 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Máy thở chức năng cao",
+   "mo_ta": "Tên thương mại: SV300",
+   "model": "SV300",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Mindray",
+   "hang_sx": "Trung Quốc",
+   "nuoc_sx": "Trung Quốc",
+   "chu_so_huu": "",
+   "so_luong": 2,
+   "don_vi": "Máy",
+   "phu_kien": [
+    {
+     "ten": "Bình làm ẩm",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy thở chức năng cao",
+     "dong": 4,
+     "don_vi": "Cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Van thở ra",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy thở chức năng cao",
+     "dong": 5,
+     "don_vi": "Cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy nén khí y tế (Model: AC-1)",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy thở chức năng cao",
+     "dong": 6,
+     "don_vi": "Bộ",
+     "model": "AC-1",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "2",
+   "ten_hang": "Monitor theo dõi bệnh nhân",
+   "mo_ta": "Tên thương mại: uMEC12",
+   "model": "uMEC12",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Mindray",
+   "hang_sx": "Trung Quốc",
+   "nuoc_sx": "Trung Quốc",
+   "chu_so_huu": "",
+   "so_luong": 3,
+   "don_vi": "Cái",
+   "phu_kien": [
+    {
+     "ten": "Cáp đo SpO2",
+     "ghi_chu": "",
+     "sl": 0,
+     "thuoc": "Monitor theo dõi bệnh nhân",
+     "dong": 8,
+     "don_vi": "Sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bao đo huyết áp",
+     "ghi_chu": "",
+     "sl": 0,
+     "thuoc": "Monitor theo dõi bệnh nhân",
+     "dong": 9,
+     "don_vi": "Cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}
