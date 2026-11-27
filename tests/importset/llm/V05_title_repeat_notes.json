@@ -1,0 +1,63 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Bơm tiêm điện TE-SS700",
+   "mo_ta": "Terumo, Nhật Bản",
+   "model": "",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Terumo",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 4,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Kẹp gắn cột truyền",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 4,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "2",
+   "ten_hang": "Máy truyền dịch TE-LM700",
+   "mo_ta": "Terumo, Nhật Bản",
+   "model": "",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Terumo",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 3,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Dây nguồn",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 7,
+     "don_vi": "sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

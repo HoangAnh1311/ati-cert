@@ -509,5 +509,116 @@
       }
     ],
     "absent": []
+  },
+  "V05_title_repeat_notes.docx": {
+    "groups": [
+      {
+        "units": 4,
+        "stt": "1",
+        "model": "TE-SS700",
+        "fields": {
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "cái"
+        },
+        "acc": [
+          [
+            "Kẹp gắn cột truyền",
+            1,
+            false
+          ]
+        ]
+      },
+      {
+        "units": 3,
+        "stt": "2",
+        "model": "TE-LM700",
+        "fields": {
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "cái"
+        },
+        "acc": [
+          [
+            "Dây nguồn",
+            1,
+            false,
+            {
+              "don_vi": "sợi"
+            }
+          ]
+        ]
+      }
+    ],
+    "absent": [
+      "Tổng cộng",
+      "Ghi chú"
+    ],
+    "llm_fields": [
+      "nuoc_sx"
+    ]
+  },
+  "V06_multi_row.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "3",
+        "model": "DF-650",
+        "fields": {
+          "model": "DF-650",
+          "hang_sx": "Doctor's Friend",
+          "nuoc_sx": "Đài Loan"
+        },
+        "acc": []
+      },
+      {
+        "units": 2,
+        "stt": "3",
+        "model": "DF-760",
+        "fields": {
+          "model": "DF-760",
+          "hang_sx": "Doctor's Friend",
+          "nuoc_sx": "Đài Loan"
+        },
+        "acc": []
+      },
+      {
+        "units": 1,
+        "stt": "4",
+        "model": "MAC",
+        "fields": {
+          "model": "MAC",
+          "hang_sx": "Riester",
+          "nuoc_sx": "Đức",
+          "don_vi": "bộ"
+        },
+        "acc": [
+          [
+            "Cán đèn",
+            2,
+            false
+          ],
+          [
+            "Lưỡi đèn",
+            4,
+            false
+          ]
+        ]
+      },
+      {
+        "units": 10,
+        "stt": "5",
+        "model": "Classic III",
+        "fields": {
+          "model": "Classic III",
+          "hang_sx": "3M Littmann",
+          "nuoc_sx": "Mỹ",
+          "don_vi": "chiếc"
+        },
+        "acc": []
+      }
+    ],
+    "absent": [],
+    "warn": [
+      "cùng một dòng"
+    ]
   }
 }

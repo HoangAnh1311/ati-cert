@@ -91,3 +91,25 @@ table(d, [["1.3", "Giấy in nhiệt", "", "", "", "Cuộn", "10"],
           ["2.2", "Pin sạc", "", "", "", "Viên", "02"]])
 d.save(OUT + "V04_split_table.docx")
 
+# V05 title row before header, repeated header, notes + total rows
+d = Document()
+table(d, [["DANH MỤC THIẾT BỊ ĐỀ NGHỊ GIÁM ĐỊNH", "Phụ lục 01", "", ""],
+          ["STT", "Tên thiết bị, cấu hình", "Đơn vị tính", "Số lượng"],
+          ["1", "Bơm tiêm điện TE-SS700, Terumo, Nhật Bản", "Cái", "04"],
+          ["1.1", "Kẹp gắn cột truyền", "Cái", "01"],
+          ["STT", "Tên thiết bị, cấu hình", "Đơn vị tính", "Số lượng"],
+          ["2", "Máy truyền dịch TE-LM700, Terumo, Nhật Bản", "Cái", "03"],
+          ["2.1", "Dây nguồn", "Sợi", "01"],
+          ["", "Ghi chú: Số lượng phụ kiện tính cho 01 máy", "", ""],
+          ["", "Tổng cộng", "", "07"]])
+d.save(OUT + "V05_title_repeat_notes.docx")
+
+# V06 several devices in one row / quantity with unit in qty column
+d = Document()
+d.add_paragraph("DANH MỤC")
+table(d, [["STT", "Tên hàng hóa", "Model", "Hãng, nước", "Số lượng"],
+          ["3", "Máy hút dịch 1 bình\nMáy hút dịch 2 bình", "DF-650\nDF-760", "Doctor's Friend, Đài Loan", "01\n02"],
+          ["4", "Đèn đặt nội khí quản gồm: cán đèn 02 cái, lưỡi đèn 04 cái", "MAC", "Riester, Đức", "01 bộ"],
+          ["5", "Ống nghe y tế", "Classic III", "3M Littmann, Mỹ", "10 chiếc"]])
+d.save(OUT + "V06_multi_row.docx")
+

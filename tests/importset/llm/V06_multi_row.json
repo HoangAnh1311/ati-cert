@@ -1,0 +1,117 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "3",
+   "ten_hang": "Máy hút dịch 1 bình / Máy hút dịch 2 bình",
+   "mo_ta": "Tên thương mại: DF-650 / DF-760",
+   "model": "DF-650 / DF-760",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Doctor's Friend",
+   "hang_sx": "Đài Loan",
+   "nuoc_sx": "Đài Loan",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Máy hút dịch 1 bình",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 3,
+     "don_vi": "cái",
+     "model": "DF-650",
+     "hang": "Doctor's Friend",
+     "nuoc": "Đài Loan",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy hút dịch 2 bình",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 3,
+     "don_vi": "cái",
+     "model": "DF-760",
+     "hang": "Doctor's Friend",
+     "nuoc": "Đài Loan",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "4",
+   "ten_hang": "Đèn đặt nội khí quản",
+   "mo_ta": "Tên thương mại: MAC",
+   "model": "MAC",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Riester",
+   "hang_sx": "Riester",
+   "nuoc_sx": "Đức",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "bộ",
+   "phu_kien": [
+    {
+     "ten": "Cán đèn",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Đèn đặt nội khí quản",
+     "dong": 4,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Lưỡi đèn",
+     "ghi_chu": "",
+     "sl": 4,
+     "thuoc": "Đèn đặt nội khí quản",
+     "dong": 4,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "5",
+   "ten_hang": "Ống nghe y tế",
+   "mo_ta": "Tên thương mại: Classic III",
+   "model": "Classic III",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "3M Littmann",
+   "hang_sx": "3M Littmann",
+   "nuoc_sx": "Mỹ",
+   "chu_so_huu": "",
+   "so_luong": 10,
+   "don_vi": "chiếc",
+   "phu_kien": [
+    {
+     "ten": "Ống nghe y tế",
+     "ghi_chu": "",
+     "sl": 10,
+     "thuoc": "",
+     "dong": 5,
+     "don_vi": "chiếc",
+     "model": "Classic III",
+     "hang": "3M Littmann",
+     "nuoc": "Mỹ",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}
