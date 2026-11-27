@@ -113,3 +113,56 @@ table(d, [["STT", "Tên hàng hóa", "Model", "Hãng, nước", "Số lượng"]
           ["5", "Ống nghe y tế", "Classic III", "3M Littmann, Mỹ", "10 chiếc"]])
 d.save(OUT + "V06_multi_row.docx")
 
+# V07 STT formats
+d = Document()
+table(d, [["STT", "Tên thiết bị", "ĐVT", "SL"],
+          ["I", "THIẾT BỊ PHÒNG MỔ", "", ""],
+          ["1.1", "Bàn mổ đa năng điện thủy lực, Model: OT-700, Hãng: Mizuho, Nhật Bản", "Cái", "01"],
+          ["1.2", "Đèn mổ treo trần LED, Model: iLED 7, Hãng: Trumpf, Đức", "Bộ", "02"],
+          ["II", "THIẾT BỊ HỒI SỨC", "", ""],
+          ["a)", "Máy sốc tim, Model: TEC-5631, Hãng: Nihon Kohden, Nhật Bản", "Máy", "01"],
+          ["-", "Bản cực sốc người lớn", "Bộ", "01"],
+          ["-", "Pin sạc", "Cái", "01"],
+          ["b)", "Máy theo dõi bệnh nhân 5 thông số, Model: BSM-3562, Hãng: Nihon Kohden, Nhật Bản", "Máy", "02"],
+          ["12A", "Bộ dụng cụ đặt nội khí quản, Model: KIT-5, Hãng: Heine, Đức", "Hộp", "01"],
+          ["013", "Xe đẩy dụng cụ inox, Model: XD-3, Hãng: Hoàng Long, Việt Nam", "Chiếc", "02"]])
+d.save(OUT + "V07_stt_formats.docx")
+
+# V08 spec table lists components with quantities
+d = Document()
+d.add_paragraph("Danh mục 5: Hệ thống nội soi tiêu hóa, Model: EVIS X1, Hãng: Olympus, Xuất xứ: Nhật Bản, Số lượng: 01 hệ thống")
+table(d, [["STT", "Nội dung yêu cầu", "Nội dung đáp ứng"],
+          ["I", "CẤU HÌNH", "CẤU HÌNH"],
+          ["1", "Bộ xử lý hình ảnh: 01 cái", "Bộ xử lý hình ảnh CV-1500: 01 cái"],
+          ["2", "Ống soi dạ dày: 02 cái", "Ống soi dạ dày GIF-EZ1500: 02 cái"],
+          ["3", "Màn hình y khoa: 01 cái", "Màn hình y khoa 32 inch OEV321UH: 01 cái"],
+          ["II", "THÔNG SỐ KỸ THUẬT", "THÔNG SỐ KỸ THUẬT"],
+          ["1", "Bộ xử lý hình ảnh", "Bộ xử lý hình ảnh CV-1500"],
+          ["", "Bao gồm: Bàn phím: 01 cái", "Bao gồm: Bàn phím chuyên dụng: 01 cái"],
+          ["", "Nguồn sáng tích hợp", "Nguồn sáng LED tích hợp: 01 bộ"],
+          ["2", "Ống soi dạ dày", "Ống soi dạ dày GIF-EZ1500"],
+          ["", "Kênh dụng cụ: ≥ 2.8 mm", "Kênh dụng cụ: 2.8 mm"],
+          ["", "Chiều dài làm việc: 1030 mm", "Chiều dài làm việc: 1030 mm"],
+          ["III", "YÊU CẦU KHÁC", "YÊU CẦU KHÁC"],
+          ["", "Bảo hành: 24 tháng", "Bảo hành: 24 tháng"]])
+d.save(OUT + "V08_spec_components.docx")
+
+# V09 summary + detail tables; same device at two STTs (must stay separate)
+d = Document()
+d.add_paragraph("BẢNG TỔNG HỢP")
+table(d, [["STT", "Tên thiết bị", "Model", "Hãng SX", "Nước SX", "Số lượng"],
+          ["1", "Máy X-quang di động", "MobileDaRt Evolution MX8", "Shimadzu", "Nhật Bản", "01"],
+          ["2", "Monitor theo dõi bệnh nhân", "BSM-3562", "Nihon Kohden", "Nhật Bản", "03"],
+          ["3", "Monitor theo dõi bệnh nhân", "BSM-3562", "Nihon Kohden", "Nhật Bản", "02"]])
+for p in ["CẤU HÌNH CHI TIẾT",
+          "1. Máy X-quang di động Shimadzu (Model MobileDaRt Evolution MX8)",
+          "- Máy chính: 01 cái", "- Tấm nhận ảnh FPD 35x43 cm: 01 tấm", "- Áo chì: 02 cái",
+          "2. Monitor theo dõi bệnh nhân (khoa Hồi sức)",
+          "- Cáp điện tim 3 đạo trình: 01 sợi", "- Bao đo huyết áp: 01 cái",
+          "3. Monitor theo dõi bệnh nhân (khoa Cấp cứu)",
+          "- Cáp điện tim 5 đạo trình: 01 sợi", "- Bao đo huyết áp: 02 cái",
+          "THÔNG SỐ KỸ THUẬT",
+          "Máy X-quang di động: công suất 32 kW", "Tấm nhận ảnh: kích thước 35x43 cm"]:
+    d.add_paragraph(p)
+d.save(OUT + "V09_dup_summary.docx")
+

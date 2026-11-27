@@ -1,0 +1,126 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1.1",
+   "ten_hang": "Bàn mổ đa năng điện thủy lực",
+   "mo_ta": "Model: OT-700, Hãng: Mizuho, Nhật Bản",
+   "model": "OT-700",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Mizuho",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "Cái",
+   "phu_kien": [
+    {
+     "ten": "Bàn mổ đa năng điện thủy lực",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 3,
+     "don_vi": "Cái",
+     "model": "OT-700",
+     "hang": "Mizuho",
+     "nuoc": "Nhật Bản",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Đèn mổ treo trần LED",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 4,
+     "don_vi": "Bộ",
+     "model": "iLED 7",
+     "hang": "Trumpf",
+     "nuoc": "Đức",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy sốc tim",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 6,
+     "don_vi": "Máy",
+     "model": "TEC-5631",
+     "hang": "Nihon Kohden",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bản cực sốc người lớn",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy sốc tim",
+     "dong": 7,
+     "don_vi": "Bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Pin sạc",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy sốc tim",
+     "dong": 8,
+     "don_vi": "Cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy theo dõi bệnh nhân 5 thông số",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 9,
+     "don_vi": "Máy",
+     "model": "BSM-3562",
+     "hang": "Nihon Kohden",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bộ dụng cụ đặt nội khí quản",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 10,
+     "don_vi": "Hộp",
+     "model": "KIT-5",
+     "hang": "Heine",
+     "nuoc": "Đức",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Xe đẩy dụng cụ inox",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 11,
+     "don_vi": "Chiếc",
+     "model": "XD-3",
+     "hang": "Hoàng Long",
+     "nuoc": "Việt Nam",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

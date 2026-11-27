@@ -1,0 +1,143 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "1",
+   "ten_hang": "Máy X-quang di động",
+   "mo_ta": "Tên thương mại: MobileDaRt Evolution MX8",
+   "model": "MobileDaRt Evolution MX8",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Shimadzu",
+   "hang_sx": "Shimadzu",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Máy chính",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy X-quang di động Shimadzu (Model MobileDaRt Evolution MX8)",
+     "dong": 8,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Tấm nhận ảnh FPD 35x43 cm",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Máy X-quang di động Shimadzu (Model MobileDaRt Evolution MX8)",
+     "dong": 9,
+     "don_vi": "tấm",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Áo chì",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Máy X-quang di động Shimadzu (Model MobileDaRt Evolution MX8)",
+     "dong": 10,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "2",
+   "ten_hang": "Monitor theo dõi bệnh nhân",
+   "mo_ta": "Tên thương mại: BSM-3562",
+   "model": "BSM-3562",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Nihon Kohden",
+   "hang_sx": "Nihon Kohden",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 3,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Cáp điện tim 3 đạo trình",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Monitor theo dõi bệnh nhân (khoa Hồi sức)",
+     "dong": 12,
+     "don_vi": "sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bao đo huyết áp",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Monitor theo dõi bệnh nhân (khoa Hồi sức)",
+     "dong": 13,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  },
+  {
+   "stt": "3",
+   "ten_hang": "Monitor theo dõi bệnh nhân",
+   "mo_ta": "Tên thương mại: BSM-3562",
+   "model": "BSM-3562",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Nihon Kohden",
+   "hang_sx": "Nihon Kohden",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 2,
+   "don_vi": "cái",
+   "phu_kien": [
+    {
+     "ten": "Cáp điện tim 5 đạo trình",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Monitor theo dõi bệnh nhân (khoa Cấp cứu)",
+     "dong": 15,
+     "don_vi": "sợi",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bao đo huyết áp",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "Monitor theo dõi bệnh nhân (khoa Cấp cứu)",
+     "dong": 16,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,87 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "5",
+   "ten_hang": "Hệ thống nội soi tiêu hóa",
+   "mo_ta": "Model: EVIS X1, Hãng: Olympus, Xuất xứ: Nhật Bản",
+   "model": "EVIS X1",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "Olympus",
+   "hang_sx": "Nhật Bản",
+   "nuoc_sx": "Nhật Bản",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "Hệ thống",
+   "phu_kien": [
+    {
+     "ten": "Bộ xử lý hình ảnh CV-1500",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 4,
+     "don_vi": "cái",
+     "model": "CV-1500",
+     "hang": "Olympus",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Ống soi dạ dày GIF-EZ1500",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 5,
+     "don_vi": "cái",
+     "model": "GIF-EZ1500",
+     "hang": "Olympus",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Màn hình y khoa 32 inch OEV321UH",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 6,
+     "don_vi": "cái",
+     "model": "OEV321UH",
+     "hang": "Olympus",
+     "nuoc": "Nhật Bản",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Bàn phím chuyên dụng",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ xử lý hình ảnh CV-1500",
+     "dong": 9,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Nguồn sáng LED tích hợp",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "Bộ xử lý hình ảnh CV-1500",
+     "dong": 10,
+     "don_vi": "bộ",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}

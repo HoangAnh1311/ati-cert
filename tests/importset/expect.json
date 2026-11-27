@@ -620,5 +620,221 @@
     "warn": [
       "cùng một dòng"
     ]
+  },
+  "V07_stt_formats.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "1.1",
+        "model": "OT-700",
+        "fields": {
+          "model": "OT-700",
+          "hang_sx": "Mizuho",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "cái"
+        },
+        "acc": []
+      },
+      {
+        "units": 2,
+        "stt": "1.2",
+        "model": "iLED 7",
+        "fields": {
+          "model": "iLED 7",
+          "hang_sx": "Trumpf",
+          "nuoc_sx": "Đức",
+          "don_vi": "bộ"
+        },
+        "acc": []
+      },
+      {
+        "units": 1,
+        "stt": "a",
+        "model": "TEC-5631",
+        "fields": {
+          "model": "TEC-5631",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "máy"
+        },
+        "acc": [
+          [
+            "Bản cực sốc",
+            1,
+            false,
+            {
+              "don_vi": "bộ"
+            }
+          ],
+          [
+            "Pin sạc",
+            1,
+            false
+          ]
+        ]
+      },
+      {
+        "units": 2,
+        "stt": "b",
+        "model": "BSM-3562",
+        "fields": {
+          "model": "BSM-3562",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "máy"
+        },
+        "acc": []
+      },
+      {
+        "units": 1,
+        "stt": "12A",
+        "model": "KIT-5",
+        "fields": {
+          "model": "KIT-5",
+          "hang_sx": "Heine",
+          "nuoc_sx": "Đức",
+          "don_vi": "hộp"
+        },
+        "acc": []
+      },
+      {
+        "units": 2,
+        "stt": "13",
+        "model": "XD-3",
+        "fields": {
+          "model": "XD-3",
+          "hang_sx": "Hoàng Long",
+          "nuoc_sx": "Việt Nam",
+          "don_vi": "chiếc"
+        },
+        "acc": []
+      }
+    ],
+    "absent": []
+  },
+  "V08_spec_components.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "5",
+        "model": "EVIS X1",
+        "fields": {
+          "model": "EVIS X1",
+          "hang_sx": "Olympus",
+          "nuoc_sx": "Nhật Bản",
+          "don_vi": "hệ thống"
+        },
+        "acc": [
+          [
+            "Bộ xử lý hình ảnh",
+            1,
+            false
+          ],
+          [
+            "Ống soi dạ dày",
+            2,
+            false
+          ],
+          [
+            "Màn hình y khoa",
+            1,
+            false
+          ]
+        ]
+      }
+    ],
+    "absent": [
+      "Bàn phím",
+      "Nguồn sáng LED",
+      "Kênh dụng cụ",
+      "Bảo hành"
+    ]
+  },
+  "V09_dup_summary.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "1",
+        "model": "MobileDaRt Evolution MX8",
+        "fields": {
+          "model": "MobileDaRt Evolution MX8",
+          "hang_sx": "Shimadzu",
+          "nuoc_sx": "Nhật Bản"
+        },
+        "acc": [
+          [
+            "Máy chính",
+            1,
+            false
+          ],
+          [
+            "Tấm nhận ảnh",
+            1,
+            false,
+            {
+              "don_vi": "tấm"
+            }
+          ],
+          [
+            "Áo chì",
+            2,
+            false
+          ]
+        ]
+      },
+      {
+        "units": 3,
+        "stt": "2",
+        "model": "BSM-3562",
+        "fields": {
+          "model": "BSM-3562",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản"
+        },
+        "acc": [
+          [
+            "Cáp điện tim 3",
+            1,
+            false,
+            {
+              "don_vi": "sợi"
+            }
+          ],
+          [
+            "Bao đo huyết áp",
+            1,
+            false
+          ]
+        ]
+      },
+      {
+        "units": 2,
+        "stt": "3",
+        "model": "BSM-3562",
+        "fields": {
+          "model": "BSM-3562",
+          "hang_sx": "Nihon Kohden",
+          "nuoc_sx": "Nhật Bản"
+        },
+        "acc": [
+          [
+            "Cáp điện tim 5",
+            1,
+            false,
+            {
+              "don_vi": "sợi"
+            }
+          ],
+          [
+            "Bao đo huyết áp",
+            2,
+            false
+          ]
+        ]
+      }
+    ],
+    "absent": [
+      "công suất"
+    ]
   }
 }
