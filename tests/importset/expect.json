@@ -836,5 +836,38 @@
     "absent": [
       "công suất"
     ]
+  },
+  "V10_two_row_header.docx": {
+    "groups": [
+      {
+        "units": 1,
+        "stt": "9",
+        "model": "Vivid T8",
+        "fields": {
+          "model": "Vivid T8",
+          "hang_sx": "GE Healthcare",
+          "nuoc_sx": "Trung Quốc",
+          "don_vi": "máy"
+        },
+        "acc": [
+          [
+            "Đầu dò convex",
+            3,
+            false
+          ],
+          [
+            "Đầu dò tim",
+            1,
+            false
+          ],
+          [
+            "Máy in nhiệt",
+            2,
+            false
+          ]
+        ]
+      }
+    ],
+    "absent": []
   }
 }

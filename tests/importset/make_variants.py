@@ -166,3 +166,16 @@ for p in ["CẤU HÌNH CHI TIẾT",
     d.add_paragraph(p)
 d.save(OUT + "V09_dup_summary.docx")
 
+# V10 two-row merged header (offer column only named in 2nd header row), offer differs from request
+d = Document()
+d.add_paragraph("BẢNG CHÀO ĐÁP ỨNG KỸ THUẬT")
+t = table(d, [["STT", "Nội dung", "", "Ghi chú"],
+              ["", "Yêu cầu E-HSMT", "Đáp ứng E-HSDT", ""],
+              ["9", "Máy siêu âm tổng quát\nSố lượng: 01 máy", "Máy siêu âm tổng quát\nModel: Vivid T8\nHãng: GE Healthcare\nXuất xứ: Trung Quốc\nSố lượng: 01 máy", ""],
+              ["", "Cấu hình:", "Cấu hình cung cấp:", ""],
+              ["", "Đầu dò convex: 02 cái", "Đầu dò convex C1-6: 03 cái", ""],
+              ["", "Đầu dò tim: 01 cái", "Đầu dò tim 3Sc: 01 cái", ""],
+              ["", "Máy in nhiệt: 01 cái", "Máy in nhiệt Sony UP-X898MD: 02 cái", ""]])
+h = t.rows[0].cells[1].merge(t.rows[0].cells[2]); setcell(h, "Nội dung")
+d.save(OUT + "V10_two_row_header.docx")
+print("ok")

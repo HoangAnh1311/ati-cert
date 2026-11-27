@@ -1,0 +1,61 @@
+{
+ "so_chung_thu": "",
+ "don_vi_yeu_cau": "",
+ "ngay": "",
+ "danh_muc": [
+  {
+   "stt": "9",
+   "ten_hang": "Máy siêu âm tổng quát",
+   "mo_ta": "Model: Vivid T8 / Hãng: GE Healthcare / Xuất xứ: Trung Quốc",
+   "model": "Vivid T8",
+   "ky_ma_hieu": "",
+   "nhan_hieu": "GE Healthcare",
+   "hang_sx": "Trung Quốc",
+   "nuoc_sx": "Trung Quốc",
+   "chu_so_huu": "",
+   "so_luong": 1,
+   "don_vi": "máy",
+   "phu_kien": [
+    {
+     "ten": "Đầu dò convex C1-6",
+     "ghi_chu": "",
+     "sl": 3,
+     "thuoc": "",
+     "dong": 6,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Đầu dò tim 3Sc",
+     "ghi_chu": "",
+     "sl": 1,
+     "thuoc": "",
+     "dong": 7,
+     "don_vi": "cái",
+     "model": "",
+     "hang": "",
+     "nuoc": "",
+     "co_tem": false,
+     "ky_ma_hieu": ""
+    },
+    {
+     "ten": "Máy in nhiệt Sony UP-X898MD",
+     "ghi_chu": "",
+     "sl": 2,
+     "thuoc": "",
+     "dong": 8,
+     "don_vi": "cái",
+     "model": "UP-X898MD",
+     "hang": "Sony",
+     "nuoc": "",
+     "co_tem": true,
+     "ky_ma_hieu": ""
+    }
+   ]
+  }
+ ]
+}
