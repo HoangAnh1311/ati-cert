@@ -14,7 +14,7 @@ python3 -m venv .venv
 
 Use `py -3` instead of `python3` on Windows. Keep inspection files and credentials outside the repository.
 
-Install dependencies with `.venv/bin/python -m pip install -r requirements.txt`.
+Install dependencies with `.venv/bin/python -m pip install -r apps/api/requirements.txt`.
 
 Start the local web server with `.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8850`.
 

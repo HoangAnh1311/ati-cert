@@ -27,7 +27,7 @@ from .routes_cfg import router as cfg_router
 log = logging.getLogger("gskt")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-STATIC_DIR = config.BASE_DIR / "static"
+STATIC_DIR = config.STATIC_DIR
 COOKIE = "gskt_session"
 ORIGINAL_SUFFIXES = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",

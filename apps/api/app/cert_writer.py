@@ -33,7 +33,7 @@ from lxml import etree
 from . import cert_import, config, docgen, draft_export
 from .certdraft import CertDraft, LabelFields, Machine, Node, Qty
 
-TEMPLATE_PATH = Path(os.getenv("GSKT_CERT_TEMPLATE", str(config.BASE_DIR / "templates" / "configuration.docx")))
+TEMPLATE_PATH = Path(os.getenv("GSKT_CERT_TEMPLATE", str(config.API_DIR / "templates" / "configuration.docx")))
 DEFAULT_INTRO = "Cung cấp bao gồm:"
 MAIN_ROW = "Máy chính"
 BULLET = "- "

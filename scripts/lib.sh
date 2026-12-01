@@ -59,7 +59,11 @@ active_color() {
   [ -f "$RUN_DIR/upstream.json" ] && json_get "$(cat "$RUN_DIR/upstream.json")" color
 }
 
-ui_of() { grep -o 'app\.js?v=[0-9A-Za-z]*' "$1/static/index.html" | head -1 | cut -d= -f2; }
+ui_of() {
+  local web="$1/static"
+  [ ! -d "$1/apps/web" ] || web="$1/apps/web"
+  grep -o 'app\.js?v=[0-9A-Za-z]*' "$web/index.html" | head -1 | cut -d= -f2
+}
 
 # spawn <name> <script-body>: run a long-lived server in tmux session $PREFIX-<name> (or in the background without tmux)
 spawn() {
@@ -88,8 +92,9 @@ make_release() {
   dir="$RELEASES/$id"
   [ -e "$dir" ] && dir="$dir-$$"
   mkdir -p "$dir"
-  rsync -a --exclude __pycache__ "$ROOT/app" "$ROOT/static" "$ROOT/templates" "$dir/"
-  [ -f "$ROOT/requirements.txt" ] && cp -p "$ROOT/requirements.txt" "$dir/"
+  rsync -a --exclude __pycache__ "$ROOT/apps/api/app" "$ROOT/apps/api/templates" "$dir/"
+  rsync -a "$ROOT/apps/web/" "$dir/static/"
+  cp -p "$ROOT/apps/api/requirements.txt" "$dir/"
   [ -f "$ROOT/.env" ] && cp -p "$ROOT/.env" "$dir/"
   echo "$dir"
 }

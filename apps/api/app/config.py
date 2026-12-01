@@ -2,7 +2,12 @@ import os
 import secrets
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+# Source checkout: apps/api/app + apps/web. Published releases remain self-contained
+# (app + static + templates) so that the existing blue/green rollback still works.
+API_DIR = Path(__file__).resolve().parent.parent
+IN_WORKSPACE = API_DIR.name == "api" and API_DIR.parent.name == "apps"
+BASE_DIR = API_DIR.parents[1] if IN_WORKSPACE else API_DIR
+STATIC_DIR = API_DIR.parent / "web" if IN_WORKSPACE else BASE_DIR / "static"
 
 
 def _load_env() -> None:
@@ -22,8 +27,8 @@ _load_env()
 DATA_DIR = Path(os.getenv("GSKT_DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-TEMPLATE_PATH = Path(os.getenv("GSKT_TEMPLATE", str(BASE_DIR / "templates" / "certificate.docx")))
-SEED_CATALOG_PATH = BASE_DIR / "app" / "seed_catalog.json"
+TEMPLATE_PATH = Path(os.getenv("GSKT_TEMPLATE", str(API_DIR / "templates" / "certificate.docx")))
+SEED_CATALOG_PATH = API_DIR / "app" / "seed_catalog.json"
 
 APP_PASSWORD = os.getenv("GSKT_PASSWORD", "")
 SESSION_DAYS = int(os.getenv("GSKT_SESSION_DAYS", "14"))
@@ -45,7 +50,8 @@ SECRET = _secret()
 VISION_BASE_URL = os.getenv("VISION_BASE_URL", "http://127.0.0.1:8811/v1")
 VISION_API_KEY = os.getenv("VISION_API_KEY", "EMPTY")
 VISION_MODEL = os.getenv("VISION_MODEL", "gskt-vl")
-VISION_CONCURRENCY = int(os.getenv("VISION_CONCURRENCY", "8"))
+# Requests in flight, not GPU slots: keep two ready for the 8-sequence vLLM scheduler.
+VISION_CONCURRENCY = int(os.getenv("VISION_CONCURRENCY", "10"))
 # must match vllm --max-model-len in scripts/start.sh (prompt + answer of one request)
 VISION_MAX_LEN = int(os.getenv("VISION_MAX_LEN", "65536"))
 # "none": keep only the thumbnail and the AI result (the 2000px copy is deleted once read); "full": keep everything
