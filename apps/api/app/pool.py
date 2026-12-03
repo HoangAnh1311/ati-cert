@@ -22,6 +22,7 @@ from collections import defaultdict
 from typing import Optional
 
 from . import db, sequence, verify, vision
+from .sequence import folder_of, order
 
 POOL = "_pool"  # group_id an upload form sends for the certificate-level zone (stored as '')
 SKIP = "-"  # the user said: no group
@@ -44,7 +45,6 @@ STOP = {"kèm", "chính", "nhiều", "lần", "người", "lớn", "trẻ", "em"
         "đầu", "chạy", "thử", "số", "lượng", "năm", "ký", "mã", "hiệu", "nhãn", "xuất", "xứ", "co", "ltd", "inc", "gmbh", "corp",
         "corporation", "company", "limited", "made", "in", "tnhh", "công", "ty", "cty", "cổ", "phần", "thương", "mại", "bán", "trước",
         "sau", "trong", "ngoài", "được", "không", "là", "hoặc", "tên", "viết", "tắt", "loại", "khác"}
-UNIT_DIR = re.compile(r"(?i)^\s*(máy|may|unit|thiết bị|thiet bi|tb|bộ|bo)\s*0*\d+\s*$")
 LEAD_NUM = re.compile(r"^\s*(?:stt|mục|muc|tb|thiết bị|thiet bi|no\.?|số|so)?\s*[#.]?\s*0*(\d{1,3})(?:[.\s_)\-–]|$)", re.I)
 
 
@@ -185,12 +185,6 @@ class Seen:
         self.folder = folder_of(path)
 
 
-def folder_of(path: str) -> str:
-    parts = [p for p in re.split(r"[\\/]+", path or "") if p][:-1]
-    dirs = [p for p in parts if not UNIT_DIR.match(p)]
-    return "/".join(dirs)
-
-
 def _hits(seen: Seen, v: Vocab, learned: dict) -> list[tuple[int, str]]:
     """(level, why) for every piece of `v`'s vocabulary the photo shows."""
     out = []
@@ -242,23 +236,6 @@ def _folder_group(folder: str, vocabs: list[Vocab]) -> tuple[Optional[str], str]
         if hits:
             return None, name
     return None, ""
-
-
-# ---------- order ----------
-
-def _nat(name: str) -> list:
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name or "")]
-
-
-def order(images: list[dict]) -> list[dict]:
-    """Capture order: EXIF time when every photo has one, else the camera's file counter, else the order the files were
-    picked in (pool_seq: drop time + position in the naturally sorted folder listing), else upload order."""
-    if images and all(i.get("taken_src") == "exif" and i.get("taken_at") for i in images):
-        return sorted(images, key=lambda i: (i["taken_at"], _nat(i.get("filename"))))
-    if images and all(sequence.CAMERA_NAME.match(i.get("filename") or "") for i in images) and \
-            len({folder_of(i.get("pool_path") or "") for i in images}) == 1:
-        return sorted(images, key=lambda i: _nat(i.get("filename")))
-    return sorted(images, key=lambda i: (i.get("pool_seq") or 0, i.get("created_at") or 0))
 
 
 # ---------- assignment ----------
@@ -551,7 +528,7 @@ def effective(row, ai: Optional[dict]) -> tuple[str, Optional[dict], Optional[di
             elif ai.get("for_group") and ai["for_group"] != group and value not in ("", "none", "other"):
                 ai[field] = empty
     pool = {"src": info.get("src", ""), "via": info.get("via", ""), "low": bool(info.get("low")), "sugg": info.get("sugg") or [],
-            "user": info.get("user"), "skip": pool_group == SKIP, "path": row["pool_path"] or ""}
+            "user": info.get("user"), "skip": pool_group == SKIP, "path": row["pool_path"] or "", "seq": row["pool_seq"]}
     return group, ai, pool
 
 

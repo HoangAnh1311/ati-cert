@@ -182,5 +182,37 @@ check("segment code wins", got(run(seqs), seqs[2]["id"]), "a1")
 seqs = [label(kind="a2", lot="1"), label(kind="other", lot="4410"), label(kind="a2", lot="1")]
 check("no run sandwich", tray(run(seqs), seqs[1]["id"]), "tray")
 
+# 21. A REF-only label between two model labels identifies its own row, even on an accessory without co_tem.
+DEVICE = {"model": "5C6M10", "ref": "MA-1024", "phu_kien": [
+    {"key": "a1", "ten": "Alpha", "ref": "DR-92751"},
+    {"key": "a2", "ten": "Beta", "model": "ZY-61573", "co_tem": True}]}
+check("request references", [r.get("ref") for r in vision.labeled_rows(DEVICE)], ["MA-1024", "DR-92751", ""])
+for pick in ("a1", "other"):
+    seqs = [label(model="5C6M10"), label(kind=pick, ref="dr 92751", sn="SN-1011"), label(model="ZY-61573")]
+    seqs[1]["ai"]["text"] = "REF DR-92751 SN SN-1011"
+    r = sequence.resolve(seqs, DEVICE)
+    check(f"REF between models ({pick})", [got(r, i["id"]) for i in seqs], ["main", "a1", "a2"])
+    check("REF is printed evidence", got(r, seqs[1]["id"], "src"), "tem")
+seqs = [label(model="MA1024"), label(model="DR-92751"), label(ref="ZY61573")]
+r = sequence.resolve(seqs, DEVICE)
+check("model and REF may swap fields", [got(r, i["id"]) for i in seqs], ["main", "a1", "a2"])
+x = label(ref="DR92751")
+check("exact beats model prefix", got(sequence.resolve([x], dict(DEVICE, model="DR92751XL")), x["id"]), "a1")
+
+# 22. A shared reference alone cannot select a row, even with a previous label, pointer or AI pick.
+shared = dict(DEVICE, phu_kien=[DEVICE["phu_kien"][0], dict(DEVICE["phu_kien"][1], ref="DR92751")])
+for prev in (label(model="5C6M10"), paper("main"), label(model="ZY61573", ref="DR92751")):
+    x = label(kind="a1", ref="DR-92751")
+    r = sequence.resolve([prev, x], shared)
+    check("shared REF needs confirmation", tray(r, x["id"]), "tray")
+    check("only matching rows suggested", [s["kind"] for s in got(r, x["id"], "sugg")], ["a1", "a2"])
+    check("no ambiguous facts", any(f["image"] == x["id"] for fs in r["facts"].values() for f in fs), False)
+x = label(model="ZY61573", ref="DR-92751")
+check("unique model resolves shared REF", got(sequence.resolve([x], shared), x["id"]), "a2")
+seqs = [label(model="5C6M10", ref="DR92751", sn="SN3250"), label(model="ZY61573", ref="DR92751", sn="SN8530"),
+        label(ref="DR92751", sn="SN7637"), label(ref="DR92751", sn="SN8530")]
+r = sequence.resolve(seqs, dict(shared, ref="DR92751"))
+check("shared main REF is not a unit ID", [got(r, i["id"]) for i in seqs], ["main", "a2", "other", "a2"])
+
 print("\n".join(fails) or "all sequence checks pass", f"({len(fails)} fail)")
 sys.exit(1 if fails else 0)

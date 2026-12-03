@@ -24,6 +24,7 @@ from . import vision
 
 LABEL_PHOTOS = {"tem", "khong_sn", "khong_model"}
 CAMERA_NAME = re.compile(r"(?i)^(img|dsc|dscn|dscf|pxl|p|mvimg|photo|image)?[_-]?\d{3,}")
+UNIT_DIR = re.compile(r"(?i)^\s*(máy|may|unit|thiết bị|thiet bi|tb|bộ|bo)\s*0*\d+\s*$")
 CODE_FIELDS = ("ref", "model", "lot", "sn", "dropped_sn")
 YEAR = re.compile(r"(19|20)\d\d")
 USER, PRINTED, WORDS, AI = 4, 3, 2, 1
@@ -47,14 +48,28 @@ def _nat(name: str) -> list:
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name or "")]
 
 
-def order(images: list[dict]) -> list[dict]:
-    """Capture order: EXIF capture time when every photo has one, else the camera's file counter (IMG_6517 < IMG_6518),
-    else upload order."""
+def folder_of(path: str) -> str:
+    parts = [p for p in re.split(r"[\\/]+", path or "") if p][:-1]
+    return "/".join(p for p in parts if not UNIT_DIR.match(p))
+
+
+def _folder(image: dict) -> str:
+    return image.get("folder") or folder_of(image.get("pool_path") or (image.get("pool") or {}).get("path"))
+
+
+def ordered_with_source(images: list[dict]) -> tuple[str, list[dict]]:
+    """Both pool and row passes use complete EXIF, then camera counters within one folder, then drop or upload order."""
     if images and all(i.get("taken_src") == "exif" and i.get("taken_at") for i in images):
-        return sorted(images, key=lambda i: (i["taken_at"], _nat(i.get("filename"))))
-    if images and all(CAMERA_NAME.match(i.get("filename") or "") or re.match(r"\d{8,}", i.get("filename") or "") for i in images):
-        return sorted(images, key=lambda i: _nat(i.get("filename")))
-    return sorted(images, key=lambda i: i.get("created_at") or 0)
+        return "exif", sorted(images, key=lambda i: (i["taken_at"], _nat(i.get("filename"))))
+    if images and all(CAMERA_NAME.match(i.get("filename") or "") for i in images) and len({_folder(i) for i in images}) == 1:
+        return "filename", sorted(images, key=lambda i: _nat(i.get("filename")))
+    if images and all(i.get("pool_seq") is not None or (i.get("pool") or {}).get("seq") is not None for i in images):
+        return "drop", sorted(images, key=lambda i: (i.get("pool_seq") or (i.get("pool") or {}).get("seq") or 0, i.get("created_at") or 0))
+    return "upload", sorted(images, key=lambda i: i.get("created_at") or 0)
+
+
+def order(images: list[dict]) -> list[dict]:
+    return ordered_with_source(images)[1]
 
 
 def taken(image: dict) -> Optional[float]:
@@ -133,21 +148,18 @@ def _same(a: str, b: str) -> bool:
     return a == b or min(len(a), len(b)) >= 5 and (a in b or b in a)
 
 
-def _model_row(ai: dict, rows: list[dict]) -> str:
-    """The one row whose model is printed on the label."""
-    model, ref, printed = _code(ai.get("model")), _code(ai.get("ref")), _code(ai.get("text"))
-    by_model = {r["key"] for r in rows if len(_code(r.get("model"))) >= 4
-                and any(c and (_code(r["model"]) in c or (len(c) >= 4 and c in _code(r["model"]))) for c in (model, ref))
-                and (not printed or any(c in printed for c in {_code(r["model"]), model, ref} if len(c) >= 4))}
-    return by_model.pop() if len(by_model) == 1 else ""
+def _identifier_rows(ai: dict, identifiers: dict) -> dict:
+    """Exact request identifiers, allowing model and REF to swap fields. A second code can narrow a shared one."""
+    model, printed = _code(ai.get("model")), _code(ai.get("text"))
+    # A model can be copied from the prompt. Require its own transcript support when text is available.
+    models = identifiers.get(model, {}) if not printed or model in printed else {}
+    refs = identifiers.get(_code(ai.get("ref")), {})
+    both = {k: why for k, why in models.items() if k in refs}
+    return both or {**models, **refs}
 
 
 def _named(ai: dict, rows: list[dict], guess: bool = False) -> str:
-    """The one row the label itself names (row model printed on it, or the row's name in its product). guess: the row
-    `product` names whether or not those words are printed."""
-    by_model = _model_row(ai, rows)
-    if by_model:
-        return by_model
+    """The one row the product names. guess: accept the name whether or not those words are printed."""
     product = _words(ai.get("product")) | _words(ai.get("model"))
     if not product:
         return ""
@@ -247,6 +259,7 @@ class Step:
         self.codes, self.words = set(), set()  # what it prints, to compare with a target's labels
         self.serial = False  # prints a serial: one unit, not filled in by shooting order alone
         self.ref = ""  # the product's REF: the same for every unit of one row
+        self.matches = {}  # request rows matching the label's model / REF, with reasons
         self.fit = None  # fit(target, codes, words) -> "match" / "conflict" / "": the label against a target's labels
         self.ai = ""  # the AI's pick, kept for suggestions even when stronger evidence decides
 
@@ -421,6 +434,8 @@ class _Segment:
         for i, s in enumerate(self.steps):
             if s.level >= USER:
                 self.out[s.id] = placement(s.own, 1.0, "user", "bạn đã chọn", seg=self.n)
+            elif len(s.matches) > 1:
+                self.put(s, "", 0.4, "", "model / REF khớp nhiều mục – cần xác nhận", s.matches.items())
             elif id(s) in lone_ids:
                 self._lone_put(s, i)
             elif id(s) in part_of:
@@ -730,7 +745,7 @@ def _row_steps(done: list[dict], rows: list[dict]) -> list[Step]:
     steps, labels = [], []
     for im in done:
         ai = im["ai"]
-        s = Step(im["id"], taken(im), im.get("folder") or "")
+        s = Step(im["id"], taken(im), _folder(im))
         paper, (sheet, row) = is_paper(ai), sheet_row(ai, rows)
         if paper or sheet:
             # a marker is the sheet with the pen on a row: a sheet photo no row can be read off belongs to the current item
@@ -746,23 +761,41 @@ def _row_steps(done: list[dict], rows: list[dict]) -> list[Step]:
     noise = common_codes(steps)
     # a model printed on the labels of many items (the machine's, on each accessory) names none of them
     rows = [{**r, "model": ""} if _code(r.get("model")) in noise else r for r in rows]
-    models = {r["key"]: r.get("model") or "" for r in rows}
-    named = {s.id: _named(im["ai"], rows) for im, s in labels}
-    anchors = [(im["ai"], named[s.id]) for im, s in labels if named[s.id] and im["ai"].get("text")]
+    identifiers = defaultdict(dict)
+    for r in rows:
+        for field in ("model", "ref"):
+            for value in re.split(r"[;,\n]+|\s+/\s+", r.get(field) or ""):
+                c = _code(value)
+                if len(c) >= 4:
+                    identifiers[c][r["key"]] = f"{'REF' if field == 'ref' else 'model'} {value.strip()}"
+    for im, s in labels:
+        ai = im["ai"]
+        s.matches = _identifier_rows(ai, identifiers)
+        if len(s.matches) > 1 and ai.get("text"):
+            named = _named(ai, rows)
+            if named in s.matches:
+                s.matches = {named: s.matches[named]}
+        if len(s.matches) == 1:
+            s.own, s.why = next(iter(s.matches.items()))
+            s.level = PRINTED
+        elif not s.matches:
+            s.own = _named(ai, rows)
+    anchors = [(im["ai"], s.own) for im, s in labels if s.own and im["ai"].get("text")]
     codes, common = _Codes(anchors, rows, noise), _common_words(anchors) | noise
     for im, s in labels:
         ai = im["ai"]
         s.codes, s.words = _tokens(ai) - common, _label_words(ai) - common
         s.serial, s.fit = bool(ai.get("sn")), _label_fit(ai, rows, s.codes, s.words)
-        own = named[s.id]
+        if s.matches:
+            continue
+        own = s.own
         row, code = codes.lookup(ai)
         if not own or codes.refines(own, row):
             own = row
         s.ai = _ai_kind(ai, keys) or ("" if own or ai.get("text") else _named(ai, rows, guess=True))
         if own:
-            model = models[own] if _model_row(ai, rows) == own else ""
-            s.own, s.level = own, PRINTED if model or code else WORDS
-            s.why = f"model {model}" if model else f"mã {code}" if code else f"tên “{names[own][:40]}”"
+            s.own, s.level = own, PRINTED if code else WORDS
+            s.why = f"mã {code}" if code else f"tên “{names[own][:40]}”"
         elif s.ai:
             s.own, s.level, s.why = s.ai, AI, f"AI chọn {names[s.ai][:40]}"
     return steps
@@ -779,12 +812,12 @@ def _twins(rows: list[dict]) -> dict:
     return out
 
 
-def _same_unit(done: list[dict], placed: dict, names: dict) -> None:
+def _same_unit(done: list[dict], steps: list[Step], placed: dict, names: dict) -> None:
     """A serial number is one physical unit: a later shot of it belongs to the row it was first placed on. A serialised
     label with the main machine's own REF is the main machine shot again (misread serials included); so is one whose
     model is that REF and whose serial is one character off a main serial."""
     by_sn, main_refs = {}, set()
-    for im in done:
+    for im, step in zip(done, steps):
         ai, p = im["ai"], placed.get(im["id"])
         sn = _code(ai.get("sn"))
         if not p or len(sn) < 4 or ai.get("photo") != "tem":
@@ -792,7 +825,10 @@ def _same_unit(done: list[dict], placed: dict, names: dict) -> None:
         ref = _code(ai.get("ref"))
         again = ref in main_refs or (_code(ai.get("model")) in main_refs and any(
             t == "main" and len(k) == len(sn) and sum(a != b for a, b in zip(k, sn)) == 1 for k, t in by_sn.items()))
-        home = by_sn.get(sn) or ("main" if "main" in names and again else "")
+        # A shared REF cannot establish a unit. Only an exact previous serial on a matching row can break a tie.
+        home = by_sn.get(sn) or ("main" if "main" in names and again and not step.matches else "")
+        if step.matches and home not in step.matches:
+            home = ""
         if home and p["target"] != home and p["src"] != "user" and p["conf"] < 0.9:
             why = f"Kiểm tra: cùng serial / REF với tem đã chụp của mục {names.get(home, home)[:60]} – xếp về đó"
             p.update(target=home, conf=0.7, src="seq", why=why, flag=True, sugg=())
@@ -810,8 +846,9 @@ def resolve(images: list[dict], item: dict) -> dict:
     rows = vision.labeled_rows(item)
     names = {r["key"]: r["ten"] for r in rows}
     done = [i for i in order(images) if i.get("status") == "done" and i.get("ai")]
-    placed = segment(_row_steps(done, rows), lambda k: f"mục {names.get(k, k)[:60]}", [r["key"] for r in rows], _twins(rows))
-    _same_unit(done, placed, names)
+    steps = _row_steps(done, rows)
+    placed = segment(steps, lambda k: f"mục {names.get(k, k)[:60]}", [r["key"] for r in rows], _twins(rows))
+    _same_unit(done, steps, placed, names)
     out = {}
     for im in done:
         p = placed.get(im["id"]) or placement()
