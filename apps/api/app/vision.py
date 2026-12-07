@@ -127,7 +127,8 @@ Quy tắc:
   FINLAND -> Phần Lan, AUSTRALIA -> Úc, NETHERLANDS -> Hà Lan, SWEDEN -> Thụy Điển; nước khác giữ tên tiếng Anh, ví dụ Mexico, Ireland, Malaysia).
 - Không bịa thông tin. Trường nào không thấy trên tem thì để chuỗi rỗng.
 - confidence: 0..1, mức chắc chắn về loại và số series.
-- text: chép lại các dòng chữ chính trên tem."""
+- text: chép nguyên văn các dòng in trên tem, ưu tiên các dòng có ký hiệu SN, REF, LOT, Model và mã GS1.
+  Giữ cả ký hiệu và giá trị cạnh nhau, mỗi dòng một mã. Không tự thêm ký hiệu hoặc chép từ danh sách thiết bị."""
 
 BOX_PROMPT = """
 - label_box: khung bao cả tem [x1, y1, x2, y2] theo thang 0–1000 của ảnh (góc trên trái là 0, 0). sn_box: khung bao dòng chữ in giá trị sn
@@ -166,6 +167,7 @@ def _schema(kinds: list[str]) -> dict:
         "type": "object",
         "properties": {
             "photo": {"type": "string", "enum": PHOTO_TYPES},
+            "text": {"type": "string"},
             "kind": {"type": "string", "enum": kinds},
             "model": {"type": "string"},
             "sn": {"type": "string"},
@@ -179,7 +181,6 @@ def _schema(kinds: list[str]) -> dict:
             "maker": {"type": "string"},
             "country": {"type": "string"},
             "confidence": {"type": "number"},
-            "text": {"type": "string"},
             **({"label_box": BOX, "sn_box": BOX} if config.VISION_BOXES else {}),
         },
         "required": ["photo", "kind", "product", "model", "sn", "sn_list", "sn_marker", "ref", "lot", "mfg_date", "year", "maker", "country", "confidence", "text"]
@@ -189,13 +190,15 @@ def _schema(kinds: list[str]) -> dict:
 
 def labeled_rows(item: dict) -> list[dict]:
     if not item:
-        return [{"key": "main", "ten": "Tem của máy chính (thiết bị lớn nhất, có tên máy và model)", "model": "", "nhan_dien": ""}]
-    rows = [{"key": "main", "ten": f"Máy chính {item.get('ten_hang', '')}", "model": item.get("model", ""), "nhan_dien": item.get("nhan_dien", "")}]
+        return [{"key": "main", "ten": "Tem của máy chính (thiết bị lớn nhất, có tên máy và model)", "model": "", "ref": "", "nhan_dien": ""}]
+    rows = [{"key": "main", "ten": f"Máy chính {item.get('ten_hang', '')}", "model": item.get("model", ""),
+             "ref": item.get("ref", ""), "nhan_dien": item.get("nhan_dien", "")}]
     for i, acc in enumerate(item.get("phu_kien", []), start=1):
         name = acc.get("ten", "").lstrip("-+ ").strip()
         if MAIN_BODY.match(name):
             continue
-        rows.append({"key": acc.get("key") or f"a{i}", "ten": name, "model": acc.get("model", "") if acc.get("co_tem") else "", "nhan_dien": acc.get("nhan_dien", "")})
+        rows.append({"key": acc.get("key") or f"a{i}", "ten": name, "model": acc.get("model", "") if acc.get("co_tem") else "",
+                     "ref": acc.get("ref", ""), "nhan_dien": acc.get("nhan_dien", "")})
     return rows
 
 
@@ -478,7 +481,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
         result = _parse(await _complete(client, payload))
         if result is None:
             payload["frequency_penalty"] = 0.5
-            payload["messages"][0]["content"][1]["text"] += "\n- text: tối đa 5 dòng ngắn, không lặp lại."
+            payload["messages"][0]["content"][1]["text"] += "\n- text: tối đa 5 dòng ngắn, ưu tiên ký hiệu và mã, không lặp lại."
             result = _parse(await _complete(client, payload))
         if result is None:
             raise ValueError("AI trả kết quả không hợp lệ")

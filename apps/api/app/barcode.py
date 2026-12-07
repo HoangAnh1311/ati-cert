@@ -12,12 +12,11 @@ import datetime
 import io
 import re
 import sys
-from pathlib import Path
 from typing import Iterable, Optional
 
-from . import verify
+from . import config, verify
 
-_DEPS = Path(__file__).resolve().parent.parent / ".pydeps"
+_DEPS = config.BASE_DIR / ".pydeps"
 if _DEPS.is_dir() and str(_DEPS) not in sys.path:
     sys.path.append(str(_DEPS))
 

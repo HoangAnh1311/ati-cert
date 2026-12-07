@@ -1,10 +1,10 @@
 """Check the vision model's answer against itself and the request before it counts as a label.
 
 The model is the only reader. The checks use its own transcript ("text") and fields:
-  * the serial must sit after a serial-number marker in the transcript (SN, S/N, Serial, SER, (21), N°, a bare "No."),
-    never after LOT / REF / P/N / PO / package markers; a serial the transcript omits needs the model's sn_marker;
+  * REF, LOT and SN need independent evidence: a marked value, a table column or the corresponding GS1 field;
+  * a single missing serial line on a model-only label can be kept for review at low confidence;
   * filler serials (1234567890, 000000) and shipping / logistics labels are rejected;
-  * a model / REF the transcript never shows (and the request does not list) was inferred, not read;
+  * the request can corroborate a model or REF, never a lot or serial;
   * a label needs a serial number plus a model (or a product code / REF when no model is printed).
 The RapidOCR helpers below are kept for the benchmarks in bench/; production grounding does not call them.
 """
@@ -23,14 +23,14 @@ _engine = None
 _gate = asyncio.Semaphore(4)
 
 SN_MARKER = re.compile(
-    r"(?i)(?:\bS\s*/\s*N[O0]?\b|\bSN\b|\bS\.N\.?|\bSERIAL|\bSER\b|\bSERIE\b|\bSÉRIE\b|\bSERIEN|\bSERIENNUMMER\b|\bNUMERO DE SERIE\b|"
-    r"\bSERIAL\s*#|\bSERVICE\s*TAG\b|\bST\s*[:：#]|\(21\)|N°|Nº|№|\bN[UÚ]MERO DE S[EÉ]RIE\b|\bSNO\b|\bS\.\s*NO\b|"
-    r"製造番号|製造號碼|製造NO|序列号|序列號|出厂编号|出廠編號|机号|機番|シリアル|제조번호|일련번호|시리얼)"
+    r"(?:\bS\s*/\s*N[O0]?\b|\bSN\b|\bS\.N\b\.?|\bSERIAL(?:NUMBER|NO)?\b|\bSER\b|\bS[EÉ]RIE\b|\bSERIEN(?:NUMMER)?\b|"
+    r"\bSERVICE\s*TAG\b|\bST\s*[:：#]|\(21\)|N[°º](?:\s+DE\s+S[EÉ]RIE)?|№|\bN[UÚ]MERO DE S[EÉ]RIE\b|\bSNO\b|\bS\.\s*NO\b|"
+    r"製造番号|製造號碼|製造NO|序列号|序列號|出厂编号|出廠編號|机号|機番|シリアル|제조번호|일련번호|시리얼)", re.I
 )
 BARE_NO = re.compile(r"(?i)^\s*(?:NO|N0)\s*[.:#]?\s*$")
 NOT_SN_MARKER = re.compile(
-    r"(?i)(\bLOT\b|\bBATCH\b|\bREF\b|\bCAT\b|\bP\s*/\s*N\b|\bP\s*/\s*T\b|\bPART\b|\bPO\b|\bP\.O\.|\bORDER\b|\bMODEL\b|\bTYPE\b|\bBOARD\b|"
-    r"\bPKG\b|\bCONT\b|\bPRO\b|\bAWB\b|\bHAWB\b|\bMAWB\b|\bINVOICE\b|\bTRACKING\b|\bUDI\b|\(01\)|\(10\)|\(11\)|\(17\)|\bQTY\b|\bGTIN\b|\bCASE\b|\bEX\s*[:：]|\bEXPRESS\b)"
+    r"(?:\bLOT\b|\bBATCH\b|\bREF\b|\bCAT\b|\bP\s*/\s*N\b|\bP\s*/\s*T\b|\bPART\b|\bPO\b|\bP\.O\.|\bORDER\b|\bMODEL\b|\bTYPE\b|\bBOARD\b|"
+    r"\bPKG\b|\bCONT\b|\bPRO\b|\bAWB\b|\bHAWB\b|\bMAWB\b|\bINVOICE\b|\bTRACKING\b|\bUDI\b|\(01\)|\(10\)|\(11\)|\(17\)|\bQTY\b|\bGTIN\b|\bCASE\b|\bEX\s*[:：]|\bEXPRESS\b)", re.I
 )
 SHIPPING_WORDS = re.compile(
     r"(?i)\b(HAWB|MAWB|AWB|CONSIGNEE|SHIPPER|SHIP TO|SHIP FROM|DESTINATION|DEST|PALLET|PKG|CONT|BULTOS|CAJAS|CARGA|"
@@ -343,16 +343,91 @@ def gs1(text: str) -> dict:
     return {ai: value for ai, value in GS1.findall(text or "")}
 
 
+GS1_CODES = {"21": "sn", "10": "lot", "240": "ref", "241": "ref"}
+# Match the heading itself, not an arbitrary 30-character window before a candidate.
+# Keep other headings as boundaries so "LOT No.", "Model N°" etc. never lend their number to SN.
+CODE_MARKER = re.compile(
+    r"\((?P<ai>\d{2,4})\)\s*(?P<element>[0-9A-Za-z][^()\s|]*)?|(?<![\w./-])(?:"
+    r"(?P<ref>R[EÉ]F(?:[EÉ]RENCE)?\b|CAT(?:ALOG(?:UE)?)?\b|(?:ART(?:ICLE)?|PRODUCT)\.?\s*NO\b|D?P\s*/\s*N\b|PART\b)|"
+    r"(?P<lot>LOT\b|BATCH\b|SỐ\s+LÔ\b)|"
+    rf"(?P<sn>{SN_MARKER.pattern}|^\s*N[O0]\b)|"
+    rf"(?P<other>{NOT_SN_MARKER.pattern}|\b(?:MFG|MFD|DATE|EXP|REV|UNIT)\b))"
+    r"(?:[\s.-]*(?:N[O0]\b|NR\b|NUMBER\b|N[°º]|番号|번호))?[\s.:：#\])=-]*",
+    re.I,
+)
+CODE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_-]*")
+
+
+def _evidence(lines: list[str], siblings: Iterable[str] = ()) -> dict[str, set[str]]:
+    """Whole codes directly under their own headings. Never infer a column from a row already containing data."""
+    found = {"sn": set(), "ref": set(), "lot": set()}
+    listed = {_norm(s) for s in siblings}
+    header = []
+    continuation = 0
+    for line in lines:
+        line = line.strip()
+        markers = list(CODE_MARKER.finditer(_marker_letters(line)))
+        if markers:
+            header, continuation = [], 0
+            # Consume each GS1 value with its AI: "(10)SN-ABC" is a lot, not an SN marker.
+            fields = [GS1_CODES.get(m["ai"]) if m["ai"] else m.lastgroup for m in markers]
+            ends = [m.start() for m in markers[1:]] + [len(line)]
+            values = [line[m.start("element"):m.end()] if m["element"] else line[m.end():end].strip()
+                      for m, end in zip(markers, ends)]
+            if not any(values) and not line[:markers[0].start()].strip(" [("):
+                header = fields
+                continue
+        elif header:
+            fields = header
+            values = line.split() if len(header) > 1 else [line]
+            if len(header) == 1 or len(header) != len(values):
+                header = []
+            if len(fields) != len(values):
+                continue
+        elif continuation and CODE_TOKEN.fullmatch(line) and len(_norm(line)) == continuation and _norm(line) in listed:
+            found["sn"].add(_norm(line))
+            continue
+        else:
+            continuation = 0
+            continue
+
+        for field, value in zip(fields, values):
+            continuation = 0
+            first = CODE_TOKEN.match(value)
+            if field not in found or not first:
+                continue
+            code = _norm(first.group())
+            found[field].add(code)
+            if field != "sn":
+                continue
+            # Short groups of a spaced serial ("SE 0407", "3601 2400 8755") are one code.
+            joined = ""
+            for part in value.split()[:4]:
+                if len(_norm(part)) > 4 or not CODE_TOKEN.fullmatch(part):
+                    break
+                joined += _norm(part)
+                found[field].add(joined)
+            # Only a contiguous printed run can extend a serial heading to list siblings.
+            if len(listed) > 1 and code in listed and len(code) >= 6:
+                for part in re.split(r"[\s,;]+", value):
+                    if len(_norm(part)) != len(code) or _norm(part) not in listed:
+                        break
+                    found["sn"].add(_norm(part))
+                else:
+                    if not header:
+                        continuation = len(code)
+    return found
+
+
+def _supported(value: str, printed: set[str]) -> bool:
+    code = _norm(value)
+    return bool(code) and (code in printed or (len(code) >= 4 and any(
+        code.translate(LOOKALIKE) == v.translate(LOOKALIKE) for v in printed)))
+
+
 def _marked_anywhere(sn: str, text: str) -> bool:
-    """The value is printed after a serial marker somewhere ("SN SE0407", "SN SE 0407", or with a look-alike slip "SN SE04O7"),
-    even if a GS1 line repeats it as (10) LOT. Only whole codes count, never a code inside a longer one."""
-    lines = [line for line in re.split(r"[\n|]", text or "") if line.strip()]
-    target = _norm(sn)
-    for i, line in enumerate(lines):
-        for fold in (False, True) if len(target) >= 4 else (False,):
-            if any(_transcript_marker(lines, (i, pos)) for pos in _span_hits(target, line, fold)):
-                return True
-    return False
+    """A separate SN marking counts even when GS1 repeats this code as (10)."""
+    return not (placeholder(sn) or _date_like(sn)) and _supported(sn, _evidence(re.split(r"[\n|]", text or ""))["sn"])
 
 
 def gs1_fix(result: dict, text: str) -> dict:
@@ -367,7 +442,7 @@ def gs1_fix(result: dict, text: str) -> dict:
     glued = {_norm(k + v) for k, v in fields.items() if k != "21"}
     sn = _norm(out.get("sn"))
     is_other = sn in other or any(sn == g or (len(sn) >= 12 and _lev_at_most(sn, g, 1)) for g in glued)
-    if out.get("sn") and not _marked_anywhere(out["sn"], text) and (is_other or (marker and marker.group(1) != "21")):
+    if out.get("sn") and not out.get("sn_list") and (is_other or (marker and marker.group(1) != "21")) and not _marked_anywhere(out["sn"], text):
         out["sn"] = fields.get("21", "")
         out["sn_marker"] = "(21)" if out["sn"] else ""
         out["sn_list"] = []
@@ -391,6 +466,8 @@ def split_sns(text: str) -> list[str]:
 def _split_by_ocr(sn: str, lines: list[str]) -> list[str]:
     """The model glued a printed list of serials into one value."""
     target = _norm(sn)
+    if len(target) < 12:  # split_sns needs at least two six-character codes
+        return []
     for line in lines:
         tokens = [t for t in re.split(r"[\s,;]+", re.sub(r"^.*?[:：]", "", line)) if _norm(t)]
         for a in range(len(tokens)):
@@ -423,74 +500,37 @@ def placeholder(sn: str) -> bool:
     return len(s) >= 6 and steps in ({1}, {9})
 
 
-def _transcript_marker(lines: list[str], hit: tuple[int, int]) -> Optional[bool]:
-    """Marker the model wrote before the serial in its own transcript: same line, else a marker-only line above."""
-    i, pos = hit
-    before = _prefix_before(lines[i], pos)
-    verdict = True if BARE_NO.match(before) else _marker_verdict(before[-30:])
-    if verdict is not None or i == 0:
-        return verdict
-    values = re.findall(r"\S+", lines[i])
-    column = len(re.findall(r"\S+", before))
-    for j in range(i - 1, max(-1, i - 6), -1):
-        header = _header_columns(lines[j])
-        if any(h is not None for h in header):
-            if len(header) == len(values) and len(values) > 1 and column < len(values):
-                return header[column]
-            break
-        if len(re.findall(r"\S+", lines[j])) != len(values):
-            break
-    if not before.strip():
-        prev = lines[i - 1]
-        return True if BARE_NO.match(prev) else _marker_verdict(prev[-40:])
-    return None
+def _date_like(value: str) -> bool:
+    """Years and calendar dates, not a blanket ban on six-digit serials."""
+    return bool(re.fullmatch(
+        r"(?:19|20)\d{2}(?:[-./ ]?(?:0[1-9]|1[0-2])(?:[-./ ]?(?:0[1-9]|[12]\d|3[01]))?)?"
+        r"|(?:(?:0[1-9]|[12]\d|3[01])[-./ ]?)?(?:0[1-9]|1[0-2])[-./ ]?(?:19|20)\d{2}"
+        r"|\d{1,4}[-./]\d{1,2}[-./]\d{1,4}", value.strip()))
 
 
-def _header_columns(line: str) -> list[Optional[bool]]:
-    """A table header split into columns: True serial marker, False other code's marker, None plain heading ("Unit")."""
-    text = _marker_letters(line)
-    spans = sorted([(m.start(), m.end(), True) for m in SN_MARKER.finditer(text)] +
-                   [(m.start(), m.end(), False) for m in NOT_SN_MARKER.finditer(text)])
-    out, last = [], 0
-    for start, end, good in spans:
-        if start < last:
-            continue
-        out += [None] * len(re.findall(r"\S+", text[last:start]))
-        out.append(good)
-        tail = re.match(r"\s*(?:No\.?|N°|Number|#|[:：])", text[end:])
-        last = end + (tail.end() if tail else 0)
-    return out + [None] * len(re.findall(r"\S+", text[last:]))
-
-
-def _check_sn(sn: str, lines: list[str], marker: Optional[bool]) -> tuple[str, str, str, Optional[float], Optional[bool]]:
-    """(value, note, dropped value, confidence cap, verdict): verdict True kept, False rejected, None no serial marker
-    (rejected alone, kept as a sibling of a marked serial). Evidence is the model's own transcript and sn_marker."""
-    no_marker = f"Bỏ SN {sn}: không có ký hiệu số series (SN, S/N, Serial, (21)…) đứng trước"
+def _check_sn(sn: str, lines: list[str], marker: Optional[bool], printed: Optional[set[str]] = None
+              ) -> tuple[str, str, str, Optional[float], Optional[bool]]:
+    """(value, note, dropped value, confidence cap, verdict). A reported marker cannot override contrary text."""
+    if printed is None:
+        printed = _evidence(lines)["sn"]
+    no_marker = f"Bỏ SN {sn}: thiếu ký hiệu số series ngay trước mã này trên tem"
     if placeholder(sn):
         return "", f"Bỏ SN {sn}: dãy số mẫu, không phải số series thật", "", None, False
-    if _marked_anywhere(sn, "\n".join(lines)):
+    if _date_like(sn):
+        return "", f"Bỏ SN {sn}: giống ngày tháng", "", None, False
+    if _supported(sn, printed):
         return sn, "", "", None, True
-    hit = _find(sn, lines)
-    if hit:
-        verdict = _transcript_marker(lines, hit)
-        if verdict:
-            return sn, "", "", None, True
-        if verdict is False:
-            return "", no_marker, sn, None, False
-        return sn, no_marker, sn, None, None
-    inside = _find_inside(sn, lines)
-    if inside:
-        return sn, no_marker, sn, None, False if _transcript_marker(lines, inside) is False else None
     part = _printed_prefix(sn, lines)
-    if part and _transcript_marker(lines, part[:2]):
+    if part and _norm(part[2]) in printed and not placeholder(part[2]) and not _date_like(part[2]):
         return part[2], f"SN AI đọc thừa “{_norm(sn)[len(_norm(part[2])):]}” (mã in gần đó) – đã lấy đúng theo tem: {part[2]}", "", 0.7, True
-    if marker:
+    if (marker and not printed and re.fullmatch(r"(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9]{10,}", sn)
+            and not _find(sn, lines) and not _find_inside(sn, lines)):
         return sn, "AI đọc SN nhưng không chép dòng SN trong chữ trên tem – kiểm tra ảnh", "", 0.55, True
-    return "", no_marker, sn, None, False
+    return "", no_marker, "", None, None
 
 
 def _drop(result: dict, photo: str, note: str) -> dict:
-    return {**result, "kind": "none", "photo": photo, "sn": "", "sn_list": [], "model": "", "ref": "", "product": "", "year": "",
+    return {**result, "kind": "none", "photo": photo, "sn": "", "sn_marker": "", "sn_list": [], "model": "", "ref": "", "lot": "", "product": "", "year": "",
             "mfg_date": "", "maker": "", "country": "", "confidence": 0.0, "check": note}
 
 
@@ -505,13 +545,60 @@ def known_codes(item: Optional[dict]) -> set:
     return codes
 
 
-async def ground(result: dict, jpeg: bytes = b"", known: Iterable[str] = ()) -> dict:
-    """Check the vision answer against itself and the request; the model is the only reader (a second OCR reader
-    reads small, boxed or curved print far worse than the model, so it can only veto correct values).
-    known: request codes – a model/REF the request lists is kept even when the transcript does not show it."""
+def validate_codes(result: dict, known: Iterable[str] = (), *, allow_missing_line: bool = False) -> dict:
+    """Return a checked copy of a stored OCR dict, without reclassifying the photo or reading an image.
+
+    Only typed decoded barcode fields count, never raw/plain symbols or a reported sn_marker alone.
+    Pass known_codes(item) to allow a request-backed REF. The missing-line exception is for live review only.
+    """
+    out = dict(result)
+    lines = [line for line in re.split(r"[\n|]", result.get("text") or "") if line.strip()]
     sn = result.get("sn") or ""
-    if result.get("photo", "tem") != "tem" or (result.get("kind") == "none" and not sn):
+    sns = [s for s in result.get("sn_list") or [] if s] or split_sns(sn) or _split_by_ocr(sn, lines) or ([sn] if sn else [])
+    evidence = _evidence(lines, sns)
+    barcode = result.get("barcode") or {}
+    for field, printed in evidence.items():
+        decoded = barcode.get(field) or []
+        printed.update(_norm(v) for v in ([decoded] if isinstance(decoded, str) else decoded) if v)
+    known = set(known)
+    notes, kept = [], []
+    for field in ("ref", "lot"):
+        value = result.get(field) or ""
+        if value and not _supported(value, evidence[field]) and not (field == "ref" and _norm(value).translate(LOOKALIKE) in known):
+            out[field] = ""
+            notes.append(f"Bỏ {field.upper()} {value}: thiếu ký hiệu tương ứng trên tem")
+
+    # Legacy review path: one omitted S/N line, no competing label codes or serial candidates.
+    missing = (allow_missing_line and sn and len(sns) == 1 and not any(evidence.values())
+               and not result.get("ref") and not result.get("lot") and not barcode
+               and _norm(sn).translate(LOOKALIKE) not in known
+               and re.fullmatch(r"(?i)S\s*/\s*N[.:]?", (result.get("sn_marker") or "").strip())
+               and re.search(r"(?im)^\s*model\b\s*[:：]\s*\w", result.get("text") or "")
+               and all(not re.search(r"\d", line) or re.match(r"(?i)^\s*model\b", line) for line in lines))
+    for candidate in sns:
+        value, note, _, cap, verdict = _check_sn(candidate, lines, bool(missing), evidence["sn"])
+        if verdict and value not in kept:
+            kept.append(value)
+        if cap is not None:
+            out["confidence"] = min(float(result.get("confidence") or 0), cap)
+        if note:
+            notes.append(note)
+    out.update(sn=kept[0] if kept else "", sn_list=kept if len(kept) > 1 else [])
+    if not kept:
+        out["sn_marker"] = ""
+    if out.get("dropped_sn") and not _supported(out["dropped_sn"], evidence["sn"]):
+        out["dropped_sn"] = ""
+    if notes:
+        out["check"] = "; ".join(filter(None, [result.get("check"), *notes]))
+    return out
+
+
+async def ground(result: dict, jpeg: bytes = b"", known: Iterable[str] = ()) -> dict:
+    """Check a live vision answer against its transcript and request, then classify the label."""
+    if result.get("photo", "tem") != "tem":
         return result
+    if result.get("kind") == "none" and not (result.get("sn") or result.get("sn_list")):
+        return validate_codes(result, known)
     if result.get("kind") == "none":
         result = {**result, "kind": "other"}
     text = result.get("text") or ""
@@ -520,40 +607,29 @@ async def ground(result: dict, jpeg: bytes = b"", known: Iterable[str] = ()) -> 
     known = set(known)
     lines = [line for line in re.split(r"[\n|]", text) if line.strip()]
     result = gs1_fix(result, text)
-    sn = result.get("sn") or ""
-    sns = [s for s in result.get("sn_list") or [] if s] or _split_by_ocr(sn, lines) or ([sn] if sn else [])
-    marker = _marker_verdict(result.get("sn_marker") or "")
-    checks = [_check_sn(s, lines, marker) for s in sns]
-    marked = any(c[4] for c in checks)
-    notes, kept, dropped = [], [], ""
-    for value, note, drop, cap, verdict in checks:
-        if verdict or (verdict is None and marked):
-            kept.append(value)
-            if cap is not None:
-                result = {**result, "confidence": min(float(result.get("confidence") or 0), cap)}
-            if verdict and note:
-                notes.append(note)
-        else:
-            dropped = dropped or drop
-            notes.append(note)
-    inferred = False
-    for field in ("model", "ref"):
-        value = result.get(field) or ""
-        if not _norm(value) or not lines or _norm(value).translate(LOOKALIKE) in known:
-            continue
-        if not _find(value, lines) and _text_support(value, text) < 0.5:
-            notes.append(f"Bỏ {field} {value}: AI không chép mã này trong chữ đọc được trên tem (tự suy ra)")
-            result = {**result, field: ""}
+    # normalize_result suppresses SN when its automatic (10) LOT duplicates it. Restore
+    # that candidate only if the label independently marks the same whole code as SN.
+    lot = result.get("lot")
+    if lot and not (result.get("sn") or result.get("sn_list")) and _norm(lot) == _norm(gs1(text).get("10")) and _marked_anywhere(lot, text):
+        result = {**result, "sn": lot, "lot": ""}
+    had_ref = bool(result.get("ref"))
+    result = validate_codes(result, known, allow_missing_line=True)
+    notes = [result["check"]] if result.get("check") else []
+    inferred = had_ref and not result.get("ref")
+    model = result.get("model") or ""
+    if _norm(model) and lines and _norm(model).translate(LOOKALIKE) not in known:
+        if not _find(model, lines) and _text_support(model, text) < 0.5:
+            notes.append(f"Bỏ model {model}: AI không chép mã này trong chữ đọc được trên tem (tự suy ra)")
+            result["model"] = ""
             inferred = True
     # kind_ai: the AI's row pick, kept for the shooting-order pass (app.sequence) on labels that do not count as a tem
-    if not kept:
+    if not result["sn"]:
         notes.append("Tem không có ký hiệu số series – không tính là tem")
-        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_sn", "sn": "", "sn_list": [], "dropped_sn": dropped,
+        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_sn",
                 "check": "; ".join(notes)}
     if not (result.get("model") or "").strip() and not (result.get("ref") or "").strip() and not inferred:
         notes.append("Tem không có model hay ký mã hiệu – không tính là tem")
         return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_model", "sn": "", "sn_list": [], "check": "; ".join(notes)}
-    out = {**result, "sn": kept[0], "sn_list": kept if len(kept) > 1 else []}
     if notes:
-        out["check"] = "; ".join(notes)
-    return out
+        result["check"] = "; ".join(notes)
+    return result
