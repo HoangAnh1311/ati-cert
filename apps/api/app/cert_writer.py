@@ -11,8 +11,8 @@ Result table, the inspector's layout: STT | [contract item number] | Item name a
 Label values (LabelFields) become lines of their row: Model, REF, LOT, SN (all distinct values joined "; "; several REFs
 each with its own LOT/SN print as REF/LOT/SN groups), then "Year of manufacture" (only when the label has a year) after the
 manufacturing lines (Manufacturer / Country of manufacture / Origin), else after SN. A Model line already in the row takes the label's
-model; a REF on a label without model replaces the row's Model/Product code line. A flagged value is printed highlighted
-(docx) / with class "flagged" (HTML).
+model; a REF on a label without model replaces the row's Model/Product code line unless the row has a separate REF.
+A flagged value is printed highlighted (docx) / with class "flagged" (HTML).
 
 read_final is the inverse on a finished certificate: label lines (REF/LOT/SN/Year of manufacture, tolerant to stray letters such
 as "cSN:", "thREF:") move to `label`; Model lines stay in `lines` and their value is copied to `label.model`.
@@ -69,6 +69,16 @@ def intro_tail(text: str) -> int:
 def _split_kv(line: str):
     m = _KV.match(line or "")
     return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def _paired_codes(line: str) -> List[str]:
+    """Separate a paired heading before merging a partial photo read. Ordinary model slashes stay intact."""
+    key, value = _split_kv(line)
+    if value and "/" in value and re.fullmatch(r"(ky ma hieu|model) ?/ ?(ma san pham|ref)( (may|thiet bi) chinh)?", fold(key)):
+        model, ref = (part.strip() for part in value.rsplit("/", 1))
+        if model and ref:
+            return [f"{key.split('/')[0].strip()}: {model}", f"REF: {ref}"]
+    return [line]
 
 
 def label_field(key: str, value: str = "") -> Optional[str]:
@@ -133,10 +143,10 @@ def _flagger(label: LabelFields):
     values += [("ref", v) for v in _values(label.get("ref") or "")]
     anywhere = any(hits(f, v) for f, v in values if v)
 
-    def flag(field, value):
+    def flag(field, value, source=False):
         if not flags:
             return None
-        found = hits(field, value) if anywhere else flags
+        found = hits(field, value) if source or anywhere else flags
         return "; ".join(found) or None
     return flag
 
@@ -154,16 +164,42 @@ def label_lines(lines: List[str], label: LabelFields) -> List[list]:
     """The row's lines (after its first line) with the label values inserted, as segment lines."""
     label = label or {}
     flag = _flagger(label)
-    out = [[(line, "", None)] for line in lines]
-    model_at = next((i for i, line in enumerate(lines) if label_field(_split_kv(line)[0] or "") == "model"), None)
     model, refs = (label.get("model") or "").strip(), _values(label.get("ref") or "")
+    if model or refs or label.get("flags"):
+        lines = [part for line in lines for part in _paired_codes(line)]
+    out = [[(line, "", None)] for line in lines]
+    model_at = ref_at = None
+    printed_refs = {v.casefold() for v in refs}
+    for i, line in enumerate(lines):
+        match = _KV.match(line)
+        if not match:
+            continue
+        key, value = match.groups()
+        field = label_field(key)
+        if field == "model" and model_at is None:
+            model_at = i
+        if field == "ref" and (value or refs):
+            if ref_at is None:
+                ref_at = i
+            # Let the label block print matching REFs once, with their flags and paired LOT/SN.
+            original = _values(value)
+            remaining = [v for v in original if v.casefold() not in printed_refs]
+            if refs and not remaining:
+                out[i] = None
+            elif len(remaining) < len(original):
+                out[i] = [(f"{key}: {'; '.join(remaining)}", "", None)]
+        if field in ("model", "ref") and value and not label.get(field) and label.get("flags"):
+            # An uncertain photo may have a warning but no accepted value. Mark the source code in that case.
+            warning = flag(field, value, source=True)
+            if warning:
+                out[i] = [(line[:match.start(2)], "", None), (value, "label", warning)]
     lots, sns = [v for v in label.get("lot") or [] if v], list(dict.fromkeys(v.strip() for v in label.get("sn") or [] if v and v.strip()))
     block, at = [], None
     if model_at is not None and model:
         m = _KV.match(lines[model_at])
         out[model_at] = [(lines[model_at][:m.start(2)], "", None), (model, "label", flag("model", model))]
         at = model_at + 1
-    elif model_at is not None and refs:
+    elif model_at is not None and refs and ref_at is None:
         out[model_at] = None
         at = model_at
     elif model_at is not None:
@@ -182,6 +218,11 @@ def label_lines(lines: List[str], label: LabelFields) -> List[list]:
             if values:
                 block.append(_value_line(key, values, field, flag))
     kinds = [info_kind(line) for line in lines]
+    if ref_at is not None:
+        if at is None and (model or refs):
+            at = ref_at
+        elif not refs:
+            at = max(at or 0, ref_at + 1)
     if at is None:
         at = next((i for i, k in enumerate(kinds) if k), None)
     if at is None:
@@ -662,7 +703,7 @@ def split_label(lines: List[str]) -> tuple:
     their (first) value is the label's model. Label lines with no value stay as written."""
     kept, label = [], {}
     refs, lots, sns, years = [], [], [], []
-    for line in lines:
+    for line in (part for raw in lines for part in _paired_codes(raw)):
         key, value = _split_kv(line)
         field = label_field(key, value) if key is not None else None
         if field is None or not value:
