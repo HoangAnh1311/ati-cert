@@ -330,6 +330,15 @@ def _retry_later(image_id: str, attempt: int, exc: Exception, kind: str) -> None
         asyncio.get_running_loop().call_later(delay, _undelay, image_id)
 
 
+async def _decode_barcodes(jpeg: bytes) -> list:
+    """CPU-only, independent of vision. A decoder failure must not skip matching or SN checks."""
+    try:
+        return await asyncio.to_thread(barcode.decode, jpeg)
+    except Exception:
+        log.warning("barcode decoding failed", exc_info=True)
+        return []
+
+
 async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
     row = db.query_one("SELECT * FROM images WHERE id=?", (image_id,))
     if not row or row["purged"] or row["status"] not in ("pending", "analyzing"):
@@ -347,6 +356,7 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
         return _set_error(image_id, attempt, "Ảnh đã xoá sau khi AI đọc, upload lại để đọc lại")
     item = group.get("item") or {}
     owned = None
+    symbols = None
     try:
         async with gate.slot():
             # re-read inside the slot: the image may have been retried, finished or deleted while this waited
@@ -362,11 +372,14 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
             jpeg = await asyncio.to_thread(storage.read, row["key_main"])
             if not claiming.is_set():
                 raise Discarded()
+            symbols = asyncio.create_task(_decode_barcodes(jpeg))
             reading = vision.analyze(jpeg, item, client) if pooled is None else vision.analyze(jpeg, item, client, rows=pooled)
             result = await _cancellable(image_id, reading)
             if for_group is not None:
                 result["for_group"] = for_group
     except BaseException as exc:
+        if symbols is not None:
+            symbols.cancel()
         active.discard(owned)
         if not isinstance(exc, Exception):
             raise
@@ -377,17 +390,18 @@ async def analyze_image(image_id: str, client: httpx.AsyncClient) -> None:
             return _retry_later(image_id, attempt, exc, kind)
         log.exception("vision failed for %s", image_id)
         return _set_error(image_id, attempt, f"AI chưa đọc được: {type(exc).__name__}")
-    task = asyncio.ensure_future(_finish(image_id, attempt, result, item, jpeg, row["key_main"], client, pooled is not None))
+    task = asyncio.ensure_future(_finish(image_id, attempt, result, item, jpeg, row["key_main"], client, symbols, pooled is not None))
     finishing.add(task)
     task.add_done_callback(finishing.discard)
 
 
-async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: bytes, key_main: str, client, pooled: bool = False) -> None:
+async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: bytes, key_main: str, client,
+                  symbols: asyncio.Task, pooled: bool = False) -> None:
     """OCR grounding and label matching (incl. throttled web lookups) run outside the vision slots."""
     try:
         try:
             result = await _cancellable(image_id, verify.ground(result, jpeg, verify.known_codes(item)))
-            result = barcode.reconcile(result, barcode.fields(await asyncio.to_thread(barcode.decode, jpeg)))
+            result = barcode.reconcile(result, barcode.fields(await _cancellable(image_id, symbols)))
             if not pooled:
                 result = await _cancellable(image_id, matcher.refine(result, item, client, gate.slot))
             result = await _cancellable(image_id, _second_look(image_id, result, jpeg, client))
@@ -404,6 +418,7 @@ async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: b
         if updated and drop_main:
             await asyncio.to_thread(storage.delete, key_main)
     finally:
+        symbols.cancel()
         active.discard((image_id, attempt))
 
 
