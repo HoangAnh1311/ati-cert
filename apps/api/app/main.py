@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import barcode, cert_import, config, draft_export, db, docgen, fuse, images, matcher, pool, request_import, sequence, vision, verify
+from . import barcode, cert_import, config, draft_export, db, docgen, fuse, images, label_evidence, matcher, pool, request_import, sequence, vision, verify
 from .storage import storage
 from .routes_cfg import router as cfg_router
 
@@ -1170,8 +1170,11 @@ async def list_images(cert_id: str, since: Optional[float] = None):
     full = since <= 0 or since < now - TOMBSTONE_DAYS * 86400 + 3600
     rows = db.query("SELECT * FROM images WHERE cert_id=? AND updated_at >= ? ORDER BY created_at", (cert_id, 0 if full else since))
     deleted = [] if full else [r["id"] for r in db.query("SELECT id FROM deleted_images WHERE cert_id=? AND deleted_at >= ?", (cert_id, since))]
+    changed = bool(full or rows or deleted)
+    ordered_ids = []
+    seq = await asyncio.to_thread(_sequence, cert_id, ordered_ids) if changed else None
     return {"images": [db.image_to_dict(r, lite=True) for r in rows], "deleted": deleted, "full": full, "now": now,
-            "seq": _sequence(cert_id) if full or rows or deleted else None}
+            "seq": seq, "shot_order": ordered_ids if changed else None}
 
 
 def _units(group: dict) -> int:
@@ -1181,19 +1184,25 @@ def _units(group: dict) -> int:
         return 0
 
 
-def _sequence(cert_id: str) -> dict:
+def _sequence(cert_id: str, ordered_ids: Optional[list] = None) -> dict:
     """Shooting-order placement per group (app.sequence) and the fused serials of its repeated shots (app.fuse), recomputed
     from all of the cert's photos on every change."""
     cert = db.query_one("SELECT data FROM certificates WHERE id=?", (cert_id,))
     if not cert:
         return {}
-    imgs = [db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? AND purged=0", (cert_id,))]
+    imgs = [db.image_to_dict(r) for r in db.query(
+        "SELECT * FROM images WHERE cert_id=? AND purged=0 ORDER BY created_at, id", (cert_id,))]
+    if ordered_ids is not None:
+        ordered_ids.extend(i["id"] for i in sequence.order(imgs))
     out = {}
     learned = fuse.patterns()
     for group in json.loads(cert["data"]).get("groups") or []:
         mine = [i for i in imgs if i["group_id"] == group.get("id")]
         if mine and group.get("item"):
+            proof = label_evidence.inspect_photos(group["item"], mine)
+            mine = list(label_evidence.for_placement(mine, proof))
             out[group["id"]] = sequence.resolve(mine, group["item"])
+            out[group["id"]]["proof"] = proof
             fused = fuse.resolve(mine, group["item"], out[group["id"]]["kinds"], learned, _units(group))
             if fused:
                 out[group["id"]]["fuse"] = fused
