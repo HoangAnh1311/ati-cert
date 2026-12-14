@@ -425,10 +425,12 @@ async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: b
 async def _second_look(image_id: str, result: dict, jpeg: bytes, client) -> dict:
     """One focused re-read of this photo while its JPEG is still at hand, when its label's serial stays look-alike
     ambiguous over the group's shots (app.fuse); stored as ai["reread"], it settles or keeps the doubt."""
+    if not result.get("sn") or result.get("sn_list"):
+        return result
     row = db.query_one("SELECT cert_id, group_id FROM images WHERE id=?", (image_id,))
     cert = row and db.query_one("SELECT data FROM certificates WHERE id=?", (row["cert_id"],))
     group = next((g for g in json.loads(cert["data"]).get("groups") or [] if g["id"] == row["group_id"]), None) if cert else None
-    if not group or not group.get("item") or not result.get("sn") or result.get("sn_list"):
+    if not group or not group.get("item"):
         return result
     mine = [{**i, "status": "done", "ai": result} if i["id"] == image_id else i for i in
             (db.image_to_dict(r) for r in db.query("SELECT * FROM images WHERE cert_id=? AND group_id=? AND purged=0", (row["cert_id"], row["group_id"])))]
@@ -708,9 +710,16 @@ async def delete_cert(cert_id: str):
     return {"ok": True}
 
 
+def _output_cert(cert_id):
+    cert = get_cert(cert_id)
+    label_evidence.check_output(cert_id, cert["data"])
+    return cert
+
+
 @app.get("/api/certs/{cert_id}/preview")
 async def preview(cert_id: str):
-    return await asyncio.to_thread(pool.warn, cert_id, docgen.build_preview(get_cert(cert_id)["data"]))
+    cert = await asyncio.to_thread(_output_cert, cert_id)
+    return await asyncio.to_thread(pool.warn, cert_id, docgen.build_preview(cert["data"]))
 
 
 @app.get("/api/stats/labels")
@@ -734,7 +743,7 @@ async def label_stats():
 @app.get("/api/certs/{cert_id}/draft-preview")
 async def draft_preview(cert_id: str):
     """For a certificate made from a draft certificate: the exported document itself, as HTML."""
-    cert = get_cert(cert_id)
+    cert = await asyncio.to_thread(_output_cert, cert_id)
     try:
         html = await asyncio.to_thread(draft_export.preview_html, cert_id, cert["data"])
     except Exception:
@@ -746,7 +755,7 @@ async def draft_preview(cert_id: str):
 @app.get("/api/certs/{cert_id}/draft-changes")
 async def draft_changes(cert_id: str):
     """For a certificate made from a draft certificate: what the export will change in the draft (the rest stays as drafted)."""
-    cert = get_cert(cert_id)
+    cert = await asyncio.to_thread(_output_cert, cert_id)
     try:
         out = await asyncio.to_thread(draft_export.plan, cert_id, cert["data"])
     except Exception:
@@ -757,7 +766,7 @@ async def draft_changes(cert_id: str):
 
 @app.post("/api/certs/{cert_id}/export")
 async def export(cert_id: str):
-    cert = get_cert(cert_id)
+    cert = await asyncio.to_thread(_output_cert, cert_id)
     content = None
     try:
         content = await asyncio.to_thread(draft_export.export, cert_id, cert["data"])

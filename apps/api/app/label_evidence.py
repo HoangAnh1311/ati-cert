@@ -62,3 +62,55 @@ def for_placement(images, proof):
         yield {**img, "ai": ai}
 
 
+def _fits(proof, row):
+    return not proof["rows"] or row in proof["rows"]
+
+
+def _verified(label, sources):
+    checked = {}
+    for key in ("sn", "ref", "lot"):
+        value = label.get(key)
+        if not value:
+            continue
+        candidates = [v for p in sources for v in (p[key] if key == "sn" else [p[key]])]
+        checked[key] = value if _code(value) and any(_code(value) == _code(v) for v in candidates) else ""
+    return checked
+
+
+def check_output(cert_id, data):
+    """Recompute proof from this certificate's photos, never from a client assertion. Only edit the export copy."""
+    chips = data.get("chips") or {}
+    groups = data.get("groups") or []
+    if not any(g.get("facts") for g in groups) and not any(c.get("images") or c.get("src") == "ai" or "codeProof" in c for c in chips.values()):
+        return
+    photos = defaultdict(list)
+    for r in db.query("SELECT * FROM images WHERE cert_id=? AND status='done' AND purged=0", (cert_id,)):
+        img = db.image_to_dict(r)
+        photos[img["group_id"]].append(img)
+    for group in groups:
+        proof = inspect_photos(group.get("item") or {}, photos[group["id"]])
+        for row, cols in (group.get("cells") or {}).items():
+            for col in cols:
+                for cid in col:
+                    c = chips.get(cid)
+                    if not c or c.get("src") == "manual" or c.get("userConfirmed"):
+                        continue
+                    if not (c.get("images") or c.get("src") == "ai" or c.get("codeProof")):
+                        continue
+                    sources = [proof[k] for k in c.get("images") or [] if k in proof and
+                               (c.get("userMoved") or _fits(proof[k], row))]
+                    c["codeProof"] = _verified(c, sources)
+                    # The old merge filled empty fields without updating ai0. That isn't a manual edit.
+                    original = c.get("ai0") or {}
+                    for key in ("lot", "ref"):
+                        if key in original and not original[key] and c.get(key):
+                            original[key] = c[key]
+        for row, facts in (group.get("facts") or {}).items():
+            kept = []
+            for fact in facts:
+                p = proof.get(fact.get("image"))
+                if not p or not _fits(p, row) or (data.get("userSkip") or {}).get(fact["image"]):
+                    continue
+                fact["codeProof"] = _verified(fact, [p])
+                kept.append(fact)
+            group["facts"][row] = kept
