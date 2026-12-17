@@ -75,3 +75,110 @@ def _online(worker, now):
     return worker and now - worker["at"] < HEARTBEAT
 
 
+@router.post("/status")
+def status(payload: dict, request: Request):
+    session = request.cookies.get(COOKIE)
+    now = db.now()
+    if not session or db.kv_get("astra:session:" + _hash(session), 0) <= now:
+        return {"state": "unpaired", "result": None}
+    worker = db.kv_get(WORKER)
+    if not _online(worker, now):
+        return {"state": "offline", "result": None}
+    reply = {"state": worker["state"], "result": None}
+    cid = payload.get("cert_id")
+    if worker["state"] == "error" or not isinstance(cid, str) or not cid:
+        return reply
+    step = payload.get("step")
+    checks = type(step) is int and 1 <= step <= 4
+    rev = _revision(cid, now, partial=checks)
+    if not rev:
+        return reply
+    if checks:
+        saved = db.kv_get("astra:checks:" + cid)
+        if saved and saved[0] == rev.removeprefix("check:"):
+            reply["check"] = saved[1].get(f"step{step}")
+            if rev.startswith("check:"):
+                return reply
+    cached = db.kv_get("astra:cert:" + cid)
+    if cached and cached[0] == rev:
+        reply["result"] = db.kv_get(cached[1])
+        if not checks or "check" in reply:
+            return reply
+    if checks and (worker["state"] == "busy" or not _has_budget(worker, now) or cached and cached[0] == rev):
+        if "check" in reply:
+            return reply
+        rev = "check:" + rev.removeprefix("check:")
+    if worker["queue"].get(cid) != rev:
+        def enqueue(current):
+            if _online(current, db.now()) and current["state"] != "error" and len(current["queue"]) < 20:
+                current["queue"][cid] = rev
+            return current
+
+        db.kv_update(WORKER, enqueue)
+    return reply
+
+
+def _has_budget(worker, now):
+    starts = [t for t in worker["starts"] if t > now - 3600]
+    return len(starts) < 20 and (not starts or now - starts[-1] >= 60)
+
+
+def _prepare(worker, now, *, busy=False):
+    """Snapshot outside any write lock. Recheck the revision before handing it out."""
+    if not _online(worker, now) or not worker["queue"]:
+        return None
+    budget = not busy and _has_budget(worker, now)
+    first = next(((cid, rev) for cid, rev in worker["queue"].items()
+                  if budget or rev.startswith("check:")), None)
+    if not first:
+        return None
+    cid, rev = first
+    if not _current(cid, rev, now):
+        return cid, rev, None
+    try:
+        from .astra_review import snapshot
+
+        return cid, rev, snapshot(config.DATA_DIR / "gskt.db", cid)
+    except (Exception, SystemExit):  # A bad/deleted draft must not strand other jobs or completions.
+        return cid, rev, None
+
+
+def _put(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)", (key, json.dumps(value)))
+
+
+def _current(cid, rev, now, conn=None):
+    partial = rev.startswith("check:")
+    actual = _revision(cid, now, conn, partial=partial)
+    return actual == rev or (partial and actual == rev.removeprefix("check:"))
+
+
+def _dispatch(conn, worker, prepared, now):
+    cid, rev, evidence = prepared
+    partial = rev.startswith("check:")
+    if worker["queue"].get(cid) != rev or (not partial and not _has_budget(worker, now)):
+        return None
+    del worker["queue"][cid]
+    if not evidence or not _current(cid, rev, now, conn):
+        return None
+    if "step1" in evidence:
+        from .astra_review import summary
+        _put(conn, "astra:checks:" + cid, [rev.removeprefix("check:"), summary(evidence)])
+    if partial:
+        return None
+    key = "astra:result:" + _hash(json.dumps(evidence, sort_keys=True))
+    _put(conn, "astra:cert:" + cid, [rev, key])
+    if conn.execute("SELECT 1 FROM kv WHERE key=?", (key,)).fetchone():
+        return None
+    allowed = [c["photo"] for c in evidence["step3"]["candidates"]
+               if c["eligible"] is True and c["has_sn"] is True]
+    if not allowed:
+        _put(conn, key, [])
+        return None
+    job_id = secrets.token_hex(16)
+    worker["active"] = {"id": job_id, "at": now, "key": key, "allowed": allowed}
+    worker["starts"].append(now)
+    _put(conn, key, None)  # A failed/lost job must not trigger another spend.
+    return {"id": job_id, "evidence": evidence}
+
+
