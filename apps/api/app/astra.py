@@ -45,3 +45,33 @@ def pair(payload: dict, response: Response):
     return {"ok": True}
 
 
+def _revision(cid, now, conn=None, *, partial=False):
+    # One consistent read. The image triggers cover OCR, pool edits, purges and deletes.
+    sql = """
+        SELECT c.data, c.updated_at, sum(i.purged=0) AS n, max(i.updated_at) AS touched,
+               sum(i.purged=0 AND i.status='done') AS done,
+               sum(i.purged=0 AND i.status NOT IN ('done','error')) AS pending,
+               (SELECT max(deleted_at) FROM deleted_images WHERE cert_id=c.id) AS deleted
+        FROM certificates c LEFT JOIN images i ON i.cert_id=c.id
+        WHERE c.id=? AND c.status='draft'
+        GROUP BY c.id
+    """
+    row = conn.execute(sql, (cid,)).fetchone() if conn else db.query_one(sql, (cid,))
+    if not row:
+        return None
+    data = json.loads(row["data"])
+    if not (data.get("groups") or data.get("cfg_sources") or data.get("cfg_draft")):
+        return None
+    ready = (data.get("groups") and row["done"] and not row["pending"]
+             and max(row["updated_at"], row["touched"] or 0, row["deleted"] or 0) < now - 10)
+    if not ready and not partial:
+        return None
+    # Re-saving the same data resets the quiet period, but doesn't cost another review.
+    rev = _hash(row["data"] + str((row["n"], row["touched"], row["deleted"])))
+    return rev if ready else "check:" + rev
+
+
+def _online(worker, now):
+    return worker and now - worker["at"] < HEARTBEAT
+
+
