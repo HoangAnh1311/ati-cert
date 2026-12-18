@@ -182,3 +182,60 @@ def _dispatch(conn, worker, prepared, now):
     return {"id": job_id, "evidence": evidence}
 
 
+def _tick(message):
+    state = message["state"]
+    if state not in ("ready", "busy", "error"):
+        return None
+    prepared = _prepare(db.kv_get(WORKER), db.now(), busy=state == "busy") if state != "error" else None
+    # Atomically reserve the evidence hash, global budget and job before writing stdout.
+    # Use one short transaction across multiple kv keys (db.kv_update covers only one).
+    with closing(sqlite3.connect(config.DATA_DIR / "gskt.db")) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.now()
+        row = conn.execute("SELECT value FROM kv WHERE key=?", (WORKER,)).fetchone()
+        worker = json.loads(row[0]) if row else {}
+        if not _online(worker, now):
+            worker = {"queue": {}, "starts": worker.get("starts", [])}
+        active = worker.get("active")
+        done = message.get("completed")
+        if active and isinstance(done, dict) and done.get("id") == active["id"]:
+            photos = done.get("photos")
+            if isinstance(photos, list):
+                result = dict.fromkeys(p for p in photos if type(p) is int and p in active["allowed"])
+                _put(conn, active["key"], list(result))
+            worker.pop("active")
+        elif active and state == "ready" and not done and now - active["at"] >= 60:
+            worker.pop("active")  # Reconnected idle worker; the old job was lost.
+        worker["starts"] = [t for t in worker["starts"] if t > now - 3600]
+        job = None
+        if prepared and (not worker.get("active") or prepared[1].startswith("check:")):
+            job = _dispatch(conn, worker, prepared, now)
+        worker.update(at=now, state="busy" if worker.get("active") and state == "ready" else state)
+        _put(conn, WORKER, worker)
+        return job
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=("pair", "worker", "status"))
+    command = parser.parse_args().command
+    if command == "status":
+        worker = db.kv_get(WORKER)
+        now = db.now()
+        state = worker["state"] if _online(worker, now) else "offline"
+        print(json.dumps({"state": state, "age_s": round(now - worker["at"]) if worker else None}))
+        return
+    if command == "pair":
+        print(issue_token())
+        return
+    for line in sys.stdin:
+        try:
+            job = _tick(json.loads(line))
+        except (TypeError, KeyError, ValueError, sqlite3.Error):
+            job = None
+        print(json.dumps({"job": job}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

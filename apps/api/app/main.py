@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import barcode, cert_import, config, draft_export, db, docgen, fuse, images, label_evidence, matcher, pool, request_import, sequence, vision, verify
 from .storage import storage
+from .astra import router as astra_router
 from .routes_cfg import router as cfg_router
 
 log = logging.getLogger("gskt")
@@ -1428,5 +1429,6 @@ async def image_file(image_id: str, variant: str):
     return FileResponse(path, headers=headers, media_type=media_type)
 
 
+app.include_router(astra_router)
 app.include_router(cfg_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
