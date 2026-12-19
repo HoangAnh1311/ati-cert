@@ -71,3 +71,54 @@ def rows(evidence):
     return result
 
 
+async def stop(process):
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    await process.wait()
+
+
+async def cli(argv, timeout, stderr=DEVNULL):
+    process = await asyncio.create_subprocess_exec(
+        *argv, cwd=ROOT, stdin=DEVNULL, stdout=PIPE, stderr=stderr)
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(), timeout)
+        if process.returncode:
+            raise OSError
+        return out.decode()
+    finally:
+        await stop(process)
+
+
+async def logged_in():
+    try:
+        status = await cli(("agent", "status"), 8, STDOUT)
+        status = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", status)
+        return bool(re.search(r"(?im)^[^\w\n]*(?:logged in|authenticated) (?:as|via|with) \S", status))
+    except (OSError, asyncio.TimeoutError, UnicodeError):
+        return False
+
+
+async def review(evidence):
+    try:
+        data = rows(evidence)
+        if not data:
+            return []
+        allowed = {row[0] for row in data}
+        reply = json.loads(await cli((*AGENT, PROMPT + json.dumps(data)), 120))
+        if (reply["type"] != "result" or reply["subtype"] != "success"
+                or reply["is_error"] is not False):
+            return None
+        result = json.loads(reply["result"])
+        photos = result["photos"]
+        if (list(result) == ["photos"] and isinstance(photos, list) and len(photos) <= 5
+                and all(type(p) is int and p in allowed for p in photos)
+                and len(set(photos)) == len(photos)):
+            return photos
+    except (OSError, asyncio.TimeoutError, KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
