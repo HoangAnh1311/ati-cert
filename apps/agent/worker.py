@@ -122,3 +122,70 @@ async def review(evidence):
     return None
 
 
+async def exchange(ssh, message):
+    ssh.stdin.write(json.dumps(message).encode() + b"\n")
+    await ssh.stdin.drain()
+    line = await ssh.stdout.readline()
+    if not line.endswith(b"\n"):
+        raise ConnectionError
+    job = json.loads(line)["job"]
+    if job is not None:
+        if (message["state"] != "ready" or not isinstance(job["id"], str)
+                or not 1 <= len(job["id"]) <= 128 or "evidence" not in job):
+            raise ValueError
+    return job
+
+
+async def main():
+    transport = bridge("worker")
+    ssh = task = completed = None
+    available = False
+    check_at = 0
+    previous, heartbeat = "", "--:--:--"
+    labels = {"ready": "Ready", "busy": "Reviewing", "error": "CLI or login error"}
+    print("ATICert · GPT-6.3 Astra High · Press Ctrl-C to stop")
+    try:
+        while True:
+            if task and task.done():
+                photos = task.result()
+                completed = {"id": job_id, "photos": photos}
+                task = None
+                if photos is None:
+                    available, check_at = False, time.monotonic() + 60
+            if not task and time.monotonic() >= check_at:
+                available = await logged_in()
+                check_at = time.monotonic() + (300 if available else 60)
+            state = "busy" if task else "ready" if available else "error"
+            message = {"state": state}
+            if completed:
+                message["completed"] = completed
+            try:
+                if ssh is None:
+                    ssh = await asyncio.create_subprocess_exec(
+                        *transport, cwd=ROOT, stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
+                job = await asyncio.wait_for(exchange(ssh, message), 15)
+                heartbeat = time.strftime("%H:%M:%S")
+                # Retain the completion across disconnects until a valid reply.
+                completed = None
+                if job:
+                    job_id = job["id"]
+                    task = asyncio.create_task(review(job["evidence"]))
+                label = labels["busy" if task else state]
+            except (OSError, asyncio.TimeoutError, KeyError, TypeError, ValueError, RecursionError):
+                if ssh:
+                    await stop(ssh)
+                    ssh = None
+                label = "Disconnected, retrying"
+            if previous and previous != label:
+                print()
+            print(f"\r{label:<28} · Last heartbeat: {heartbeat}", end="", flush=True)
+            previous = label
+            await asyncio.sleep(8)
+    finally:
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if ssh:
+            await stop(ssh)
+
+
