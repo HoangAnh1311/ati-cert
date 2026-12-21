@@ -189,3 +189,42 @@ async def main():
             await stop(ssh)
 
 
+async def control(command):
+    if command == "run":
+        await main()
+        return
+    if command == "pair":
+        url = os.environ.get("GSKT_PUBLIC_URL", "").rstrip("/")
+        if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", url):
+            raise ValueError("Set GSKT_PUBLIC_URL to the web app's HTTPS origin before pairing.")
+        token = (await cli(bridge("pair"), 20)).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            raise ValueError("The server did not return a valid pairing link.")
+        print(f"{url}/#/pair/{token}")
+        return
+    if command == "doctor":
+        if not await logged_in():
+            raise ValueError("CLI sign-in not detected. Run agent status, then agent login.")
+        print("CLI is signed in.")
+    reply = json.loads(await cli(bridge("status"), 20))
+    state = reply["state"]
+    if state not in ("ready", "busy", "offline", "error"):
+        raise ValueError("Invalid status response.")
+    if command == "doctor":
+        print("Connected to the server over SSH.")
+    print(json.dumps({"state": state, "age_s": reply.get("age_s")}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", default="run", choices=("run", "status", "doctor", "pair"))
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        asyncio.run(control(parser.parse_args().command))
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except (OSError, asyncio.TimeoutError, KeyError, TypeError, json.JSONDecodeError):
+        sys.exit("Server connection failed. Check OpenSSH, GSKT_SSH_HOST and GSKT_REMOTE_DIR.")
+    except ValueError as exc:
+        sys.exit(str(exc))
