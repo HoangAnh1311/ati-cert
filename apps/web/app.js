@@ -251,6 +251,7 @@ async function saveNow({ strict = false } = {}) {
 // ---------------- auth + boot ----------------
 
 function showLogin() {
+  window.stopAstra?.();
   clearTimeout(pollTimer);
   pollTimer = null;
   if ($('#login-form')) return;
@@ -280,6 +281,7 @@ async function boot() {
   $('#nav').hidden = false;
   $('#logout').hidden = !me.auth;
   S.catalog = await api('/api/catalog');
+  window.startAstra?.();
   route();
   if (!healthStarted) { healthStarted = true; pollHealth(); }
 }
