@@ -1,6 +1,8 @@
 """Offline unit checks of the structural rules: quantity parsing, row numbers, text extraction, table layout and
 the catalog never overriding what the document says."""
 import json, os, sys, tempfile
+from io import BytesIO
+from docx import Document
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
 os.environ.setdefault("GSKT_DATA_DIR", tempfile.mkdtemp(prefix="gskt-test-"))
@@ -20,6 +22,28 @@ def check(what, got, want):
 
 def lines(name):
     return ri.docx_lines(open(os.path.join(HERE, name), "rb").read())
+
+
+def technical_sections():
+    doc = Document()
+    table = doc.add_table(rows=0, cols=4)
+    for row in [
+        ("Stt", "Nội dung yêu cầu của E-HSMT", "Nội dung E-HSDT", "Tài liệu tham chiếu"),
+        ("II", "Yêu cầu cấu hình", "Đáp ứng Yêu cầu cấu hình", ""),
+        ("", "Hộp", "Hộp: 1 Bộ, bao gồm: / Nắp hộp: 1 cái", ""),
+        ("III", "Yêu cầu kỹ thuật", "Đáp ứng Yêu cầu kỹ thuật", ""),
+        ("", "Hộp", "Hộp, bao gồm: / Nắp hộp bằng thép", ""),
+        ("IV", "Yêu cầu khác", "Đáp ứng Yêu cầu khác", ""),
+    ]:
+        for cell, text in zip(table.add_row().cells, row):
+            cell.text = text
+    buf = BytesIO()
+    doc.save(buf)
+    return ri.docx_lines(buf.getvalue())
+
+
+check("E-HSDT: technical section repeats delivered items, not a second set",
+      [line["spec"] for line in technical_sections()], [False, False, False, True, True, False])
 
 
 for text, want in [

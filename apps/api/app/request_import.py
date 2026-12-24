@@ -426,8 +426,10 @@ def docx_lines(data: bytes) -> list[dict]:
             for i, (cells, labels) in enumerate(rows):
                 rendered = "| " + " | ".join(c if len(c) <= MAX_CELL_CHARS else c[:MAX_CELL_CHARS] + "…" for c in cells) + " |"
                 if i in header_rows or (i > max(header_rows, default=-1) and _header_score(labels) >= 2 and not _is_data_stt(labels[0])):
-                    lines.append({"id": len(lines) + 1, "offer": "", "stt": "", "spec": in_spec, "aside": in_aside, "text": rendered, "qty": None,
-                                  "kind": "header", "qtys": [], "cols": {}, "mixed": False, "depth": None})
+                    # In E-HSDT tables the numbered section dividers also look like
+                    # column headers. Only dividers should change the current section.
+                    divider = re.fullmatch(r"[IVX]+[.)]?", cells[0].strip(), re.I)
+                    add(cells[1:] if divider else [], "", "", rendered, kind="header")
                     continue
                 c = cols or {"offer": None, "qty": None, "unit": None, "ref": set(), "model": None, "maker": None, "country": None, "mixed": False}
                 get = lambda k: cells[c[k]] if c.get(k) is not None and c[k] < len(cells) else ""
@@ -1187,11 +1189,11 @@ def _add_listed_parts(group: dict, positions: list[dict], parent_of: dict[int, i
         pos = p["pos"]
         # parts written inside the extracted item's own cell, and bulleted rows right under an extracted item that announces
         # them ("Dialyzer, each including:" / "+ Dialyzer - A1000-10; REF: …"); other separate rows are the model's job
-        if pos in by_pos or root(pos) is None:
+        if p["line"]["spec"] or pos in by_pos or root(pos) is None:
             continue
         in_cell = p["idx"] > 0 and positions[root(pos)]["line"] is p["line"]
         listed_row = (p["idx"] == 0 and BULLET.match(p["seg"]) and parent_of.get(pos) in by_pos
-                      and LIST_HEADER.search(positions[parent_of[pos]]["line"]["offer"]) and not p["line"]["spec"])
+                      and LIST_HEADER.search(positions[parent_of[pos]]["line"]["offer"]))
         if not (in_cell or listed_row):
             continue
         text = BULLET.sub("", p["seg"])

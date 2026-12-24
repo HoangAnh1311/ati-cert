@@ -948,6 +948,18 @@ async def _as_docx(data: bytes, filename: Optional[str]) -> bytes:
         raise HTTPException(422, "Không đọc được file .doc này – thử mở bằng Word và lưu lại thành .docx")
 
 
+def _configuration_hint(filename: str, text: str) -> bool:
+    """Only recommend the STT picker for clear technical tables, not requests listing a configuration."""
+    head = docgen.nfc(text[:4000]).casefold()
+    if re.search(r"(?:yêu cầu|đề nghị)\s+giám định", head):
+        return False
+    name = docgen.nfc(filename or "").casefold().replace("_", " ")
+    if re.search(r"\b(?:đukt|dukt|đưkt|cấu hình|cau hinh|đáp ứng kỹ thuật)\b", name):
+        return True
+    return bool(re.search(r"\bbảng\s+(?:chào\s+)?đáp ứng\s+(?:yêu cầu\s+)?kỹ thuật\b", head)
+                or (re.search(r"\bhsmt\b", head) and re.search(r"\b(?:hsdt|đáp ứng|chào thầu)\b", head)))
+
+
 @app.post("/api/certs/{cert_id}/detect")
 async def detect_files(cert_id: str, files: list[UploadFile] = File(...)):
     """Kind of each uploaded Word file (request / draft certificate) without the AI, the request ↔ draft pairs of the batch
@@ -963,6 +975,8 @@ async def detect_files(cert_id: str, files: list[UploadFile] = File(...)):
             if entry["kind"] == "draft":
                 drafts[i] = await asyncio.to_thread(cert_import.parse, data)
                 entry.update(so=drafts[i]["info"].get("so", ""), don_vi=drafts[i]["info"].get("don_vi", ""), groups=len(drafts[i]["groups"]))
+            elif _configuration_hint(file.filename, texts[i]):
+                entry["configuration"] = True
         except HTTPException as exc:
             entry["error"] = exc.detail
         except Exception:
