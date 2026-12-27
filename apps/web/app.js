@@ -2955,6 +2955,17 @@ async function uploadOriginal(job) {
 
 const fmtDuration = (sec) => (sec >= 90 ? `${Math.round(sec / 60)} phút` : `${Math.max(1, Math.round(sec))} giây`);
 
+function readingEta(certId, completed, remaining, uploading) {
+  // New uploads increase the queue while AI is already working. Count completions, not the drop from peak queue size.
+  if (!remaining) { UP.aiStart = null; return ''; }
+  if (!UP.aiStart || UP.aiStart.certId !== certId || completed < UP.aiStart.completed) {
+    UP.aiStart = { certId, t: Date.now(), completed };
+  }
+  const done = completed - UP.aiStart.completed;
+  if (uploading || done < 3) return '';
+  return ` · còn khoảng ${fmtDuration((Date.now() - UP.aiStart.t) / 1000 * remaining / done)}`;
+}
+
 function updateBar() {
   const bar = $('#upload-bar');
   const left = S.pending.filter((p) => !p.failed).length;
@@ -2984,23 +2995,18 @@ function updateBar() {
     const per = (Date.now() - UP.started) / 1000 / UP.done;
     eta = ` · còn khoảng ${fmtDuration(per * left)}`;
   }
-  if (aiLeft) {
-    UP.aiStart ||= { t: Date.now(), left: aiLeft };
-    if (aiLeft > UP.aiStart.left) UP.aiStart.left = aiLeft;
-  }
-  const aiDone = UP.aiStart ? UP.aiStart.left - aiLeft : 0;
-  const aiEta = UP.aiStart && aiDone >= 3 ? ` · còn khoảng ${fmtDuration(((Date.now() - UP.aiStart.t) / 1000 / aiDone) * aiLeft)}` : '';
   const total = certImgs.length;
+  const aiEta = readingEta(S.cert?.id, total - aiLeft - aiErr.length, aiLeft, busy);
   const upTotal = UP.done + failed + left;
   bar.innerHTML = `
-    ${UP.offline && busy ? '<div class="bar-alert warning">⚠ Mất mạng – đã tạm dừng. Ảnh sẽ tự tải tiếp khi có mạng lại.</div>' : ''}
+    ${UP.offline && busy ? `<div class="bar-alert warning">${icon('alert')} Mất mạng – đã tạm dừng. Ảnh sẽ tự tải tiếp khi có mạng lại.</div>` : ''}
     ${busy || failed ? `<div><b>Tải ảnh:</b> <span class="success-text">${UP.done} xong</span>${failed ? ` · <span class="danger-text">${failed} lỗi</span>` : ''} · ${left} còn lại${eta}${UP.bytes ? ` <span class="muted">(${(UP.bytes / 1048576).toFixed(0)} MB)</span>` : ''}</div>
       <div class="progress stacked" role="progressbar" aria-label="Tải ảnh" aria-valuemin="0" aria-valuemax="${upTotal}" aria-valuenow="${UP.done}">
         <div style="width:${upTotal ? (UP.done / upTotal) * 100 : 0}%"></div><div class="bad" style="width:${upTotal ? (failed / upTotal) * 100 : 0}%"></div></div>` : ''}
     ${failed ? `<div class="row bar-row"><button type="button" class="small" data-bar="retry-up">Thử lại ${failed} ảnh lỗi</button><button type="button" class="small ghost" data-bar="drop-up">Bỏ qua</button></div>` : ''}
     ${aiLeft ? `<div class="bar-sec"><b>AI đang đọc tem</b> ${total - aiLeft}/${total}${aiEta}</div>
       <div class="progress" role="progressbar" aria-label="AI đọc tem" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${total - aiLeft}"><div style="width:${total ? ((total - aiLeft) / total) * 100 : 0}%"></div></div>` : ''}
-    ${aiErr.length ? `<div class="row bar-row"><span class="danger-text small">✕ ${aiErr.length} ảnh AI đọc lỗi</span><button type="button" class="small ghost" data-bar="retry-ai">Đọc lại ${aiErr.length} ảnh lỗi</button></div>` : ''}
+    ${aiErr.length ? `<div class="row bar-row"><span class="danger-text small">${icon('alert')} ${aiErr.length} ảnh AI đọc lỗi</span><button type="button" class="small ghost" data-bar="retry-ai">Đọc lại ${aiErr.length} ảnh lỗi</button></div>` : ''}
     ${origBusy ? `<div class="bar-sec muted">Ảnh gốc (chạy ngầm) ${UP.origDone}/${UP.origTotal}</div><div class="progress"><div style="width:${UP.origTotal ? (UP.origDone / UP.origTotal) * 100 : 0}%"></div></div>` : ''}
     <div class="small muted bar-sec">${busy ? 'Đừng đóng tab cho tới khi tải xong. Có thể sang bước sắp xếp trong lúc chờ.'
       : failed ? `Còn ${failed} ảnh chưa lên server – bấm “Thử lại”, hoặc kéo thả lại các ảnh này.`
@@ -3131,6 +3137,7 @@ function xhr(method, url, body, onProgress) {
 // ---------------- polling ----------------
 
 let pollTimer = null;
+let pollDue = 0;
 const hasWorkInProgress = () => S.images.some((i) => i.status === 'pending' || i.status === 'analyzing') || S.pending.some((p) => !p.failed);
 
 let polling = false;
@@ -3140,7 +3147,11 @@ let reviewRenderedAt = 0;
 
 // 2s while uploads / AI reads are running, 8s otherwise (15s in a background tab)
 function startPolling(delay = 2000) {
-  if (pollTimer) { if (delay > 2000) return; clearTimeout(pollTimer); }
+  // A continuous stream of completed uploads must not keep resetting the 2s timer.
+  const due = Date.now() + delay;
+  if (pollTimer && pollDue <= due) return;
+  if (pollTimer) clearTimeout(pollTimer);
+  pollDue = due;
   pollTimer = setTimeout(pollOnce, delay);
 }
 
