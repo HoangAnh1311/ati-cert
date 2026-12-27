@@ -3,32 +3,64 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>GSKT · Chứng thư giám định</title>
-  <link rel="stylesheet" href="/static/styles.css?v=40">
+  <title>ATICert · Chứng thư giám định</title>
+  <link rel="icon" type="image/svg+xml" href="/static/aticert.svg?v=66">
+  <link rel="stylesheet" href="/static/styles.css?v=66">
 </head>
 <body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="icon-library" aria-hidden="true">
+    <defs>
+      <path id="ui-menu" d="M3 5h18M3 12h18M3 19h18"/>
+      <path id="ui-collapse" d="m11 6-6 6 6 6m8-12-6 6 6 6"/>
+      <path id="ui-expand" d="m5 6 6 6-6 6m8-12 6 6-6 6"/>
+      <path id="ui-file" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6v6h6M8 12h8M8 16h6"/>
+      <path id="ui-catalog" d="M3 5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/>
+      <path id="ui-database" d="M4 6a8 3.5 0 1 0 16 0A8 3.5 0 1 0 4 6v12a8 3.5 0 0 0 16 0V6M4 12a8 3.5 0 0 0 16 0"/>
+      <path id="ui-edit" d="m4 15 12-12a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1 1-6Zm10-10 5 5M14 21h7"/>
+      <path id="ui-upload" d="M12 16V3m-6 6 6-6 6 6M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
+      <path id="ui-download" d="M12 3v13m-6-6 6 6 6-6M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
+      <path id="ui-check" d="m4 12 5 5L20 6"/>
+      <path id="ui-close" d="M5 5l14 14M19 5 5 19"/>
+      <path id="ui-plus" d="M12 4v16M4 12h16"/>
+      <path id="ui-minus" d="M5 12h14"/>
+      <path id="ui-alert" d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3Zm1.7 5v5m0 3v.1"/>
+      <path id="ui-clock" d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0ZM12 6v6l4 2"/>
+      <path id="ui-info" d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0ZM12 11v5m0-9v.1"/>
+      <path id="ui-more" d="M4 12h.1m7.9 0h.1m7.9 0h.1" stroke-width="3.3"/>
+      <path id="ui-grip" d="M9 5h.1m5.9 0h.1M9 12h.1m5.9 0h.1M9 19h.1m5.9 0h.1" stroke-width="2.8"/>
+      <path id="ui-trash" d="M3 6h18M9 6V3h6v3M5 6l1 14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 20l1-14m-9 4v7m4-7v7"/>
+      <path id="ui-left" d="M20 12H4m7-7-7 7 7 7"/>
+      <path id="ui-right" d="M4 12h16m-7-7 7 7-7 7"/>
+      <path id="ui-up" d="M12 20V4m-7 7 7-7 7 7"/>
+      <path id="ui-down" d="M12 4v16m-7-7 7 7 7-7"/>
+      <path id="ui-outdent" d="M3 4h18M3 20h18M11 9h10m-10 6h10M7 9l-4 3 4 3"/>
+      <path id="ui-indent" d="M3 4h18M3 20h18M11 9h10m-10 6h10M3 9l4 3-4 3"/>
+      <path id="ui-refresh" d="M21 10A9 9 0 1 0 20 17M21 4v6h-6"/>
+      <path id="ui-image" d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 14 5-5 3 3 5-5 5 5M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z"/>
+    </defs>
+  </svg>
   <a class="skip-link" href="#app" id="skip-link">Bỏ qua tới nội dung chính</a>
   <div class="shell" id="shell">
     <header class="mobile-bar">
-      <button type="button" class="icon-btn menu-toggle" id="side-open" aria-controls="sidebar" aria-expanded="false" aria-label="Mở menu">☰</button>
-      <a class="brand" href="#/">GSKT</a>
+      <button type="button" class="icon-btn menu-toggle" id="side-open" aria-controls="sidebar" aria-expanded="false" aria-label="Mở menu"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-menu"/></svg></button>
+      <a class="brand" href="#/"><img class="brand-mark" src="/static/aticert.svg?v=66" alt="">ATICert</a>
       <span class="mobile-ctx" id="mobile-ctx"></span>
     </header>
 
     <aside class="sidebar" id="sidebar" aria-label="Thanh điều hướng">
       <div class="side-head">
-        <a class="brand" href="#/" title="GSKT · Chứng thư giám định"><span class="brand-mark" aria-hidden="true">G</span><span class="side-label">GSKT <small>Chứng thư giám định</small></span></a>
-        <button type="button" class="icon-btn side-collapse" id="side-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="Thu gọn thanh bên" title="Thu gọn thanh bên ( [ )">«</button>
+        <a class="brand" href="#/" title="ATICert · Chứng thư giám định"><img class="brand-mark" src="/static/aticert.svg?v=66" alt=""><span class="side-label">ATICert <small>Chứng thư giám định</small></span></a>
+        <button type="button" class="icon-btn side-collapse" id="side-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="Thu gọn thanh bên" title="Thu gọn thanh bên ( [ )"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-collapse"/></svg></button>
       </div>
       <nav id="nav" class="side-nav" aria-label="Chính" hidden>
-        <a href="#/" data-nav="list" title="Chứng thư"><span class="side-ico" aria-hidden="true">📄</span><span class="side-label">Chứng thư</span></a>
-        <a href="#/catalog" data-nav="catalog" title="Danh mục sản phẩm"><span class="side-ico" aria-hidden="true">🗂</span><span class="side-label">Danh mục sản phẩm</span></a>
-        <a href="#/train" data-nav="train" title="Dữ liệu train (lưu trên máy bạn)"><span class="side-ico" aria-hidden="true">🧪</span><span class="side-label">Dữ liệu train</span></a>
+        <a href="#/" data-nav="list" title="Chứng thư"><svg class="ico side-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-file"/></svg><span class="side-label">Chứng thư</span></a>
+        <a href="#/catalog" data-nav="catalog" title="Danh mục sản phẩm"><svg class="ico side-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-catalog"/></svg><span class="side-label">Danh mục sản phẩm</span></a>
+        <a href="#/train" data-nav="train" title="Dữ liệu train (lưu trên máy bạn)"><svg class="ico side-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-database"/></svg><span class="side-label">Dữ liệu train</span></a>
       </nav>
       <section class="side-cert" id="side-cert" aria-label="Chứng thư đang mở" hidden></section>
       <div class="side-foot">
-        <span id="astra-status" class="ai-status" role="status" hidden></span>
         <span id="ai-status" class="ai-status" title="" role="status">AI: …</span>
+        <span id="astra-status" class="ai-status" role="status" hidden></span>
         <button type="button" class="ghost small" id="logout" hidden>Đăng xuất</button>
       </div>
     </aside>
@@ -44,7 +76,7 @@
   <div id="live" class="sr-only" aria-live="polite"></div>
 
   <script src="/static/vendor/Sortable.min.js"></script>
-  <script src="/static/astra.js"></script>
-  <script src="/static/app.js?v=62"></script>
+  <script src="/static/astra.js?v=66"></script>
+  <script src="/static/app.js?v=66"></script>
 </body>
 </html>

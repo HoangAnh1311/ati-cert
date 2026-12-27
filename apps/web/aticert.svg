@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" stroke="#173f73" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+  <title>ATICert · Chim cánh cụt cầm chứng thư</title>
+  <path d="M14 54C3 49 5 38 10 30c2-3 2-6 2-9C12 10 20 3 32 3s20 7 20 18c0 3 0 6 2 9 5 8 7 19-4 24" fill="white"/>
+  <path d="M18 26C14 14 25 7 32 15c7-8 18-1 14 11"/>
+  <path d="M24 21v1m16-1v1" stroke-width="3.6"/>
+  <path d="M28.5 25Q32 22 35.5 25L32 28Z" stroke-width="1.8"/>
+  <path d="M19 54c-9 2-9 7-3 7h7q6 0 5-7m17 0c9 2 9 7 3 7h-7q-6 0-5-7" fill="white"/>
+  <rect x="14" y="32" width="36" height="22" rx="2" fill="white"/>
+  <path d="M22 39h9m-9 6h6"/>
+  <path d="m37 45-1 5 3.5-2 3.5 2-1-5" stroke-width="1.7"/>
+  <circle cx="39.5" cy="41.5" r="4"/>
+  <path d="M9 32c5 1 10 6 9 12-1 4-8-1-11-5m48-7c-5 1-10 6-9 12 1 4 8-1 11-5" fill="white"/>
+</svg>

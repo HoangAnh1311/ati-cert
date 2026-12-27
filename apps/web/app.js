@@ -7,6 +7,8 @@ const uid = (p) => p + Math.random().toString(36).slice(2, 10);
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const pad2 = (n) => String(n).padStart(2, '0');
 const naturalSort = (a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' });
+// Names come from the local line-art sprite in index.html, never from document text.
+const icon = name => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-${name}"/></svg>`;
 // shooting order: photo time (EXIF), then the camera's file counter, then upload order
 const byShot = (a, b) => ((a.taken_at || Infinity) - (b.taken_at || Infinity)) || naturalSort(a.filename || '', b.filename || '')
   || (a.created_at || 0) - (b.created_at || 0);
@@ -258,7 +260,7 @@ function showLogin() {
   $('#nav').hidden = true;
   $('#app').innerHTML = `
     <div class="card login">
-      <h1>Đăng nhập</h1>
+      <h1 class="brand"><img class="brand-mark" src="/static/aticert.svg?v=66" alt="">Đăng nhập ATICert</h1>
       <form id="login-form" class="row" style="flex-direction:column;align-items:stretch">
         <label class="field"><span>Mật khẩu</span><input type="password" id="pw" autocomplete="current-password" autofocus></label>
         <button type="submit">Đăng nhập</button>
@@ -578,7 +580,7 @@ function setCollapsed(on) {
   const b = $('#side-collapse');
   b.setAttribute('aria-expanded', String(!on));
   b.setAttribute('aria-label', on ? 'Mở rộng thanh bên' : 'Thu gọn thanh bên');
-  b.textContent = on ? '»' : '«';
+  b.innerHTML = icon(on ? 'expand' : 'collapse');
   localStorage.setItem(SIDE_KEY, on ? '1' : '');
 }
 function setDrawer(open) {
@@ -5218,7 +5220,7 @@ function renderCatalog(key) {
       <div class="card models" id="cat-models">
         ${list.length ? pickBar() : ''}
         ${list.map((c) => `<div class="pick-row">${pickBox('models', c.key, `Chọn model ${c.key}`)}<a href="#/catalog/${encodeURIComponent(c.key)}" class="${c.key === S.catKey ? 'active' : ''}">${esc(c.key)}<div class="muted small">${esc(c.ten_hang)}</div></a></div>`).join('')}
-        <button class="ghost small" id="cat-add" style="margin-top:10px">+ Thêm model</button>
+        <button class="ghost small" id="cat-add" style="margin-top:10px">${icon('plus')} Thêm model</button>
       </div>
       <div>${item ? catalogForm(item) : '<div class="card muted">Chưa có model nào.</div>'}</div>
     </div>`;
@@ -5249,7 +5251,7 @@ function catalogForm(item) {
       <div class="grid">${MAIN_FIELDS.map(([k, label]) => `<label class="field"><span>${label}</span><input data-main="${k}" value="${esc(item[k])}"></label>`).join('')}</div>
     </div>
     <div class="card" id="cat-accs">
-      <div class="row spread"><h2>Thiết bị đi kèm (theo thứ tự trong chứng thư)</h2><button class="ghost small" id="acc-add">+ Thêm thiết bị</button></div>
+      <div class="row spread"><h2>Thiết bị đi kèm (theo thứ tự trong chứng thư)</h2><button class="ghost small" id="acc-add">${icon('plus')} Thêm thiết bị</button></div>
       ${(item.phu_kien || []).length ? pickBar({ extra: '<label class="check pick-extra"><input type="checkbox" data-tem-all aria-label="Có tem: tất cả thiết bị đi kèm"> Có tem: tất cả <span class="muted" data-all-count></span></label>' }) : ''}
       <div id="accs">${(item.phu_kien || []).map((a, i) => accForm(a, i)).join('')}</div>
     </div>`;
@@ -5259,7 +5261,7 @@ function accForm(a, i) {
   const fields = a.truong || SHOW_FIELDS.map(([k]) => k);
   return `
     <div class="acc" data-acc="${i}">
-      <div class="row spread"><span class="row tight">${pickBox('cat-acc', a.key || `#${i}`, `Chọn thiết bị đi kèm ${a.ten || i + 1}`)}<span class="handle">☰ kéo để sắp xếp</span></span><button class="danger small" data-acc-del="${i}">Xoá</button></div>
+      <div class="row spread"><span class="row tight">${pickBox('cat-acc', a.key || `#${i}`, `Chọn thiết bị đi kèm ${a.ten || i + 1}`)}<span class="handle">${icon('grip')} Kéo để sắp xếp</span></span><button class="danger small" data-acc-del="${i}">Xoá</button></div>
       <div class="grid" style="margin-top:6px">
         <label class="field"><span>Tên thiết bị</span><input data-f="ten" value="${esc(a.ten)}"></label>
         <label class="field"><span>Ghi chú trong ngoặc</span><input data-f="ghi_chu" value="${esc(a.ghi_chu)}"></label>
