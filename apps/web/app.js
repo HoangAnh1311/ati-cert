@@ -9,9 +9,16 @@ const pad2 = (n) => String(n).padStart(2, '0');
 const naturalSort = (a, b) => a.localeCompare(b, 'vi', { numeric: true, sensitivity: 'base' });
 // Names come from the local line-art sprite in index.html, never from document text.
 const icon = name => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-${name}"/></svg>`;
-// shooting order: photo time (EXIF), then the camera's file counter, then upload order
-const byShot = (a, b) => ((a.taken_at || Infinity) - (b.taken_at || Infinity)) || naturalSort(a.filename || '', b.filename || '')
+// Use the same capture order for thumbnails, serial placement and the Astra photo numbers.
+let shotRank = new Map();
+const byShot = (a, b) => ((shotRank.get(a.id) ?? Infinity) - (shotRank.get(b.id) ?? Infinity))
+  || ((a.taken_at || Infinity) - (b.taken_at || Infinity)) || naturalSort(a.filename || '', b.filename || '')
   || (a.created_at || 0) - (b.created_at || 0);
+
+function setShotOrder(ids) {
+  shotRank = new Map(ids.map((id, i) => [id, i]));
+  S.images.sort(byShot);
+}
 
 const MAX_SIDE = 2000;
 const UPLOAD_CONCURRENCY = 6;
@@ -636,6 +643,7 @@ async function fetchImages() {
     }
   }
   S.imgCursor = res.now;
+  if (res.shot_order) setShotOrder(res.shot_order);
   if (res.seq) {
     const next = JSON.stringify(res.seq);
     if (next !== S.seqSig) { S.seq = res.seq; S.seqSig = next; changed = true; }
@@ -1108,9 +1116,9 @@ function cfgStartCard() {
 function dropZone(id, title, sub, accept, multiple, extra = '', folderFirst = false) {
   const images = accept.includes('image');
   return `<div class="drop" ${id ? `id="${id}"` : ''} role="button" tabindex="0" ${extra}>
-    <b>${title}</b><span class="small muted">${sub}</span>
-    <input type="file" accept="${accept}" ${multiple ? 'multiple' : ''} ${folderFirst ? 'webkitdirectory' : ''} tabindex="-1" aria-hidden="true"></div>
-    ${images ? `<div class="drop-extra"><button type="button" class="link-btn small" data-pick-folder>${folderFirst ? '🖼 Chọn từng ảnh' : '📁 Chọn cả thư mục ảnh'}</button>
+    ${id === 'import-drop' ? icon('upload') : ''}<b>${title}</b><span class="small muted">${sub}</span>
+    <input type="file" ${folderFirst ? 'webkitdirectory' : `accept="${accept}"`} ${multiple ? 'multiple' : ''} tabindex="-1" aria-hidden="true"></div>
+    ${images ? `<div class="drop-extra"><button type="button" class="link-btn small" data-pick-folder>${icon(folderFirst ? 'image' : 'catalog')}${folderFirst ? 'Chọn từng ảnh' : 'Chọn cả thư mục ảnh'}</button>
       <input type="file" data-dir ${folderFirst ? `accept="${accept}"` : 'webkitdirectory'} multiple tabindex="-1" aria-hidden="true" hidden></div>` : ''}`;
 }
 
@@ -2056,10 +2064,10 @@ function renderGroups() {
   $('#step').innerHTML = `
     ${poolCard()}
     <div id="groups"></div>
-    <button type="button" class="ghost" id="add-group">+ Thêm thiết bị (model máy chính khác)</button>
+    <button type="button" class="ghost" id="add-group">${icon('plus')} Thêm thiết bị (model máy chính khác)</button>
     <div class="actionbar">
-      <a class="btn ghost back" href="#/cert/${S.cert.id}/1">←<span class="back-lbl"> Thông tin chung</span></a>
-      <a class="btn" href="#/cert/${S.cert.id}/3">Tiếp tục: sắp xếp tem →</a>
+      <a class="btn ghost back" href="#/cert/${S.cert.id}/1">${icon('left')}<span class="back-lbl"> Thông tin chung</span></a>
+      <a class="btn" href="#/cert/${S.cert.id}/3">Duyệt chứng thư ${icon('right')}</a>
     </div>`;
   $('#groups').innerHTML = d.groups.map((g, i) => groupCard(g, i)).join('') || '<div class="card muted">Chưa có thiết bị nào. Import file yêu cầu ở bước 1 hoặc bấm “Thêm thiết bị”.</div>';
   $('#add-group').addEventListener('click', () => {
@@ -2085,7 +2093,7 @@ function configTable(g) {
       <div class="table-scroll"><table class="list small">
         <thead><tr><th scope="col" class="pick-col">${pickAll('Chọn tất cả thiết bị đi kèm')}</th><th scope="col">Thiết bị</th><th scope="col">Model / Hãng / Nước (theo yêu cầu)</th><th scope="col" style="width:110px">SL / 1 ${esc(unitName)}</th><th scope="col">Tổng</th><th scope="col"><label class="th-check"><input type="checkbox" data-tem-all aria-label="Có tem: tất cả thiết bị đi kèm"> Có tem</label></th><th scope="col"><span class="sr-only">Xoá</span></th></tr></thead>
         <tbody>
-          <tr><td></td><td><b>Máy chính</b></td><td>${esc([item.model, item.hang_sx, item.nuoc_sx, codesText(item)].filter(Boolean).join(' / '))}${snNote(item, g)}</td><td>1</td><td><b>${pad2(g.units)} ${esc(unitName)}</b></td><td>✓</td><td></td></tr>
+          <tr><td></td><td><b>Máy chính</b></td><td>${esc([item.model, item.hang_sx, item.nuoc_sx, codesText(item)].filter(Boolean).join(' / '))}${snNote(item, g)}</td><td>1</td><td><b>${pad2(g.units)} ${esc(unitName)}</b></td><td>${icon('check')}<span class="sr-only">Có tem</span></td><td></td></tr>
           ${item.phu_kien.map((a, idx) => `
             <tr>
               <td class="pick-col">${pickBox(`acc:${g.id}`, a.key, `Chọn ${accName(a) || 'mục phụ'}`)}</td>
@@ -2094,7 +2102,7 @@ function configTable(g) {
               <td><input type="number" class="compact" min="0" step="any" value="${esc(a.sl_moi_may)}" data-sl="${idx}" aria-label="Số lượng ${esc(accName(a))} trên 1 ${esc(unitName)}"></td>
               <td data-total="${idx}">${accTotalHtml(g, a)}</td>
               <td><input type="checkbox" data-tem="${idx}" ${a.co_tem ? 'checked' : ''} aria-label="${esc(accName(a))} có tem">${aiTem(a)}</td>
-              <td><button type="button" class="icon-btn" data-del-acc="${esc(a.key)}" title="Xoá dòng này khỏi chứng thư" aria-label="Xoá ${esc(accName(a))}">🗑</button></td>
+              <td><button type="button" class="icon-btn" data-del-acc="${esc(a.key)}" title="Xoá dòng này khỏi chứng thư" aria-label="Xoá ${esc(accName(a))}">${icon('trash')}</button></td>
             </tr>`).join('')}
         </tbody>
       </table></div>
@@ -2113,10 +2121,10 @@ function groupCard(g, i) {
       <div class="card-head">
         <div>
           <h2>Thiết bị ${pad2(i + 1)}${g.item ? ` · ${esc(g.item.ten_hang)}` : ''}</h2>
-          ${g.source ? `<div class="small muted">📄 ${esc(g.source.file)}${g.source.stt ? ` · STT ${esc(g.source.stt)}` : ''}</div>` : ''}
+          ${g.source ? `<div class="small muted">${icon('file')} ${esc(g.source.file)}${g.source.stt ? ` · STT ${esc(g.source.stt)}` : ''}</div>` : ''}
         </div>
         <div class="menu">
-          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho thiết bị ${pad2(i + 1)}">⋯</button>
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho thiết bị ${pad2(i + 1)}">${icon('more')}</button>
           <div class="menu-pop" role="menu" hidden><button type="button" role="menuitem" class="danger-text" data-act="del-group">Xoá thiết bị này…</button></div>
         </div>
       </div>
@@ -2124,7 +2132,7 @@ function groupCard(g, i) {
       ${!g.model_key ? '<p class="muted small">Chưa chọn model. Tải ảnh để nhận diện.</p>' : ''}
       <div class="unit bulk" data-unit="-1">
         <div class="row spread"><h3>Ảnh tem của thiết bị này</h3><span class="muted small" data-count aria-live="polite"></span></div>
-        ${dropZone('', '📷 Kéo thả toàn bộ ảnh (hoặc cả thư mục) vào đây', `hoặc bấm để chọn / chụp · không cần phân loại, AI tự xếp SN vào Máy 1…${g.units}`, 'image/*,.heic,.heif', true, 'data-act="files"')}
+        ${dropZone('', `${icon('image')} Kéo thả toàn bộ ảnh (hoặc cả thư mục) vào đây`, `hoặc bấm để chọn / chụp · không cần phân loại, AI tự xếp SN vào Máy 1…${g.units}`, 'image/*,.heic,.heif', true, 'data-act="files"')}
         <div data-thumb-tools></div>
         <div class="thumbs" data-thumbs></div>
       </div>
@@ -2147,7 +2155,7 @@ function groupCard(g, i) {
           <h3>Ảnh đã chia theo từng máy</h3>
           <button type="button" class="ghost small" data-act="split-off">Ẩn chế độ chia theo máy</button>
         </div>
-        <div data-act="folder">${dropZone('', '📁 Kéo thả thư mục có các thư mục con Máy 1, Máy 2…', 'mỗi thư mục con = một máy · hoặc bấm để chọn', '', true, 'data-folder')}</div>
+        <div data-act="folder">${dropZone('', `${icon('catalog')} Kéo thả thư mục có các thư mục con Máy 1, Máy 2…`, 'mỗi thư mục con = một máy · hoặc bấm để chọn', '', true, 'data-folder')}</div>
         <div class="units">
           ${Array.from({ length: g.units }, (_, u) => `
             <div class="unit" data-unit="${u}">
@@ -2192,7 +2200,7 @@ async function deleteImagesBulk(imgs) {
 }
 
 async function withBusy(button, label, fn) {
-  const text = button.textContent;
+  const content = [...button.childNodes];
   button.disabled = true;
   button.textContent = label;
   try {
@@ -2200,7 +2208,7 @@ async function withBusy(button, label, fn) {
   } finally {
     if (button.isConnected) {
       button.disabled = false;
-      button.textContent = text;
+      button.replaceChildren(...content);
     }
   }
 }
@@ -2307,7 +2315,7 @@ function bindGroup(g) {
   const folder = $('[data-act="folder"] .drop', card);
   if (folder) {
     $('input', folder).setAttribute('webkitdirectory', '');
-    bindDrop(folder, async (dt) => handleFolder(g, await filesFromDataTransfer(dt)), (input) => {
+    bindDrop(folder, (dt) => readPhotoDrop(dt, items => handleFolder(g, items)), (input) => {
       handleFolder(g, [...input.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f })));
     });
   }
@@ -2321,10 +2329,10 @@ function bindGroup(g) {
 
   $$('.unit', card).forEach((el) => {
     const unit = Number(el.dataset.unit);
-    bindDrop($('[data-act="files"]', el), async (dt) => {
-      const files = await filesFromDataTransfer(dt);
-      addFiles(g, unit, files.map((x) => x.file));
-    }, (input) => addFiles(g, unit, [...input.files]));
+    const upload = (files) => addFiles(g, unit, files);
+    bindDrop($('[data-act="files"]', el),
+      (dt) => readPhotoDrop(dt, items => upload(items.map(x => x.file))),
+      (input) => upload([...input.files]));
     paintUnit(g.id, unit);
   });
 }
@@ -2336,7 +2344,7 @@ function bindDrop(zone, onDrop, onPick) {
   zone.addEventListener('click', (e) => { if (e.target !== input) input.click(); });
   $('[data-pick-folder]', extra || document.createElement('i'))?.addEventListener('click', () => dir.click());
   dir?.addEventListener('change', () => {
-    const files = [...dir.files].filter((f) => f.type.startsWith('image/') || IMAGE_FILE.test(f.name));
+    const files = [...dir.files].filter(isImage);
     dir.value = '';
     if (!files.length) return toast('Thư mục này không có ảnh.', true);
     onPick({ files });
@@ -2354,21 +2362,42 @@ function bindDrop(zone, onDrop, onPick) {
   });
 }
 
-async function filesFromDataTransfer(dt) {
-  const entries = [...dt.items].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
-  if (!entries.length) return [...dt.files].map((f) => ({ path: f.name, file: f }));
+async function readPhotoDrop(dt, receive) {
+  const certId = S.cert?.id;
+  const errors = [];
+  let items;
+  try {
+    items = await filesFromDataTransfer(dt, errors);
+  } catch {
+    return toast('Không mở được thư mục. Hãy bấm chọn thư mục thay vì kéo thả.', true);
+  }
+  if (!certId || S.cert?.id !== certId) return;
+  if (errors.length) {
+    toast(`Không đọc được ${errors.length} mục: ${errors.slice(0, 3).join(', ')}. Kiểm tra quyền đọc rồi chọn lại.`, true);
+    if (!items.some(x => isImage(x.file))) return;
+  }
+  return receive(items);
+}
+
+async function filesFromDataTransfer(dt, errors) {
+  const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...dt.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f }));
   const out = [];
   const walk = async (entry, path) => {
-    if (entry.isFile) {
-      const file = await new Promise((res, rej) => entry.file(res, rej));
-      out.push({ path: path + file.name, file });
-    } else if (entry.isDirectory) {
-      const reader = entry.createReader();
-      let batch;
-      do {
-        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
-        for (const child of batch) await walk(child, `${path}${entry.name}/`);
-      } while (batch.length);
+    try {
+      if (entry.isFile) {
+        const file = await new Promise((res, rej) => entry.file(res, rej));
+        out.push({ path: path + file.name, file });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        let batch;
+        do {
+          batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+          for (const child of batch) await walk(child, `${path}${entry.name}/`);
+        } while (batch.length);
+      }
+    } catch {
+      errors.push(path + entry.name);
     }
   };
   for (const entry of entries) await walk(entry, '');
@@ -2428,13 +2457,13 @@ function addPoolFiles(items) {
   items = items.filter((x) => isImage(x.file)).sort((a, b) => naturalSort(a.path, b.path));
   const base = Date.now() * 1000;
   items.forEach((x, i) => Object.assign(x.file, { poolPath: x.path, poolSeq: base + i }));
-  addFiles({ id: POOL_ID }, -1, items.map((x) => x.file));
+  return addFiles({ id: POOL_ID }, -1, items.map((x) => x.file));
 }
 
 function bindPool() {
   const card = $('[data-pool]');
   if (card) {
-    bindDrop($('[data-act="pool-files"]', card), async (dt) => addPoolFiles(await filesFromDataTransfer(dt)),
+    bindDrop($('[data-act="pool-files"]', card), (dt) => readPhotoDrop(dt, addPoolFiles),
       (input) => addPoolFiles([...input.files].map((f) => ({ path: f.webkitRelativePath || f.name, file: f }))));
     paintPool();
   }
@@ -2488,10 +2517,10 @@ function trayItem(img) {
   const name = img.filename || 'Ảnh';
   return `<li class="pool-tray-item" draggable="true" data-pool-img="${img.id}">
       <div class="thumb"><button type="button" class="thumb-open" data-img="${img.id}" title="${esc(`${name}\n${long}`)}" aria-label="${esc(`${name}: ${long}`)}">
-        <img loading="lazy" alt="" draggable="false" src="/files/${img.id}/thumb"><span class="badge ${cls}">${esc(label)}</span></button></div>
+        <img loading="lazy" alt="" draggable="false" src="/files/${img.id}/thumb">${thumbBadge(cls, label)}</button></div>
       <div class="pool-tray-meta">
         <div class="small pool-tray-name" title="${esc(img.pool.path || name)}">${esc(name)}</div>
-        ${sugg.length ? sugg.map((s, k) => `<button type="button" class="small ${k ? 'ghost' : ''}" data-accept="${img.id}" data-to="${esc(s.group)}" title="${esc(s.why)}">→ ${esc(groupNo(s.group))}</button>`).join('') : '<span class="muted small">AI chưa có gợi ý</span>'}
+        ${sugg.length ? sugg.map((s, k) => `<button type="button" class="small ${k ? 'ghost' : ''}" data-accept="${img.id}" data-to="${esc(s.group)}" title="${esc(s.why)}">${icon('right')} ${esc(groupNo(s.group))}</button>`).join('') : '<span class="muted small">AI chưa có gợi ý</span>'}
         <select class="compact" data-move="${img.id}" aria-label="Xếp ${esc(name)} vào thiết bị">
           <option value="">Xếp vào…</option>
           ${S.cert.data.groups.map((g) => `<option value="${esc(g.id)}">${esc(groupTitle(g.id))}</option>`).join('')}
@@ -2516,9 +2545,9 @@ function paintPool() {
     ? `${all.length} ảnh đã lên · ${placed} đã xếp vào thiết bị${tray.length ? ` · ${tray.length} chưa xếp` : ''}${left ? ` · còn ${left} đang tải` : ''}${failedUp.length ? ` · ${failedUp.length} ảnh tải lỗi` : ''}${reading ? ` · AI đang đọc ${reading}` : ''}` : '';
   $('[data-pool-pending]', el).innerHTML = [
     ...failedUp.map((p) => `<div class="thumb failed" data-tmp="${p.tmp}" title="${esc(p.file.name)}: ${esc(p.error || '')}">
-        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">✕ ${esc(p.error || 'Tải lỗi')}</div>
+        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">${icon('alert')} ${esc(p.error || 'Tải lỗi')}</div>
         <div class="fail-actions"><button type="button" class="small" data-up-retry="${p.tmp}">Thử lại</button>
-        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">✕</button></div></div>`),
+        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">${icon('close')}</button></div></div>`),
     ...pend.filter((p) => p.active).map((p) => `<div class="thumb pending" data-tmp="${p.tmp}" title="${esc(p.file.name)}">
         <div class="pending-name">${esc(p.file.name)}</div><span class="badge">${esc(p.stage)}</span><div class="bar" style="width:${p.pct}%"></div></div>`),
   ].join('');
@@ -2570,7 +2599,7 @@ function bindPoolDialog(body, img) {
   });
 }
 
-const isImage = (f) => /^image\//.test(f.type) || /\.(heic|heif|jpe?g|png|webp)$/i.test(f.name);
+const isImage = (f) => !f.name.startsWith('._') && (/^image\//.test(f.type) || IMAGE_FILE.test(f.name));
 const isHeic = (f) => /\.(heic|heif)$/i.test(f.name) || /hei[cf]/i.test(f.type);
 
 function noteRejects(groupId, files, reason) {
@@ -2612,7 +2641,7 @@ function paintUnitNow(groupId, unit) {
   if (tools) {
     tools.innerHTML = imgs.length ? `<div class="thumb-tools" role="group" aria-label="Lọc ảnh">
       ${THUMB_FILTERS.filter(([k]) => k === 'all' || counts[k]).map(([k, label]) => `<button type="button" class="chip-filter ${k === filter ? 'on' : ''}" aria-pressed="${k === filter}" data-tf="${k}">${label} <span>${counts[k] || 0}</span></button>`).join('')}
-      <span class="legend small muted">✓ SN = đọc được số · – = không phải tem · ? = cần xem</span></div>${pickBar()}` : '';
+      </div>${pickBar()}` : '';
     $$('[data-tf]', tools).forEach((b) => b.addEventListener('click', () => { S.thumbFilter[fkey] = b.dataset.tf; paintUnitNow(groupId, unit); }));
   }
   const filtered = filter === 'all' ? imgs : imgs.filter((img) => imageBadge(g, img)[0] === filter);
@@ -2620,9 +2649,9 @@ function paintUnitNow(groupId, unit) {
   const shown = showAll ? filtered : filtered.slice(0, THUMB_LIMIT);
   $('[data-thumbs]', el).innerHTML = [
     ...failedUp.map((p) => `<div class="thumb failed" data-tmp="${p.tmp}" title="${esc(p.file.name)}: ${esc(p.error || '')}">
-        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">✕ ${esc(p.error || 'Tải lỗi')}</div>
+        <div class="pending-name">${esc(p.file.name)}</div><div class="fail-msg">${icon('alert')} ${esc(p.error || 'Tải lỗi')}</div>
         <div class="fail-actions"><button type="button" class="small" data-up-retry="${p.tmp}">Thử lại</button>
-        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">✕</button></div></div>`),
+        <button type="button" class="x" data-up-drop="${p.tmp}" aria-label="Bỏ ảnh ${esc(p.file.name)}">${icon('close')}</button></div></div>`),
     ...active.map((p) => `<div class="thumb pending" data-tmp="${p.tmp}" title="${esc(p.file.name)}">
         <div class="pending-name">${esc(p.file.name)}</div>
         <span class="badge">${esc(p.stage)}</span><div class="bar" style="width:${p.pct}%"></div></div>`),
@@ -2630,8 +2659,8 @@ function paintUnitNow(groupId, unit) {
       const [cls, label, long] = imageBadge(g, img);
       return `<div class="thumb"><button type="button" class="thumb-open" data-img="${img.id}" title="${esc(`${img.filename || ''}\n${long}${poolNote(img) ? `\n${poolNote(img)}` : ''}`)}" aria-label="${esc(`${img.filename || 'Ảnh'}: ${long}`)}">
         <img loading="lazy" alt="" src="/files/${img.id}/thumb">
-        <span class="badge ${cls}">${esc(label)}</span>${poolMark(img)}</button>
-        <button type="button" class="x" data-x="${img.id}" aria-label="Xoá ảnh ${esc(img.filename || '')}">✕</button>
+        ${thumbBadge(cls, label)}${poolMark(img)}</button>
+        <button type="button" class="x" data-x="${img.id}" aria-label="Xoá ảnh ${esc(img.filename || '')}">${icon('close')}</button>
         <label class="thumb-pick">${pickBox(`img:${fkey}`, img.id, `Chọn ảnh ${img.filename || ''}`)}</label></div>`;
     }),
   ].join('') + (filtered.length > THUMB_LIMIT
@@ -2651,17 +2680,20 @@ function paintUnitNow(groupId, unit) {
   refocus();
 }
 
-const THUMB_FILTERS = [['all', 'Tất cả'], ['ok', '✓ Có SN'], ['warn', '? Cần xem'], ['none', '– Không phải tem'], ['wait', '⏳ Đang đọc'], ['bad', '✕ Lỗi']];
+const THUMB_FILTERS = [['all', 'Tất cả'], ['ok', 'Có SN'], ['warn', 'Cần xem'], ['none', 'Không phải tem'], ['wait', 'Đang đọc'], ['bad', 'Lỗi']];
+const thumbIcon = { ok: 'check', warn: 'alert', none: 'minus', wait: 'clock', bad: 'close' };
+const thumbBadge = (cls, label) => `<span class="badge ${cls}">${icon(thumbIcon[cls])}${esc(label)}</span>`;
 
 // [filter class, short badge, full description]
 function imageBadge(g, img) {
-  if (img.status === 'pending' || img.status === 'analyzing') return ['wait', '⏳', img.status === 'pending' ? 'Chờ AI đọc' : 'AI đang đọc'];
-  if (img.status === 'error') return ['bad', '✕ Lỗi', `AI đọc lỗi: ${img.error || ''}`];
+  if (img.status === 'pending' || img.status === 'analyzing') return ['wait', '', img.status === 'pending' ? 'Chờ AI đọc' : 'AI đang đọc'];
+  if (img.status === 'error') return ['bad', 'Lỗi', `AI đọc lỗi: ${img.error || ''}`];
   const ai = img.ai || {};
-  if (ai.kind === 'none') return ['none', '–', photoLabel(img)];
-  const long = `${kindName(g, ai.kind)}${ai.sn ? ' · SN ' + ai.sn : ' · chưa đọc được SN'}`;
-  if (!ai.sn || ai.confidence < 0.6 || ai.kind === 'other') return ['warn', '?', long];
-  return ['ok', '✓ SN', long];
+  if (notLabel(img)) return ['none', '', photoLabel(img)];
+  const sn = proofOf(img)?.sn?.[0] || '';
+  const long = `${kindName(g, kindOf(img))} · ${sn ? 'SN ' + sn : 'Chưa xác nhận SN'}`;
+  if (!sn || ai.confidence < 0.6 || kindOf(img) === 'other') return ['warn', '', long];
+  return ['ok', 'SN', long];
 }
 
 async function deleteImage(id) {
@@ -2681,23 +2713,26 @@ function imageDialog(img) {
   if (!img) return;
   const g = S.cert.data.groups.find((x) => x.id === img.group_id);
   const ai = img.ai || {};
-  const sns = ai.sn_list?.length ? ai.sn_list : ai.sn ? [ai.sn] : [];
+  const proof = proofOf(img);
+  const sns = proof?.sn || [];
   const body = dialog(`
     <div class="row spread"><h2>${esc(img.filename || 'Ảnh')}</h2><span class="badge neutral">${esc(g ? unitLabel(img.unit) : '')}</span></div>
-    ${needsReupload(img) ? `<div class="muted small file-info">📄 ${esc(imageInfo(img))} · <b>${img.status === 'error' ? 'AI đọc lỗi' : esc(photoLabel(img))}</b> – tìm file này trên máy nếu cần tải lại</div>` : ''}
+    ${needsReupload(img) ? `<div class="muted small file-info">${icon('file')} ${esc(imageInfo(img))} · <b>${img.status === 'error' ? 'AI đọc lỗi' : esc(photoLabel(img))}</b> – tìm file này trên máy nếu cần tải lại</div>` : ''}
     <div class="dlg-split">
       <img class="preview-img" src="/files/${img.id}/main" alt="Ảnh ${esc(img.filename || '')}">
       <div>
       ${img.status === 'done' ? `
         <dl class="kv">
           <dt>Thiết bị</dt><dd>${esc(kindName(g, kindOf(img)))} <span class="muted">· AI chắc ${Math.round((ai.confidence || 0) * 100)}%</span>${seqOf(img)?.note ? `<div class="small seq-note">${esc(seqOf(img).note)}</div>` : ''}</dd>
-          <dt>SN</dt><dd>${sns.length ? sns.map((s) => `<b class="mono">${esc(s)}</b>`).join('<br>') : '<span class="muted">không đọc được</span>'}${sns.length > 1 ? ` <span class="muted small">(${sns.length} số trên một tem)</span>` : ''}</dd>
+          <dt>SN</dt><dd>${sns.length ? sns.map((s) => `<b class="mono">${esc(s)}</b>`).join('<br>') : '<span class="muted">Chưa xác nhận</span>'}</dd>
+          ${proof?.ref ? `<dt>REF</dt><dd>${esc(proof.ref)}</dd>` : ''}
+          ${proof?.lot ? `<dt>LOT</dt><dd>${esc(proof.lot)}</dd>` : ''}
           <dt>Model</dt><dd>${esc(ai.model) || '–'}</dd>
           <dt>Năm SX</dt><dd>${esc(ai.year) || '–'} <span class="muted">${esc(ai.mfg_date)}</span></dd>
           <dt>Hãng</dt><dd>${esc(ai.maker) || '–'}</dd>
           <dt>Nước SX</dt><dd>${esc(ai.country) || '–'}</dd>
         </dl>
-        ${ai.check ? `<details class="plain"><summary class="small">ⓘ chi tiết kỹ thuật</summary><div class="small muted">${esc(ai.check)}</div></details>` : ''}
+        ${ai.check ? `<details class="plain"><summary class="small">${icon('info')} Chi tiết kỹ thuật</summary><div class="small muted">${esc(ai.check)}</div></details>` : ''}
         <details class="plain" data-text ${ai.text || ai.has_text ? '' : 'hidden'}><summary class="small">Chữ AI đọc được</summary><pre class="small">${esc(ai.text || 'Đang tải…')}</pre></details>`
         : `<div class="muted">${esc(img.error || 'AI đang xử lý…')}</div>`}
       </div>
@@ -2756,7 +2791,7 @@ window.addEventListener('online', () => {
 const HASH_CHUNK = 40;
 
 async function addFiles(g, unit, files) {
-  files = [...files];
+  files = [...files].filter(f => !f.name.startsWith('._'));
   noteRejects(g.id, files.filter((f) => !isImage(f)), 'Không phải file ảnh');
   files = files.filter(isImage);
   if (!files.length) return toast('Không có file ảnh nào (hỗ trợ JPG, PNG, HEIC, WEBP)', true);
@@ -2780,11 +2815,22 @@ async function addFiles(g, unit, files) {
   let skipped = 0;
   for (let i = 0; i < batch.length; i += HASH_CHUNK) {
     const chunk = batch.slice(i, i + HASH_CHUNK);
-    await mapLimit(chunk, 4, async (p) => { p.sha = await fileHash(p.file); });
-    const dup = await api(`/api/certs/${certId}/images/check`, { method: 'POST', json: { hashes: [...new Set(chunk.map((p) => p.sha))] } }).catch(() => ({}));
+    await mapLimit(chunk, 4, async (p) => {
+      p.sha = await fileHash(p.file).catch(() => null);
+    });
+    // The server also deduplicates on upload. A slow preflight must not block the rest of the folder.
+    const hashes = [...new Set(chunk.map((p) => p.sha).filter(Boolean))];
+    const dup = hashes.length ? await api(`/api/certs/${certId}/images/check`, {
+      method: 'POST', json: { hashes }, signal: AbortSignal.timeout?.(15000),
+    }).catch(() => ({})) : {};
     const drop = [];
     for (const p of chunk) {
-      if (dup[p.sha] || seen.has(p.sha)) drop.push(p);
+      if (!p.sha) {
+        p.failed = true;
+        p.error = 'Không đọc được ảnh trên máy. Kiểm tra quyền đọc hoặc tải ảnh về máy rồi thử lại.';
+        UP.failed.push(p);
+        UP.toldFailed = false;
+      } else if (dup[p.sha] || seen.has(p.sha)) drop.push(p);
       else {
         seen.add(p.sha);
         p.stage = 'Chờ tải';
