@@ -343,6 +343,7 @@ window.addEventListener('beforeunload', (e) => {
 
 async function route() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
+  if (parts[0] !== 'cert' || parts[1] !== pendingConfig?.cert.id || parts[2] !== 'cfg') pendingConfig = null;
   try {
     if (parts[0] === 'cert' && parts[1]) {
       const view = ['cfg', 'append'].includes(parts[2]) ? parts[2] : '';
@@ -379,7 +380,7 @@ async function renderList() {
       <h1>Chứng thư</h1>
       <div class="row">
         <button class="ghost" id="append-cert" ${drafts.length ? '' : 'disabled title="Chưa có bản nháp"'}>Bổ sung vào bản nháp</button>
-        <button id="new-cert">+ Tạo chứng thư mới</button>
+        <button id="new-cert">${icon('plus')} Tạo chứng thư mới</button>
       </div>
     </div>
     <div class="card flush" id="cert-card">
@@ -395,10 +396,10 @@ async function renderList() {
               <td data-label="Đơn vị">${esc(c.don_vi) || '<span class="muted">–</span>'}</td>
               <td data-label="Tiến độ" data-progress><span class="muted">…</span></td>
               <td data-label="Trạng thái">${c.status === 'exported'
-                ? `<span class="badge success">✓ Đã xuất ${new Date(c.exported_at * 1000).toLocaleDateString('vi-VN')}</span>`
+                ? `<span class="badge success">${icon('check')} Đã xuất ${new Date(c.exported_at * 1000).toLocaleDateString('vi-VN')}</span>`
                 : '<span class="badge neutral">Nháp</span>'}</td>
               <td class="menu-cell"><div class="menu">
-                <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">⋯</button>
+                <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">${icon('more')}</button>
                 <div class="menu-pop" role="menu" hidden>
                   ${c.status === 'draft' ? `<button type="button" role="menuitem" data-append="${c.id}">Bổ sung yêu cầu giám định</button>` : ''}
                   <button type="button" role="menuitem" class="danger-text" data-del="${c.id}">Xoá chứng thư…</button></div>
@@ -441,7 +442,7 @@ async function renderList() {
     const tr = $(`[data-cert="${c.id}"]`);
     if (!full || !tr || S.cert) return;
     const file = full.data.groups?.find((g) => g.source?.file)?.source.file;
-    if (!c.so && file) $('.cert-name', tr).innerHTML = `<span class="file-name">📄 ${esc(file)}</span>`;
+    if (!c.so && file) $('.cert-name', tr).innerHTML = `<span class="file-name">${icon('file')} ${esc(file)}</span>`;
     const p = certProgress(full, c.images);
     $('[data-progress]', tr).innerHTML = `<span class="step-tag">Bước ${p.step}/4</span> ${p.text ? `<span class="${p.cls}">${esc(p.text)}</span>` : ''}`;
     $('a', tr).href = `#/cert/${c.id}/${p.step}`;
@@ -520,7 +521,7 @@ async function openCert(id, step, view = '') {
   startPolling();
 }
 
-const STEPS = ['Thông tin chung', 'Thiết bị & ảnh', 'Sắp xếp tem', 'Xem trước & xuất'];
+const STEPS = ['Thông tin chung', 'Thiết bị & ảnh', 'Duyệt chứng thư', 'Xem trước & xuất'];
 
 // one line per step: state (done / todo / warn / busy / danger / idle) + short reason, so the user never has to remember where things stand
 function stepStates() {
@@ -544,7 +545,7 @@ function stepStates() {
   ];
 }
 
-const STATE_ICON = { done: '✓', warn: '!', danger: '✕', busy: '…' };
+const STATE_ICON = { done: icon('check'), warn: icon('alert'), danger: icon('close'), busy: icon('clock') };
 const STATE_WORD = { done: 'xong', warn: 'cần xử lý', danger: 'có lỗi', busy: 'đang chạy', todo: 'chưa làm', idle: 'chưa tới' };
 let sideFrame = 0;
 function renderSide() {
@@ -564,7 +565,7 @@ function renderSide() {
     box.hidden = false;
     box.innerHTML = `
       <div class="side-cert-head">
-        <span class="side-ico" aria-hidden="true">📝</span>
+        <span class="side-ico" aria-hidden="true">${icon('edit')}</span>
         <div class="side-label"><div class="side-cert-title" title="${esc(certTitle())}">${esc(certTitle().replace(/^Chứng thư\s*·\s*/, ''))}</div>${statusBadge()}</div>
       </div>
       <ol class="side-steps" aria-label="Các bước của chứng thư">
@@ -613,7 +614,7 @@ function certTitle() {
   const file = d.groups.find((g) => g.source?.file)?.source.file;
   return d.info.so ? `Chứng thư số ${d.info.so}` : file ? `Chứng thư · ${file.replace(/\.docx?$/i, '')}` : 'Chứng thư mới (chưa có số)';
 }
-const statusBadge = () => (S.cert.status === 'exported' ? '<span class="badge success">✓ Đã xuất</span>' : '<span class="badge neutral">Nháp</span>');
+const statusBadge = () => (S.cert.status === 'exported' ? `<span class="badge success">${icon('check')} Đã xuất</span>` : '<span class="badge neutral">Nháp</span>');
 
 async function fetchImages() {
   const certId = S.cert.id;
@@ -653,7 +654,10 @@ async function fetchImages() {
 
 // Row from the shooting-order pass (server app/sequence.py); falls back to the AI's own pick.
 const seqOf = (img) => S.seq?.[img.group_id]?.kinds?.[img.id];
+const proofOf = (img) => S.seq?.[img.group_id]?.proof?.[img.id];
 function kindOf(img) {
+  const rows = proofOf(img)?.rows;
+  if (rows?.length === 1) return rows[0];
   const seq = seqOf(img);
   return seq && seq.kind ? seq.kind : img.ai?.kind;
 }
@@ -829,21 +833,21 @@ function outlineAccRow(g, a, idx, list) {
   const label = esc(accName(a) || 'mục phụ');
   const total = (Number(g.units) || 0) * (Number(a.sl_moi_may) || 0);
   return `<li class="ol-acc cap-${cap}" data-acc="${esc(a.key)}">
-    <span class="handle" title="Kéo để sắp xếp" aria-hidden="true">⋮⋮</span>
+    <span class="handle" title="Kéo để sắp xếp" aria-hidden="true">${icon('grip')}</span>
     <input class="ol-name" data-a="ten" value="${esc(accName(a))}" aria-label="Tên mục ${cap > 1 ? `con cấp ${cap}` : "phụ"} ${idx + 1}" placeholder="Tên mục phụ">
     <span class="ol-q"><input type="number" class="compact" min="0" step="any" data-a="sl_moi_may" value="${esc(a.sl_moi_may)}" aria-label="Số lượng ${label} trên 1 ${esc(g.item.don_vi || 'máy')}" title="Số lượng trên 1 ${esc(g.item.don_vi || 'máy')}">
       <input class="compact ol-unit" data-a="don_vi" value="${esc(a.don_vi)}" aria-label="Đơn vị ${label}"></span>
     <span class="ol-total small muted" data-total>= ${esc(String(total))}</span>
     <label class="ol-tem small" title="Chứng thư ghi Model / SN / Năm / Hãng / Nước cho mục này"><input type="checkbox" data-a="co_tem" ${a.co_tem ? 'checked' : ''}> Có tem${aiTem(a)}</label>${a.tich_hop ? ' <span class="badge neutral small" title="Chứng thư nháp ghi là tích hợp / thuộc máy chính: không có tem riêng, không cần SN">thuộc máy chính</span>' : ''}
     <span class="ol-tools">
-      <button type="button" class="icon-btn" data-acc-act="out" ${cap === 1 ? 'disabled' : ''} title="Lên 1 cấp (Alt+←)" aria-label="Lên 1 cấp: ${label}">⇤</button>
-      <button type="button" class="icon-btn" data-acc-act="in" ${canIndent(list, idx) ? '' : 'disabled'} title="Thành mục con của dòng trên (Alt+→)" aria-label="Thành mục con: ${label}">⇥</button>
+      <button type="button" class="icon-btn" data-acc-act="out" ${cap === 1 ? 'disabled' : ''} title="Lên 1 cấp (Alt+←)" aria-label="Lên 1 cấp: ${label}">${icon('outdent')}</button>
+      <button type="button" class="icon-btn" data-acc-act="in" ${canIndent(list, idx) ? '' : 'disabled'} title="Thành mục con của dòng trên (Alt+→)" aria-label="Thành mục con: ${label}">${icon('indent')}</button>
       <span class="menu">
-        <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho ${label}">⋯</button>
+        <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho ${label}">${icon('more')}</button>
         <span class="menu-pop" role="menu" hidden>
-          <button type="button" role="menuitem" data-acc-act="up" ${idx === 0 ? 'disabled' : ''}>↑ Đưa lên (Alt+↑)</button>
-          <button type="button" role="menuitem" data-acc-act="down" ${idx === list.length - 1 ? 'disabled' : ''}>↓ Đưa xuống (Alt+↓)</button>
-          <button type="button" role="menuitem" data-acc-act="promote">⇱ Tách thành mục chính</button>
+          <button type="button" role="menuitem" data-acc-act="up" ${idx === 0 ? 'disabled' : ''}>${icon('up')} Đưa lên (Alt+↑)</button>
+          <button type="button" role="menuitem" data-acc-act="down" ${idx === list.length - 1 ? 'disabled' : ''}>${icon('down')} Đưa xuống (Alt+↓)</button>
+          <button type="button" role="menuitem" data-acc-act="promote">${icon('outdent')} Tách thành mục chính</button>
           <button type="button" role="menuitem" class="danger-text" data-acc-act="del">Xoá mục này</button>
         </span>
       </span>
@@ -862,13 +866,13 @@ function outlineGroup(g, i, n) {
       <span class="ol-q"><input type="number" class="compact" min="1" max="${MAX_UNITS}" data-f="units" value="${esc(g.units)}" aria-label="Số lượng mục chính ${pad2(i + 1)}">
         <input class="compact ol-unit" data-f="don_vi" value="${esc(item.don_vi)}" aria-label="Đơn vị mục chính ${pad2(i + 1)}"></span>
       <span class="ol-tools">
-        <button type="button" class="icon-btn" data-og-act="up" ${i === 0 ? 'disabled' : ''} title="Đưa mục chính lên" aria-label="Đưa mục ${pad2(i + 1)} lên">↑</button>
-        <button type="button" class="icon-btn" data-og-act="down" ${i === n - 1 ? 'disabled' : ''} title="Đưa mục chính xuống" aria-label="Đưa mục ${pad2(i + 1)} xuống">↓</button>
+        <button type="button" class="icon-btn" data-og-act="up" ${i === 0 ? 'disabled' : ''} title="Đưa mục chính lên" aria-label="Đưa mục ${pad2(i + 1)} lên">${icon('up')}</button>
+        <button type="button" class="icon-btn" data-og-act="down" ${i === n - 1 ? 'disabled' : ''} title="Đưa mục chính xuống" aria-label="Đưa mục ${pad2(i + 1)} xuống">${icon('down')}</button>
         <span class="menu">
-          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho mục ${pad2(i + 1)}">⋯</button>
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác cho mục ${pad2(i + 1)}">${icon('more')}</button>
           <span class="menu-pop" role="menu" hidden>
-            <button type="button" role="menuitem" data-og-act="add-acc">+ Thêm mục phụ</button>
-            <button type="button" role="menuitem" data-og-act="demote" ${n < 2 ? 'disabled' : ''}>⇲ Chuyển thành mục phụ của mục khác…</button>
+            <button type="button" role="menuitem" data-og-act="add-acc">${icon('plus')} Thêm mục phụ</button>
+            <button type="button" role="menuitem" data-og-act="demote" ${n < 2 ? 'disabled' : ''}>${icon('indent')} Chuyển thành mục phụ của mục khác…</button>
             <button type="button" role="menuitem" class="danger-text" data-og-act="del">Xoá mục chính…</button>
           </span>
         </span>
@@ -876,11 +880,11 @@ function outlineGroup(g, i, n) {
     </div>
     <div class="ol-meta">
       ${['model', 'hang_sx', 'nuoc_sx'].map((k) => `<label><span>${{ model: 'Model', hang_sx: 'Hãng', nuoc_sx: 'Nước' }[k]}</span><input class="compact" data-f="${k}" value="${esc(item[k])}"></label>`).join('')}
-      ${nImg ? `<span class="small muted">📷 ${nImg} ảnh</span>` : ''}
+      ${nImg ? `<span class="small muted">${icon('image')} ${nImg} ảnh</span>` : ''}
     </div>
     ${noticeList(warns)}
     <ol class="ol-accs" data-accs="${g.id}" aria-label="Mục phụ của mục ${pad2(i + 1)}">${item.phu_kien.map((a, idx, list) => outlineAccRow(g, a, idx, list)).join('')}</ol>
-    <button type="button" class="link-btn small" data-og-act="add-acc">+ Thêm mục phụ</button>
+    <button type="button" class="link-btn small" data-og-act="add-acc">${icon('plus')} Thêm mục phụ</button>
   </section>`;
 }
 
@@ -894,9 +898,9 @@ function renderOutline() {
   box.innerHTML = `
     <div class="row spread"><h2 id="outline-h" tabindex="-1">Nội dung chứng thư</h2><span class="small muted">${d.groups.length} mục chính · ${nAcc} mục phụ</span></div>
     <details class="plain"><summary>Cách sắp xếp danh mục</summary>
-      <p class="small muted">Kéo ⋮⋮ để đổi thứ tự, dùng ⇥ / ⇤ để đổi cấp hoặc ⋯ để tách, gộp, xoá. Phím tắt: Alt + ↑↓ ←→.</p></details>
+      <p class="small muted">Kéo ${icon('grip')} để đổi thứ tự, dùng ${icon('indent')} / ${icon('outdent')} để đổi cấp hoặc ${icon('more')} để tách, gộp, xoá. Phím tắt: Alt + phím mũi tên.</p></details>
     ${d.groups.map((g, i) => outlineGroup(g, i, d.groups.length)).join('')}
-    <button type="button" class="ghost" id="ol-add-group">+ Thêm mục chính</button>`;
+    <button type="button" class="ghost" id="ol-add-group">${icon('plus')} Thêm mục chính</button>`;
   bindOutline(box);
   pickOutline(box);
   if (S.focusOutline) {
@@ -1057,39 +1061,53 @@ function bindOutline(box) {
 
 function renderInfo() {
   const info = S.cert.data.info;
-  const started = S.cert.data.groups.length || KEY_INFO.some((k) => info[k]);
-  const hasFile = S.cert.data.groups.some((g) => g.source?.file && g.source.kind !== 'cfg');
+  const hasFile = S.cert.data.groups.some((g) => g.source?.file) || S.cert.data.cfg_sources?.length;
   const append = S.view === 'append' && S.cert.status === 'draft';
-  const cfgCard = cfgStartCard();
+  const uploader = `
+    <div class="source-upload">
+      ${dropZone('import-drop', 'Kéo thả hoặc chọn tệp Word', 'Yêu cầu giám định, chứng thư nháp hoặc bảng đáp ứng kỹ thuật', '.docx,.doc', true)}
+      <div class="row spread small muted">
+        <span>.docx, .doc · Tối đa 20 tệp</span>
+        <label>Loại tệp
+          <select id="source-kind">
+            <option value="auto">Tự nhận diện</option>
+            <option value="documents">Yêu cầu hoặc chứng thư nháp</option>
+            <option value="cfg">Bảng đáp ứng kỹ thuật</option>
+          </select>
+        </label>
+      </div>
+    </div>`;
   $('#step').innerHTML = `
-    ${hasFile || append ? '' : cfgCard}
-    <section class="card">
-      <div class="row spread"><h2>${append ? 'Bổ sung yêu cầu giám định' : hasFile ? 'Tệp đã nhập' : 'Nhập hồ sơ'}</h2>
-        ${append ? `<a href="#/cert/${S.cert.id}/1">Quay lại bản nháp</a>` : started && S.cert.status === 'draft' ? `<a class="btn ghost small" href="#/cert/${S.cert.id}/append">+ Bổ sung yêu cầu</a>` : ''}
+    <section class="card" aria-labelledby="source-title">
+      <div class="row spread"><h2 id="source-title">${append ? 'Bổ sung yêu cầu giám định' : hasFile ? 'Hồ sơ đã tải lên' : 'Tải hồ sơ giám định'}</h2>
+        ${append ? `<a href="#/cert/${S.cert.id}/1">Quay lại bản nháp</a>` : S.cert.data.groups.length && S.cert.status === 'draft' ? `<a class="btn ghost small" href="#/cert/${S.cert.id}/append">${icon('plus')} Bổ sung yêu cầu</a>` : ''}
       </div>
       ${append ? dropZone('append-drop', 'Chọn hoặc kéo thả yêu cầu giám định (.docx, .doc)', 'Thêm thiết bị vào cuối danh sách. Giữ nguyên ảnh và dữ liệu đã nhập.', '.docx,.doc', true)
-        : hasFile ? '' : dropZone('import-drop', 'Kéo thả yêu cầu giám định hoặc chứng thư nháp (.docx, .doc)', 'Hoặc bấm để chọn tệp', '.docx,.doc', true)}
+        : hasFile ? '' : uploader}
       <div id="import-files"></div>
+      ${append ? '' : cfgStartCard()}
+      ${hasFile && !append ? `<details class="plain"><summary>Nhập hoặc đối chiếu tệp khác</summary>${uploader}</details>` : ''}
       <div id="import-log" aria-live="polite"></div>
-      ${hasFile && !append ? `<details class="plain"><summary>Nhập hoặc đối chiếu tệp khác</summary>${dropZone('import-drop', 'Chọn yêu cầu hoặc chứng thư nháp', '.docx, .doc', '.docx,.doc', true)}</details>` : ''}
     </section>
-    ${hasFile && !append ? cfgCard : ''}
+    <section class="card" aria-labelledby="cert-info-title">
+      <div class="card-head"><h2 id="cert-info-title">Thông tin bổ sung cho chứng thư</h2></div>
+      <div class="grid two-col">${INFO_FIELDS.filter(([k]) => KEY_INFO.includes(k)).map((f) => infoField(f)).join('')}</div>
+    </section>
     <section class="card review" id="review" hidden></section>
     <section class="card outline" id="outline" hidden></section>
-    <details class="card section" ${started ? 'open' : ''}>
-      <summary><h2>${started ? 'Thông tin chính' : 'Không có file? Nhập tay thông tin chính'}</h2></summary>
-      <div class="grid two">${INFO_FIELDS.filter(([k]) => KEY_INFO.includes(k)).map((f) => infoField(f)).join('')}</div>
-    </details>
     <details class="card section">
-      <summary><h2>Nội dung mặc định</h2></summary>
+      <summary><h2>Nội dung và điều kiện giám định</h2></summary>
       <div class="grid two">${INFO_FIELDS.filter(([k]) => !KEY_INFO.includes(k)).map((f) => infoField(f)).join('')}</div>
     </details>
-    <div class="actionbar"><span></span><a class="btn" href="#/cert/${S.cert.id}/2">Tiếp tục: thiết bị & ảnh →</a></div>`;
+    <div class="actionbar"><span></span><a class="btn" href="#/cert/${S.cert.id}/2">Tiếp tục: thiết bị & ảnh ${icon('right')}</a></div>`;
   $$('[data-k]').forEach((el) => el.addEventListener('input', () => {
     info[el.dataset.k] = el.value;
     save();
   }));
-  $$('#import-drop').forEach((z) => bindDrop(z, (dt) => importFiles([...dt.files]), (input) => importFiles([...input.files])));
+  if (!append) {
+    const receive = (src) => importFiles([...src.files], $('#source-kind').value);
+    bindDrop($('#import-drop'), receive, receive);
+  }
   if (append) {
     const add = (src) => importRequests([...src.files], 'append');
     bindDrop($('#append-drop'), add, add);
@@ -1102,15 +1120,15 @@ function renderInfo() {
 function cfgStartCard() {
   const d = S.cert.data;
   const draft = d.cfg_draft;
+  if (!draft && !d.cfg_sources?.length) return '';
   const rows = draft ? draft.machines.reduce((n, m) => n + cfgFlat(m.children).length, 0) : 0;
   const status = draft
-    ? `<p class="small"><span class="badge success">✓ Đã có bản nháp</span> ${draft.machines.map((m) => esc(`STT ${m.stt}`)).join(', ')} · ${rows} dòng cung cấp${draft.unplaced?.length ? ` · <span class="danger-text">${draft.unplaced.length} dòng nguồn cần xếp</span>` : ''}</p>`
-    : (d.cfg_sources || []).length ? `<p class="small">Đã tải ${d.cfg_sources.length} file cấu hình, chưa chọn máy.</p>` : '';
-  return `<section class="card cfg-start" id="cfg-start" aria-labelledby="cfg-start-h">
-      <h2 id="cfg-start-h">${draft ? 'Bản nháp từ file cấu hình' : 'Bắt đầu từ file cấu hình (bảng đáp ứng kỹ thuật)'}</h2>
-      ${status}
-      <a class="btn${draft ? '' : ' ghost'}" href="#/cert/${S.cert.id}/cfg">${draft ? 'Mở bản nháp 3 cột →' : 'Tạo bản nháp từ file cấu hình →'}</a>
-    </section>`;
+    ? `${draft.machines.map((m) => esc(`STT ${m.stt}`)).join(', ')} · ${rows} dòng cung cấp${draft.unplaced?.length ? ` · <span class="danger-text">${draft.unplaced.length} dòng cần xếp</span>` : ''}`
+    : `${d.cfg_sources.length} tệp · Chưa chọn thiết bị`;
+  return `<div class="file-row" id="cfg-start">
+      <div class="grow"><b>Bảng đáp ứng kỹ thuật</b><div class="small muted">${status}</div></div>
+      <a class="btn ghost small" href="#/cert/${S.cert.id}/cfg">${draft ? 'Xem và sửa cấu hình' : 'Chọn thiết bị'}</a>
+    </div>`;
 }
 
 function dropZone(id, title, sub, accept, multiple, extra = '', folderFirst = false) {
@@ -1154,12 +1172,12 @@ async function importJob(certId, fd, onTick, compare = false) {
 }
 
 function importStatus(name, st) {
-  if (st.offline) return `⏳ ${name}: mất kết nối tới server, đang thử lại…`;
+  if (st.offline) return `${name}: mất kết nối tới server, đang thử lại…`;
   const pct = Math.round((st.progress || 0) * 100);
   const again = st.attempt > 1 ? ` (đọc lại lần ${st.attempt})` : '';
   return pct
-    ? `⏳ AI đang đọc ${name}… ${pct}%${again} · ${st.elapsed} giây`
-    : `⏳ AI đang đọc ${name}… ${st.elapsed} giây${st.elapsed > 20 ? ' – file dài, có thể mất vài phút' : ''}`;
+    ? `AI đang đọc ${name}… ${pct}%${again} · ${st.elapsed} giây`
+    : `AI đang đọc ${name}… ${st.elapsed} giây${st.elapsed > 20 ? ' – file dài, có thể mất vài phút' : ''}`;
 }
 
 // resolves 'merge' | 'split', or null when the dialog is closed
@@ -1213,7 +1231,7 @@ async function importRequests(files, forced) {
     if (append && S.cert !== current) break;
     const line = document.createElement('div');
     line.className = 'small';
-    line.textContent = `⏳ AI đang đọc ${file.name}… (khoảng 10–30 giây)`;
+    line.textContent = `AI đang đọc ${file.name}…`;
     log.prepend(line);
     let cert = null;
     try {
@@ -1305,23 +1323,42 @@ async function importRequests(files, forced) {
 const PAIR_MIN = 0.35;
 const isDraftGroup = (g) => g.source?.kind === 'draft';
 
-async function importFiles(files) {
-  files = files.filter((f) => /\.docx?$/i.test(f.name));
+let pendingConfig = null;
+
+async function importFiles(files, mode = 'auto') {
+  files = files.filter((f) => /\.docx?$/i.test(f.name) && !f.name.startsWith('~$'));
   if (!files.length) return toast('Chỉ hỗ trợ file Word .docx hoặc .doc', true);
+  if (files.length > 20) return toast('Chọn tối đa 20 tệp mỗi lần.', true);
+  if (S.importing || S.cert.appending) return toast('Đang đọc hồ sơ. Vui lòng đợi.', true);
   const current = S.cert;
+  const source = $('#import-drop');
+  const openConfig = () => {
+    pendingConfig = { cert: current, files };
+    location.hash = `#/cert/${current.id}/cfg`;
+  };
+  if (mode === 'cfg') return openConfig();
   const fd = new FormData();
   files.forEach((f) => fd.append('files', f, f.name));
   let det = null;
+  const progress = document.createElement('div');
+  progress.className = 'small muted';
+  progress.textContent = `Đang nhận diện ${files.length} tệp…`;
+  $('#import-log').prepend(progress);
   S.importing = (S.importing || 0) + 1;
   try {
     det = await xhr('POST', `/api/certs/${current.id}/detect`, fd);
   } catch {
-    det = null; // server cannot tell: every file goes the request way, as before
+    if (source.isConnected) toast('Chưa nhận diện được hồ sơ. Vui lòng thử lại.', true);
+    return;
   } finally {
     S.importing--;
+    progress.remove();
   }
-  if (S.cert !== current) return;
-  if (!det) return importRequests(files);
+  if (S.cert !== current || !source.isConnected) return;
+  if (mode === 'auto' && det.files.some(f => f.configuration)) {
+    if (det.files.every(f => f.configuration)) return openConfig();
+    return toast('Hãy tải bảng đáp ứng kỹ thuật riêng với yêu cầu và chứng thư nháp.', true);
+  }
   const drafts = det.files.map((f, i) => (f.kind === 'draft' && !f.error ? i : -1)).filter((i) => i >= 0);
   const requests = det.files.map((f, i) => (f.kind === 'draft' ? -1 : i)).filter((i) => i >= 0);
   if (!drafts.length) {
@@ -1349,7 +1386,7 @@ async function importFiles(files) {
     const ri = pairs.get(di);
     const line = document.createElement('div');
     line.className = 'small';
-    line.textContent = `⏳ Đang đọc chứng thư nháp ${files[di].name}… (không cần AI)`;
+    line.textContent = `Đang đọc chứng thư nháp ${files[di].name}…`;
     log?.prepend(line);
     const empty = !current.data.groups.length;
     const near = !empty && ri == null && !usedCurrent && (det.files[di].cert_score || 0) >= PAIR_MIN;
@@ -1384,7 +1421,7 @@ async function importFiles(files) {
       await putCert(cert);
       let review = null;
       if (ri != null) {
-        line.textContent = `⏳ AI đang đọc ${files[ri].name} để đối chiếu với chứng thư nháp…`;
+        line.textContent = `AI đang đọc ${files[ri].name} để đối chiếu với chứng thư nháp…`;
         const rq = await importJob(cert.id, oneFile(files[ri]), (st) => { line.textContent = importStatus(files[ri].name, st); }, true);
         review = rq.review;
         if (review) addReview(d, review);
@@ -1396,7 +1433,7 @@ async function importFiles(files) {
       line.innerHTML = `<span class="success-text">Đã nhập ${res.groups.length} thiết bị ${where}.</span>
         ${noticeList([...warns, ...(ri != null && !review ? [`Không đối chiếu được với ${files[ri].name}.`] : [])])}`;
     } catch (e) {
-      line.innerHTML = `<span class="danger-text">✕ Không import được ${esc(files[di].name)}: ${esc(e.message)}</span>`;
+      line.innerHTML = `<span class="danger-text">${icon('alert')} Không nhập được ${esc(files[di].name)}: ${esc(e.message)}</span>`;
       if (cert && created.includes(cert)) created.splice(created.indexOf(cert), 1);
       if (cert && cert !== current) await api(`/api/certs/${cert.id}`, { method: 'DELETE' }).catch(() => {});
       else if (cert === current) usedCurrent = false;
@@ -1504,7 +1541,7 @@ async function replaceWithDraft(cert, file, line, mode = 'replace') {
   const stray = kept.filter((g) => (mode === 'update' ? isDraftGroup(g) && g.source.doc !== res.doc : g.source?.file && !isDraftGroup(g)));
   const warns = [...res.warnings, ...differs, ...stray.map((g) => `Giữ lại “${g.item?.ten_hang || ''}” (STT ${g.source.stt || '?'}) của ${mode === 'update' ? 'bản nháp cũ' : 'file yêu cầu'} vì đã có ảnh – chứng thư nháp ${mode === 'update' ? 'mới ' : ''}không có dòng này.`)];
   line.dataset.file = res.filename;
-  line.innerHTML = `<span class="success-text">✓</span> <b>${esc(res.filename)}</b> <span class="badge info">Chứng thư nháp</span> ${mode === 'update'
+  line.innerHTML = `<span class="success-text">${icon('check')}</span> <b>${esc(res.filename)}</b> <span class="badge info">Chứng thư nháp</span> ${mode === 'update'
     ? `đã thay bản nháp cũ: ${groups.length} danh mục, ảnh đã xếp giữ nguyên. SN đọc từ ảnh sẽ được ghi vào chỗ bản nháp mới còn trống – xem ở bước Xuất.`
     : `đã thay dữ liệu đọc từ yêu cầu: ${groups.length} danh mục, ảnh đã xếp giữ nguyên.`}
     ${review ? `<div class="small">Đối chiếu: AI đọc sai <b>${review.summary.errors}</b> mục (xem bảng đối chiếu).</div>` : ''}
@@ -1517,16 +1554,16 @@ async function compareWithCert(cert, files) {
   for (const file of files) {
     const line = document.createElement('div');
     line.className = 'small';
-    line.textContent = `⏳ AI đang đọc ${file.name} để đối chiếu với chứng thư nháp…`;
+    line.textContent = `AI đang đọc ${file.name} để đối chiếu với chứng thư nháp…`;
     log?.prepend(line);
     try {
       const res = await importJob(cert.id, oneFile(file), (st) => { line.textContent = importStatus(file.name, st); }, true);
       if (!res.review) throw new Error('chứng thư không có dữ liệu từ chứng thư nháp để đối chiếu');
       addReview(cert.data, res.review);
       await putCert(cert);
-      line.innerHTML = `<span class="success-text">✓</span> <b>${esc(file.name)}</b> đã đối chiếu với chứng thư nháp: AI đọc sai <b>${res.review.summary.errors}</b> mục. Chứng thư giữ nguyên dữ liệu của chứng thư nháp.`;
+      line.innerHTML = `<span class="success-text">${icon('check')}</span> <b>${esc(file.name)}</b> đã đối chiếu với chứng thư nháp: AI đọc sai <b>${res.review.summary.errors}</b> mục. Chứng thư giữ nguyên dữ liệu của chứng thư nháp.`;
     } catch (e) {
-      line.innerHTML = `<span class="danger-text">✕ Không đối chiếu được ${esc(file.name)}: ${esc(e.message)}</span>`;
+      line.innerHTML = `<span class="danger-text">${icon('alert')} Không đối chiếu được ${esc(file.name)}: ${esc(e.message)}</span>`;
     }
   }
   if (S.cert === cert) { renderReviews(); renderImportedFiles(); }
@@ -1571,9 +1608,9 @@ function askPairs(files, drafts, requests, guess) {
     const body = dialog(`
       <h2>Ghép yêu cầu với chứng thư nháp</h2>
       <div class="ask-body"><p>Không chắc chứng thư nháp nào viết từ yêu cầu nào. Chọn file yêu cầu cho từng chứng thư nháp:</p>
-        ${drafts.map((d) => `<label class="field"><span>📝 ${esc(files[d].name)}</span>
+        ${drafts.map((d) => `<label class="field"><span>${icon('edit')} ${esc(files[d].name)}</span>
           <select data-pair="${d}"><option value="">Không đối chiếu</option>
-            ${requests.map((r) => `<option value="${r}" ${guess.get(d) === r ? 'selected' : ''}>📄 ${esc(files[r].name)}</option>`).join('')}</select></label>`).join('')}
+            ${requests.map((r) => `<option value="${r}" ${guess.get(d) === r ? 'selected' : ''}>${esc(files[r].name)}</option>`).join('')}</select></label>`).join('')}
         <p class="small muted">Yêu cầu không ghép với chứng thư nháp nào được import như bình thường (AI đọc).</p></div>
       <div class="row dlg-actions"><button type="button" class="ghost" data-ans="0">Huỷ</button><button type="button" data-ans="1">Import</button></div>`, 'narrow');
     $$('[data-ans]', body).forEach((b) => b.addEventListener('click', () => {
@@ -4333,7 +4370,7 @@ async function cfgSaveNow() {
     const r = await api(`/api/certs/${certId}/cfg/draft`, { method: 'PUT', json: S.cfg.draft });
     if (seq !== cfgSeq || S.cert?.id !== certId) return;
     cfgSetPreview(r.html);
-    if (status) status.textContent = '✓ Đã lưu';
+    if (status) status.textContent = 'Đã lưu';
   } catch (e) {
     S.cfg.dirty = true;
     if (status) status.textContent = '';
@@ -4355,6 +4392,8 @@ function cfgUndo() {
 
 async function renderCfg() {
   const certId = S.cert.id;
+  const incoming = pendingConfig?.cert === S.cert ? pendingConfig.files : null;
+  pendingConfig = null;
   S.cfg = { files: [], machines: [], stts: [], draft: null, engine: {}, undo: [], sel: null, pick: null };
   $('#step').innerHTML = '<p class="muted">Đang tải…</p>';
   const res = await api(`/api/certs/${certId}/cfg/draft`);
@@ -4363,22 +4402,24 @@ async function renderCfg() {
   S.cfg.pick = new Set(cfgDefaultStts());
   $('#step').innerHTML = `
     <section class="card" id="cfg-files" aria-labelledby="cfg-files-h">
-      <div class="card-head"><h2 id="cfg-files-h">1. File cấu hình và máy của chứng thư</h2><a class="link-btn" href="#/cert/${certId}/1">← Thông tin chung</a></div>
-      <p class="muted small">Tải bảng đáp ứng kỹ thuật rồi chọn STT cần đưa vào chứng thư.</p>
-      ${dropZone('cfg-drop', '📄 Kéo thả file cấu hình (.docx, .doc)', 'hoặc bấm để chọn – chọn được nhiều file cùng lúc', '.docx,.doc', true)}
+      <div class="card-head"><h2 id="cfg-files-h">1. Chọn thiết bị từ bảng đáp ứng kỹ thuật</h2><a class="link-btn" href="#/cert/${certId}/1">${icon('left')} Thông tin chung</a></div>
       <div id="cfg-file-list" aria-live="polite"></div>
+      <details class="plain" id="cfg-more" ${incoming || S.cfg.files.length ? '' : 'open'}><summary>Thêm tệp cấu hình</summary>
+        ${dropZone('cfg-drop', 'Kéo thả hoặc chọn bảng đáp ứng kỹ thuật', '.docx, .doc', '.docx,.doc', true)}
+      </details>
       <div id="cfg-pick"></div>
     </section>
     <section class="card cfg-issues" id="cfg-issues" aria-labelledby="cfg-issues-h" hidden></section>
     <section class="card cfg-editor" id="cfg-editor" aria-labelledby="cfg-editor-h" hidden></section>
-    <div class="actionbar"><a class="btn ghost" href="#/cert/${certId}/1">← Thông tin chung</a>
-      <span class="row tight"><button type="button" class="ghost" id="cfg-use">Dùng làm danh sách thiết bị (bước 2) →</button>
+    <div class="actionbar"><a class="btn ghost" href="#/cert/${certId}/1">${icon('left')} Thông tin chung</a>
+      <span class="row tight"><button type="button" class="ghost" id="cfg-use">Dùng làm danh sách thiết bị (bước 2) ${icon('right')}</button>
       ${S.cert.data.groups.some((g) => g.source?.file && g.source.kind !== 'cfg') ? `<a class="btn" href="#/cert/${certId}/4">Xuất chứng thư ở bước 4</a>` : ''}
       <button type="button" id="cfg-export">Chỉ tải bản cấu hình (.docx)</button></span></div>`;
   bindDrop($('#cfg-drop'), (dt) => cfgUpload([...dt.files]), (input) => cfgUpload([...input.files]));
   $('#cfg-export').addEventListener('click', (e) => withBusy(e.currentTarget, 'Đang tạo file…', cfgExport));
   $('#cfg-use').addEventListener('click', cfgToGroups);
   cfgRender();
+  if (incoming) await cfgUpload(incoming);
 }
 
 function cfgDefaultStts() {
@@ -4405,8 +4446,8 @@ function cfgRender() {
 function cfgRenderFiles() {
   const files = S.cfg.files;
   $('#cfg-file-list').innerHTML = files.map((f) => `
-    <div class="file-row"><span class="badge success">✓ Đã tải lên</span>
-      <div class="grow"><b>📄 ${esc(f.name)}</b><div class="small muted">${f.machines.length ? f.machines.map((m) => esc(`STT ${m.stt} · ${m.title}`)).join(' · ') : '<span class="danger-text">Không thấy máy chính nào</span>'} · ${f.lines.length} dòng</div></div>
+    <div class="file-row"><span class="badge success">${icon('check')} Đã tải lên</span>
+      <div class="grow"><b>${icon('file')} ${esc(f.name)}</b><div class="small muted">${f.machines.length ? f.machines.map((m) => esc(`STT ${m.stt} · ${m.title}`)).join(' · ') : '<span class="danger-text">Không thấy máy chính nào</span>'} · ${f.lines.length} dòng</div></div>
       <button type="button" class="link-btn danger-text" data-cfg-del="${esc(f.sha)}">Xoá file…</button></div>`).join('');
   $$('[data-cfg-del]').forEach((b) => b.addEventListener('click', async () => {
     const f = files.find((x) => x.sha === b.dataset.cfgDel);
@@ -4456,23 +4497,33 @@ function cfgRenderFiles() {
 async function cfgUpload(files) {
   files = files.filter((f) => /\.docx?$/i.test(f.name) && !f.name.startsWith('~$'));
   if (!files.length) return toast('Chỉ hỗ trợ file Word .docx hoặc .doc', true);
+  if (files.length > 20) return toast('Chọn tối đa 20 tệp mỗi lần.', true);
+  if ($('#cfg-busy')) return toast('Đang đọc cấu hình. Vui lòng đợi.', true);
+  const state = S.cfg;
   const fd = new FormData();
   files.forEach((f) => fd.append('files', f, f.name));
   const before = new Set(S.cfg.machines.map((m) => `${m.file}|${m.stt}`));
-  $('#cfg-file-list').insertAdjacentHTML('afterbegin', `<p class="small" id="cfg-busy">⏳ Đang đọc ${files.length} file…</p>`);
+  $('#cfg-file-list').insertAdjacentHTML('afterbegin', `<p class="small" id="cfg-busy">${icon('clock')} Đang đọc ${files.length} tệp…</p>`);
+  S.importing = (S.importing || 0) + 1;
   try {
     const res = await api(`/api/certs/${S.cert.id}/cfg/machines`, { method: 'POST', body: fd });
+    if (S.cfg !== state || !$('#cfg-files')) return;
     cfgSync(res);
     const fresh = S.cfg.machines.filter((m) => !before.has(`${m.file}|${m.stt}`));
     const per = {};
     fresh.forEach((m) => { per[m.file] = (per[m.file] || 0) + 1; });
     if (!S.cfg.stts.length) fresh.filter((m) => per[m.file] === 1).forEach((m) => S.cfg.pick.add(m.stt));
     cfgRender();
+    $('#cfg-more').open = !!res.errors?.length;
     if (res.errors?.length) toast(res.errors.join(' · '), true);
     else toast(`Đã đọc ${files.length} file: ${fresh.length} máy chính. Chọn STT rồi bấm “Tạo bản nháp”.`);
   } catch (e) {
+    if (S.cfg !== state || !$('#cfg-files')) return;
     $('#cfg-busy')?.remove();
+    $('#cfg-more').open = true;
     toast(`Không tải được file cấu hình: ${e.message}`, true);
+  } finally {
+    S.importing--;
   }
 }
 
@@ -4556,18 +4607,18 @@ function cfgRenderIssues() {
     ...cfgFlat(m.children).map((n) => `<option value="${esc(m.id)}|${esc(n.id)}" ${sel === `${m.id}|${n.id}` ? 'selected' : ''}>STT ${esc(m.stt)} · sau “${esc((n.text || '').slice(0, 50))}”</option>`),
   ].join('')).join('');
   box.innerHTML = `
-    <h2 id="cfg-issues-h" class="danger-text">⚠ Cần xử lý: ${un.length ? `${un.length} dòng nguồn chưa có trong bản nháp` : ''}${un.length && warns.length ? ' · ' : ''}${warns.length ? `${warns.length} cảnh báo` : ''}</h2>
+    <h2 id="cfg-issues-h" class="danger-text">${icon('alert')} Cần xử lý: ${un.length ? `${un.length} dòng nguồn chưa có trong bản nháp` : ''}${un.length && warns.length ? ' · ' : ''}${warns.length ? `${warns.length} cảnh báo` : ''}</h2>
     ${un.length ? `<p class="small">Mọi dòng của phần cấu hình phải nằm trong chứng thư. Bấm “thêm vào …” để đưa dòng vào bản nháp (sửa lại sau ở cột giữa), hoặc chọn chỗ khác.</p>
     <ul class="cfg-unplaced">${un.map((s, i) => {
       const t = cfgTarget(s);
       const sel = t ? `${t.m.id}|${t.after?.id || ''}` : '';
       return `<li data-unplaced="${i}">
-        <div class="grow"><div class="cfg-src-text">${esc(s.text)}</div><div class="small muted">📄 ${esc(s.file)} · ${esc(cfgPos(s))}</div></div>
+        <div class="grow"><div class="cfg-src-text">${esc(s.text)}</div><div class="small muted">${icon('file')} ${esc(s.file)} · ${esc(cfgPos(s))}</div></div>
         <span class="row tight"><button type="button" class="small" data-place="${i}">thêm vào ${t ? `STT ${esc(t.m.stt)}${t.after ? ` sau “${esc((t.after.text || '').slice(0, 30))}”` : ''}` : '…'}</button>
         <select class="place" data-place-to="${i}" aria-label="Chỗ thêm dòng “${esc(String(s.text).split('\n')[0].slice(0, 60))}”">${options(sel)}</select></span>
       </li>`;
     }).join('')}</ul>` : ''}
-    ${warns.length ? `<ul class="cfg-warn">${warns.map((w, i) => `<li><span>⚠ ${esc(w)}</span> <button type="button" class="link-btn" data-warn-ok="${i}">Đã xem</button></li>`).join('')}</ul>` : ''}`;
+    ${warns.length ? `<ul class="cfg-warn">${warns.map((w, i) => `<li><span>${icon('alert')} ${esc(w)}</span> <button type="button" class="link-btn" data-warn-ok="${i}">Đã xem</button></li>`).join('')}</ul>` : ''}`;
   $$('[data-place]', box).forEach((b) => b.addEventListener('click', () => {
     const [m, after] = $(`[data-place-to="${b.dataset.place}"]`, box).value.split('|');
     cfgPlace(Number(b.dataset.place), { m, after });
@@ -4603,20 +4654,20 @@ function cfgSourceCol() {
   const byFile = order.map((file) => [file, list.filter((e) => e.s.file === file)]).filter(([, l]) => l.length);
   return byFile.map(([file, l]) => {
     const full = S.cfg.files.find((f) => f.name === file);
-    return `<div class="src-file"><h4>📄 ${esc(file)}</h4>
+    return `<div class="src-file"><h4>${icon('file')} ${esc(file)}</h4>
       <ol class="src-lines">${l.map((e) => {
         const machine = d.machines.find((m) => m.id === e.ids[0]);
         return `<li${machine ? ' class="src-machine"' : ''}><button type="button" class="src-line${e.unplaced ? ' unplaced' : ''}" data-nodes="${esc(e.ids.join(' '))}" data-src="${esc(cfgSrcKey(e.s))}">
           <span class="src-pos">${esc(cfgPos(e.s))}</span><span class="src-text">${esc(e.s.text)}</span>
-          <span class="src-to">${e.unplaced ? '<span class="danger-text">✕ chưa có trong bản nháp</span>' : `→ ${esc(e.ids.map(cfgLabel).join(' · '))}`}</span></button></li>`;
+          <span class="src-to">${e.unplaced ? `<span class="danger-text">${icon('alert')} Chưa có trong bản nháp</span>` : `${icon('right')} ${esc(e.ids.map(cfgLabel).join(' · '))}`}</span></button></li>`;
       }).join('')}</ol>
       ${full ? `<details class="plain"><summary>Toàn văn file (${full.lines.length} dòng)</summary><ol class="src-full">${full.lines.map((t) => `<li>${esc(t)}</li>`).join('')}</ol></details>` : ''}
     </div>`;
   }).join('') || '<p class="muted small">Chưa có dòng nguồn.</p>';
 }
 
-const CFG_TOOLS = [['out', '⇤', 'Lùi ra một cấp (Alt+←)'], ['in', '⇥', 'Thụt vào một cấp (Alt+→)'], ['up', '↑', 'Lên trên (Alt+↑)'], ['down', '↓', 'Xuống dưới (Alt+↓)'],
-  ['add', '＋', 'Thêm dòng bên dưới'], ['del', '✕', 'Xoá dòng']];
+const CFG_TOOLS = [['out', 'outdent', 'Lùi ra một cấp (Alt+←)'], ['in', 'indent', 'Thụt vào một cấp (Alt+→)'], ['up', 'up', 'Lên trên (Alt+↑)'], ['down', 'down', 'Xuống dưới (Alt+↓)'],
+  ['add', 'plus', 'Thêm dòng bên dưới'], ['del', 'trash', 'Xoá dòng']];
 
 function cfgNodeRow(m, n, list, i) {
   const prev = list[i - 1];
@@ -4632,9 +4683,9 @@ function cfgNodeRow(m, n, list, i) {
     </div>
     <div class="cfg-node-meta">
       <label class="check small" title="Dòng có các mục con, kết thúc bằng “Cung cấp bao gồm:”"><input type="checkbox" data-f="intro" ${n.intro ? 'checked' : ''}> <i>Cung cấp bao gồm:</i></label>
-      ${lines.length ? '' : '<button type="button" class="link-btn" data-act="lines">+ dòng phụ</button>'}
+      ${lines.length ? '' : `<button type="button" class="link-btn" data-act="lines">${icon('plus')} Dòng phụ</button>`}
       ${n.source ? '' : '<span class="badge neutral" title="Dòng thêm tay, không có trong file cấu hình">Thêm tay</span>'}
-      <span class="ol-tools">${CFG_TOOLS.map(([a, ico, t]) => `<button type="button" class="icon-btn${a === 'del' ? ' danger-text' : ''}" data-act="${a}" title="${t}" aria-label="${t}: ${esc(name)}" ${can[a] ? '' : 'disabled'}>${ico}</button>`).join('')}</span>
+      <span class="ol-tools">${CFG_TOOLS.map(([a, ico, t]) => `<button type="button" class="icon-btn${a === 'del' ? ' danger-text' : ''}" data-act="${a}" title="${t}" aria-label="${t}: ${esc(name)}" ${can[a] ? '' : 'disabled'}>${icon(ico)}</button>`).join('')}</span>
     </div>
     ${lines.length ? `<textarea class="cfg-lines" data-f="lines" rows="${Math.min(6, lines.length)}" aria-label="Dòng phụ của “${esc(name)}”, mỗi dòng một ý">${esc(lines.join('\n'))}</textarea>` : ''}
   </li>`;
@@ -4647,9 +4698,9 @@ function cfgMachineBlock(m, k, n) {
       <span class="ol-stt" title="STT theo file cấu hình">${esc(m.stt)}</span>
       <input class="ol-name ol-title" data-mf="title" value="${esc(m.title)}" aria-label="Tên máy STT ${esc(m.stt)}">
       <span class="ol-tools">
-        <button type="button" class="icon-btn" data-mact="up" title="Đưa máy lên trên" aria-label="Đưa máy STT ${esc(m.stt)} lên trên" ${k ? '' : 'disabled'}>↑</button>
-        <button type="button" class="icon-btn" data-mact="down" title="Đưa máy xuống dưới" aria-label="Đưa máy STT ${esc(m.stt)} xuống dưới" ${k < n - 1 ? '' : 'disabled'}>↓</button>
-        <button type="button" class="icon-btn danger-text" data-mact="del" title="Bỏ máy khỏi bản nháp" aria-label="Bỏ máy STT ${esc(m.stt)} khỏi bản nháp">✕</button>
+        <button type="button" class="icon-btn" data-mact="up" title="Đưa máy lên trên" aria-label="Đưa máy STT ${esc(m.stt)} lên trên" ${k ? '' : 'disabled'}>${icon('up')}</button>
+        <button type="button" class="icon-btn" data-mact="down" title="Đưa máy xuống dưới" aria-label="Đưa máy STT ${esc(m.stt)} xuống dưới" ${k < n - 1 ? '' : 'disabled'}>${icon('down')}</button>
+        <button type="button" class="icon-btn danger-text" data-mact="del" title="Bỏ máy khỏi bản nháp" aria-label="Bỏ máy STT ${esc(m.stt)} khỏi bản nháp">${icon('trash')}</button>
       </span>
     </div>
     <details class="cfg-mmeta plain"><summary>STT, số lượng, các dòng thông tin của máy</summary>
@@ -4661,7 +4712,7 @@ function cfgMachineBlock(m, k, n) {
       </div>
     </details>
     <ol class="cfg-nodes">${list.map((x, i) => cfgNodeRow(m, x, list, i)).join('')}</ol>
-    <button type="button" class="link-btn" data-mact="add">+ Thêm dòng vào STT ${esc(m.stt)}</button>
+    <button type="button" class="link-btn" data-mact="add">${icon('plus')} Thêm dòng vào STT ${esc(m.stt)}</button>
   </div>`;
 }
 
@@ -4678,7 +4729,7 @@ function cfgRenderEditor() {
       <span class="row tight"><span class="small muted" id="cfg-saved" role="status"></span>
         <button type="button" class="ghost small" id="cfg-sort" ${sorted ? 'disabled title="Các máy đã theo thứ tự STT"' : ''}>Sắp xếp máy theo STT</button></span></div>
     ${S.cfg.engine?.parser === 'stub' || S.cfg.engine?.writer === 'stub' ? '<p class="small muted">Bộ đọc / bộ ghi chứng thư đang là bản thử (stub): kết quả chỉ để thử giao diện.</p>' : ''}
-    <p class="small muted">Bấm một dòng ở bất kỳ cột nào để thấy nó ở hai cột kia. Cột giữa: sửa chữ, số lượng; ⇤ ⇥ đổi cấp (mục con in “- …”), ↑ ↓ đổi thứ tự, ＋ thêm, ✕ xoá (dòng nguồn quay về danh sách đỏ). Phím tắt: Alt + mũi tên.</p>
+    <p class="small muted">Chọn một dòng để đối chiếu cả ba cột. Sửa nội dung và số lượng ở cột giữa. Dùng Alt + phím mũi tên để đổi cấp hoặc sắp xếp.</p>
     <div class="cfg3">
       <section class="cfg-col" aria-labelledby="cfg-src-h"><h3 id="cfg-src-h">Nguồn: file cấu hình</h3><div class="cfg-scroll" id="cfg-src">${cfgSourceCol()}</div></section>
       <section class="cfg-col" aria-labelledby="cfg-tree-h"><h3 id="cfg-tree-h">Bản nháp (sửa được)</h3><div class="cfg-scroll" id="cfg-tree">${d.machines.map((m, k) => cfgMachineBlock(m, k, d.machines.length)).join('') || '<p class="muted small">Bản nháp chưa có máy nào.</p>'}</div></section>
@@ -4938,30 +4989,60 @@ async function cfgExport() {
 }
 
 // the draft as the step-2 device list (groups), so photos, label review and the usual export work on it
-const CFG_FIELD = [[/^model(\s*\/\s*ký mã hiệu)?\s*:/i, 'model'], [/^ký mã hiệu\s*:/i, 'ky_ma_hieu'], [/^nhãn hiệu\s*:/i, 'nhan_hieu'],
-  [/^hãng,? nước chủ sở hữu\s*:/i, 'chu_so_huu'], [/^hãng (sản xuất|sx)[^:]*:/i, 'hang_sx'], [/^(xuất xứ|nước (sản xuất|sx))\s*:/i, 'nuoc_sx']];
-function cfgFields(lines) {
-  const out = {};
+const CFG_FIELD = [
+  [/^model(\/ký mã hiệu)?$/, 'model'], [/^(ký )?mã hiệu$/, 'ky_ma_hieu'], [/^ref( no\.?)?$/, 'ref'],
+  [/^(ký mã hiệu|model)\/(mã sản phẩm|ref)$/, 'model_ref'],
+  [/^nhãn hiệu$/, 'nhan_hieu'], [/^hãng,? nước chủ sở hữu$/, 'chu_so_huu'],
+  [/^hãng (sản xuất|sx)/, 'hang_sx'], [/^(xuất xứ|nước (sản xuất|sx))$/, 'nuoc_sx'],
+];
+function cfgFields(lines, label) {
+  const out = { dong_them: [] };
+  const refs = new Set();
   for (const line of lines || []) {
-    const hit = CFG_FIELD.find(([re]) => re.test(line));
-    if (hit && !out[hit[1]]) out[hit[1]] = line.replace(/^[^:]*:\s*/, '').trim();
+    const kv = line.match(/^([^:：]+)[:：](.*)$/);
+    const key = (kv?.[1] || '').normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s*\/\s*/g, '/')
+      .replace(/ (máy|thiết bị) chính$/, '');
+    const field = CFG_FIELD.find(([re]) => re.test(key))?.[1];
+    const value = kv?.[2].trim();
+    if (!field || !value) {
+      out.dong_them.push(line);
+    } else if (field === 'model_ref') {
+      // Only paired headings imply two values. A slash in an ordinary model is part of its name.
+      const slash = value.lastIndexOf('/');
+      const paired = slash > 0 && slash < value.length - 1;
+      const modelField = key.startsWith('model') ? 'model' : 'ky_ma_hieu';
+      out[modelField] ||= paired ? value.slice(0, slash).trim() : value;
+      if (paired) refs.add(value.slice(slash + 1).trim());
+    } else if (field === 'ref') {
+      refs.add(value);
+    } else {
+      out[field] ||= value;
+    }
   }
+  out.model ||= out.ky_ma_hieu || label?.model || '';
+  out.ref = [...refs].join('; ') || label?.ref || '';
   return out;
 }
 function cfgGroup(m) {
   const units = Math.max(1, Number(m.qty?.n) || 1);
-  const head = cfgFields(m.lines);
-  const nodes = cfgFlat(m.children, []).filter((n, i) => !(i === 0 && (n.main || /^máy chính$/i.test((n.text || '').trim()))));
+  const head = cfgFields(m.lines, m.label);
+  const nodes = cfgFlat(m.children);
+  if (nodes[0]?.main || /^máy chính$/i.test((nodes[0]?.text || '').trim())) {
+    const body = nodes.shift();
+    const f = cfgFields(body.lines, body.label);
+    head.model ||= f.model;
+    head.ky_ma_hieu ||= f.ky_ma_hieu;
+    head.ref ||= f.ref;
+  }
   const phu_kien = nodes.map((n, i) => {
-    const f = cfgFields(n.lines);
+    const f = cfgFields(n.lines, n.label);
     const per = cfgNum(n.qty?.per_machine) ?? (n.qty?.n != null ? n.qty.n / units : 1);
-    const model = f.model || f.ky_ma_hieu || '';
+    const { model, ref, dong_them } = f; // A REF can identify a consumable without implying a serial number.
     return { key: `a${i + 1}`, ten: ['', '- ', '+ '][Math.min(3, n.level) - 1] + (n.text || ''), ghi_chu: '', sl_moi_may: per, don_vi: n.qty?.unit || 'cái',
-      co_tem: !!model, tem_src: 'cfg', cong_thuc: '', ky_ma_hieu: f.ky_ma_hieu || '', ref: '', lot: '', sn_doc: [], model, hang: f.hang_sx || '', nuoc: f.nuoc_sx || '',
-      ...(model ? { truong: ['model', 'sn', 'year', 'maker', 'country'], nhan_dien: '' } : {}),
-      dong_them: (n.lines || []).filter((l) => !CFG_FIELD.some(([re]) => re.test(l))) };
+      co_tem: !!model, tem_src: 'cfg', cong_thuc: '', ky_ma_hieu: f.ky_ma_hieu || '', ref, lot: '', sn_doc: [], model, hang: f.hang_sx || '', nuoc: f.nuoc_sx || '',
+      ...(model ? { truong: ['model', 'sn', 'year', 'maker', 'country'], nhan_dien: '' } : {}), dong_them };
   });
-  const item = { ...newItem(m.title || ''), key: head.model || m.title || '', model: head.model || '', ky_ma_hieu: head.ky_ma_hieu || '', nhan_hieu: head.nhan_hieu || '',
+  const item = { ...newItem(m.title || ''), key: head.model || head.ref || m.title || '', model: head.model, ref: head.ref, ky_ma_hieu: head.ky_ma_hieu || '', nhan_hieu: head.nhan_hieu || '',
     hang_sx: head.hang_sx || '', chu_so_huu: head.chu_so_huu || '', nuoc_sx: head.nuoc_sx || '', don_vi: m.qty?.unit || 'cái', phu_kien };
   const src = m.source || {};
   const g = { id: uid('g'), model_key: item.key, item, units, source: { file: src.file || '', stt: String(m.stt || ''), kind: 'cfg', cfg: m.id }, overrides: {}, cells: {}, tray: [] };
