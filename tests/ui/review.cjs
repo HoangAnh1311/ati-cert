@@ -62,3 +62,56 @@ test('one source picker automatically hands technical tables to the correct draf
   assert.equal(doc.querySelector('#import-drop'), null);
 });
 
+test('64 rows × 10 units: certificate first, photos and controls in the same row, appendix intact', async t => {
+  const { run, doc } = setup(t);
+  await run('renderReview()');
+  const rows = doc.querySelectorAll('table.matrix tbody tr');
+  assert.equal(rows.length, 64);
+  assert.equal(rows[0].cells.length, 1);
+  assert.match(rows[0].querySelector('[data-output]').textContent, /SN: TEST123/);
+  assert.equal(rows[0].querySelector('[data-qty]').textContent, '10 Bộ');
+  assert.equal(rows[0].querySelectorAll('.evidence .unit-slot').length, 10);
+  assert.equal(rows[0].querySelector('details').open, false);
+  assert.equal(rows[1].querySelectorAll('.field-choice button').length, 2);
+  assert.equal(rows[1].querySelectorAll('.issue').length, 0);
+  assert.equal(rows[63].querySelectorAll('.cell').length, 0);
+  rows[0].querySelector('details').open = true;
+  rows[0].querySelector('[data-slot="9"]').click();
+  assert.equal(doc.querySelector('select[name=move]').value, 'main|9');
+  doc.querySelector('input[name=sn]').value = 'USER123';
+  doc.querySelector('[data-act=ok]').click();
+  assert.equal(run('d.chips[g.cells.main[9][0]].sn'), 'USER123');
+  assert.ok(doc.querySelector('#evidence-g-main').open);
+  await run('S.step=4; renderPreview()');
+  assert.equal(doc.querySelectorAll('.result th').length, 3);
+  assert.equal(doc.querySelectorAll('.sn-grid th').length, 8);
+  assert.equal(doc.querySelectorAll('.sn-grid .mono').length, 30);
+  assert.equal(doc.querySelector('.sn-grid tr:last-child .mono:last-child').textContent, 'SN1029');
+  doc.querySelector('#row-g-a0 [data-fix-key]').click();
+  await run('S.step=3; renderReview()');
+  assert.ok(doc.querySelector('#evidence-g-a0').open);
+  assert.match(read('styles.css'), /table\.matrix \{ table-layout: fixed; width: 100%/);
+  assert.match(read('styles.css'), /\.unit-grid .*minmax\(min\(100%, 214px\)/);
+});
+
+test('mixed old photos: isolate conflicting model, never turn a rejected number into a serial', async t => {
+  const { run, doc } = setup(t);
+  await run(`
+    S.images = ['a','b'].map(id=>({id, status:'done', group_id:'g', filename:id+'.jpg',
+      ai:{kind:'main',photo:'tem',sn:'UNPROVED123',lot:'12',ref:'FALSE_REF'}}));
+    S.seq={g:{proof:{a:{sn:['UNPROVED123'],lot:'12',ref:'',rows:['a0']},b:{sn:[],lot:'',ref:'',rows:[]}}}};
+    g.cells.main[0]=['old']; d.placed={a:'old', b:'old'};
+    d.chips.old={id:'old',kind:'main',src:'ai',images:['a','b'],sn:'UNPROVED123',lot:'12',ref:'FALSE_REF',ai0:{lot:''}};
+    renderReview()`);
+  assert.equal(run('g.tray[0]'), 'old');
+  assert.equal(run('d.chips.old.lot'), '');
+  assert.equal(run('d.chips.old.ref'), '');
+  assert.equal(run('d.placed.b'), 'skip');
+  assert.equal(run('g.cells.main[0].length'), 0);
+  const row = doc.querySelector('#evidence-g-main');
+  assert.doesNotMatch(row.textContent, /UNPROVED123|FALSE_REF/);
+  row.querySelector('[data-cand-view=b]').click();
+  doc.querySelector('[data-act=make]').click();
+  for (const field of ['sn','lot','ref']) assert.equal(doc.querySelector(`input[name=${field}]`).value, '');
+  assert.equal(run('syncChips()'), false);
+});

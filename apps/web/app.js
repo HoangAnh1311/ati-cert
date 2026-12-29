@@ -68,7 +68,7 @@ function toast(msg, bad = false, action = null) {
   x.type = 'button';
   x.className = 'toast-x';
   x.setAttribute('aria-label', 'Đóng thông báo');
-  x.textContent = '✕';
+  x.innerHTML = icon('close');
   x.addEventListener('click', () => { el.hidden = true; });
   el.append(x);
   el.className = 'toast' + (bad ? ' bad' : '');
@@ -312,11 +312,11 @@ async function pollHealth() {
       }
     }
     const el = $('#ai-status');
-    const text = h.vision ? `AI sẵn sàng${h.queue ? ` · chờ đọc ${h.queue}` : ''}` : '⚠ AI đang khởi động';
+    const text = h.vision ? `AI sẵn sàng${h.queue ? ` · chờ đọc ${h.queue}` : ''}` : 'AI đang khởi động';
     if (el.textContent !== text && !h.vision !== el.classList.contains('warn')) announce(text);
     el.className = 'ai-status ' + (h.vision ? 'ok' : 'warn');
     el.textContent = text;
-    el.title = h.vision_concurrency ? `AI đọc song song ${h.vision_concurrency} ảnh` : '';
+    el.title = h.vision_concurrency ? `Gửi tối đa ${h.vision_concurrency} yêu cầu đọc ảnh cùng lúc` : '';
   } catch (_) { /* ignore */ }
   setTimeout(pollHealth, 15000);
 }
@@ -1759,7 +1759,16 @@ function rowModel(g, key, exceptId) {
 
 function wrongModel(g, chip, key) {
   const want = expectedModel(g, key) || rowModel(g, key, chip.id);
-  return chip.model && want && !modelLike(chip.model, want) ? want : '';
+  if (!chip.model || !want || modelLike(chip.model, want)) return '';
+  // The label may print the product code as Model. Only a unique exact REF
+  // can clear this mismatch; never bypass a reviewer's explicit model.
+  const read = normSn(chip.model);
+  if (read.length >= 4 && !g.overrides?.[key]?.model) {
+    const parts = [g.item, ...(g.item.phu_kien || [])];
+    const hits = parts.filter((p) => String(p.ref || '').split(/[;,\n]+/).some((v) => normSn(v) === read));
+    if (hits.length === 1 && (hits[0] === g.item ? 'main' : hits[0].key) === key) return '';
+  }
+  return want;
 }
 
 function pickColumn(g, key, unit) {
@@ -1786,11 +1795,68 @@ function mergeChip(g, fromId, intoId) {
   removeChip(g, fromId);
 }
 
+// Recheck saved placements too: old drafts may combine two photos with the same number but different models.
+function checkPlacements(g) {
+  const proof = S.seq?.[g.id]?.proof;
+  if (!proof) return false;
+  const d = S.cert.data;
+  let changed = false;
+  for (const id of groupChipIds(g)) {
+    const chip = d.chips[id];
+    if (!chip || chip.src !== 'ai' || chip.userConfirmed) continue;
+    const row = chipRow(g, id);
+    const images = chip.images || [];
+    const sources = images.map(k => proof[k]).filter(Boolean);
+    if (!sources.length) continue;
+    const matching = sources.filter(p => !row || chip.userMoved || !p.rows.length || p.rows.includes(row));
+    for (const key of ['ref', 'lot']) {
+      if (!chip[key] || (chip.ai0?.[key] && chip.ai0[key] !== chip[key])) continue;
+      if (!matching.some(p => normSn(p[key]) === normSn(chip[key]))) {
+        chip[key] = '';
+        changed = true;
+      }
+    }
+    if (!chip.sn || (chip.ai0?.sn && chip.ai0.sn !== chip.sn)) continue;
+    const supports = p => p.sn.some(s => normSn(s) === normSn(chip.sn));
+    if (matching.some(supports)) continue;
+    if (sources.length < images.length) continue;
+    if (!sources.some(supports)) {
+      // Leave each image available for inspection. An unmarked number is not an editable default.
+      removeChip(g, id, true);
+      for (const imgId of images) {
+        if (d.placed[imgId] !== id) continue;
+        d.placed[imgId] = groupChipIds(g).find(k => d.chips[k]?.images.includes(imgId)) || 'skip';
+      }
+      changed = true;
+    } else if (row) {
+      // An unrelated shot used to be appended only because its predicted SN was similar.
+      chip.images = images.filter(imgId => {
+        if (supports(proof[imgId])) return true;
+        if (d.placed[imgId] === id) d.placed[imgId] = groupChipIds(g).find(k => k !== id && d.chips[k]?.images?.includes(imgId)) || 'skip';
+        return false;
+      });
+      for (const col of g.cells[row]) {
+        const pos = col.indexOf(id);
+        if (pos >= 0) col.splice(pos, 1);
+      }
+      chip.wrongModel = expectedModel(g, row) || kindName(g, row);
+      g.tray.push(id);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function syncChips() {
   const d = S.cert.data;
   let changed = false;
   d.placedAt ||= {};
   d.userSkip ||= {};
+  const supported = new Set();
+  for (const img of S.images) {
+    const p = proofOf(img);
+    for (const sn of p?.sn || []) supported.add(JSON.stringify([img.group_id, kindOf(img), normSn(sn)]));
+  }
   for (const img of S.images) {
     if (img.status !== 'done') continue;
     if (d.placed[img.id]) {
@@ -1800,7 +1866,7 @@ function syncChips() {
       const chip = d.chips[d.placed[img.id]];
       const refused = oldFuse !== fuseSig(img) && chip && !touched(chip) && normSn(chip.sn) === normSn(chip.ai0?.sn);
       if (Number(attempt) === (img.attempt || 0) && !refused) {
-        const kind = seqOf(img)?.kind || '';
+        const kind = seqOf(img)?.kind ? kindOf(img) : '';
         const same = oldKind === null ? !kind || kind === img.ai?.kind : kind === oldKind;
         const g0 = d.groups.find((x) => x.id === img.group_id);
         if (!same && kind && g0?.item && !touched(chip) && chipRow(g0, chip.id) !== kind) reseat(g0, chip, kind, seqOf(img));
@@ -1816,6 +1882,13 @@ function syncChips() {
     if (!g || !g.item) continue;
     ensureCells(g);
     const ai = { ...(img.ai || {}), kind: kindOf(img) };
+    const proof = proofOf(img);
+    if (proof) {
+      ai.ref = proof.ref;
+      ai.lot = proof.lot;
+      ai.sn = proof.sn[0] || '';
+      if (proof.rows.length && !proof.rows.includes(ai.kind)) ai.kind = 'other';
+    }
     d.placedAt[img.id] = placeSig(img);
     if (ai.kind === 'none' || !ai.sn) {
       d.placed[img.id] = 'skip';
@@ -1824,32 +1897,17 @@ function syncChips() {
     }
     const rowKeys = labeledRows(g).map((r) => r.key);
     const fu = fuseOf(img);
-    const sns = fu?.sn || (ai.sn_list?.length ? ai.sn_list : [ai.sn]);
+    const sns = proof ? proof.sn.map((sn, i) => {
+      const fused = fu?.sn?.[i];
+      return fused && supported.has(JSON.stringify([g.id, ai.kind, normSn(fused)])) ? fused : sn;
+    }) : fu?.sn || (ai.sn_list?.length ? ai.sn_list : [ai.sn]);
     let firstChip = null;
     sns.forEach((sn, i) => {
       const unit = i === 0 ? img.unit : -1;
       const flag = fu?.flag?.[i] || '';
       const groupChips = groupChipIds(g).map((id) => d.chips[id]).filter(Boolean);
-      const sameType = (c) => c.kind === ai.kind || chipRow(g, c.id) === ai.kind;
+      const sameType = (c) => (chipRow(g, c.id) || c.kind) === ai.kind;
       let chip = sn ? groupChips.find((c) => normSn(c.sn) === normSn(sn) && sameType(c)) : null;
-      const sameSn = !chip && sn ? groupChips.find((c) => normSn(c.sn) === normSn(sn)) : null;
-      if (sameSn) {
-        const row = chipRow(g, sameSn.id);
-        const known = (k) => k && rowKeys.includes(k);
-        if (!known(ai.kind) || (row && known(row))) {
-          chip = sameSn;
-        } else if (!row && !known(sameSn.kind)) {
-          chip = sameSn;
-          chip.kind = ai.kind;
-          delete chip.dupOf;
-          const want = wrongModel(g, chip, ai.kind);
-          const col = want ? -1 : pickColumn(g, ai.kind, unit);
-          if (col >= 0) {
-            g.tray = g.tray.filter((id) => id !== chip.id);
-            g.cells[ai.kind][col].push(chip.id);
-          }
-        }
-      }
       if (chip) {
         if (!chip.images.includes(img.id)) chip.images.push(img.id);
         if (chip.src === 'ai' && !flag && (ai.confidence ?? 0) > (chip.conf ?? 0)) {
@@ -1860,7 +1918,11 @@ function syncChips() {
           chip.conf = Math.min(chip.conf ?? 0, 0.55);
           if (!(chip.check || '').includes(flag)) chip.check = [chip.check, flag].filter(Boolean).join('; ');
         }
-        for (const f of ['model', 'year', 'maker', 'country', 'ref', 'lot']) chip[f] ||= ai[f] || '';
+        if (!touched(chip)) for (const f of ['model', 'year', 'maker', 'country', 'ref', 'lot']) {
+          if (chip[f] || !ai[f]) continue;
+          chip[f] = ai[f];
+          if (chip.ai0 && f in chip.ai0) chip.ai0[f] = ai[f];
+        }
       } else {
         const suspect = groupChips.find((c) => c.sn && looseSn(c.sn) === looseSn(sn));
         chip = {
@@ -1894,9 +1956,9 @@ function syncChips() {
   }
   for (const img of S.images) {
     if (d.placed[img.id] !== 'skip' || d.userSkip[img.id] || img.ai?.sn) continue;
-    const sn = fuseOf(img)?.attach || droppedSn(img);
+    const sn = fuseOf(img)?.attach;
     const g = sn && d.groups.find((x) => x.id === img.group_id);
-    const chip = g?.item && groupChipIds(g).map((id) => d.chips[id]).find((c) => c?.sn && normSn(c.sn) === normSn(sn));
+    const chip = g?.item && groupChipIds(g).map((id) => d.chips[id]).find((c) => c?.sn && normSn(c.sn) === normSn(sn) && chipRow(g, c.id) === kindOf(img));
     if (!chip) continue;
     chip.images.push(img.id);
     d.placed[img.id] = chip.id;
@@ -1919,9 +1981,14 @@ function syncChips() {
     }
   }
   for (const g of d.groups) {
+    if (g.item && checkPlacements(g)) changed = true;
     const facts = S.seq?.[g.id]?.facts;
     if (!facts || !g.item) continue;
-    const next = JSON.stringify(facts);
+    const proof = S.seq[g.id].proof;
+    const next = JSON.stringify(Object.fromEntries(Object.entries(facts).map(([row, list]) => [row, list.filter(f => {
+      const p = proof?.[f.image];
+      return !d.userSkip[f.image] && (!p?.rows.length || p.rows.includes(row));
+    })])));
     if (JSON.stringify(g.facts || {}) !== next) { g.facts = JSON.parse(next); changed = true; }
   }
   if (changed) save();
@@ -1946,8 +2013,6 @@ function kindLabel(chip) {
   const g = S.cert.data.groups.find((x) => groupChipIds(x).includes(chip.id));
   return g && chip.kind && chip.kind !== 'other' ? kindName(g, chip.kind) : '';
 }
-
-const droppedSn = (img) => img.ai?.dropped_sn || ((img.ai?.check || '').match(/Bỏ SN (\S+): không có ký hiệu/) || [])[1] || '';
 
 function removeChip(g, chipId, quiet = false) {
   for (const cols of Object.values(g.cells)) for (const col of cols) {
@@ -2018,62 +2083,20 @@ function answerTem(g, key, yes) {
   undoable(yes ? `Đã thêm dòng SN cho “${accName(acc)}”` : `Không ghi SN cho “${accName(acc)}”`, snap);
 }
 
-const candNum = (img) => (img.ai?.sn || img.ai?.sn_list?.[0] || droppedSn(img) || ((img.ai?.check || '').match(/Bỏ SN (\S+?):/) || [])[1] || '').replace(/\s+/g, '');
+const candNum = (img) => S.cert.data.userSkip?.[img.id] && img.ai?.photo === 'tem'
+  ? proofOf(img)?.sn?.[0] || '' : '';
 
-// skipped photos the AI tied to this row (same kind or same model), grouped by the number read on them
+// An unnumbered photo is evidence to inspect, not a serial or a group of identical labels.
 function rowCandidates(g, key) {
   const d = S.cert.data;
-  const used = groupChipIds(g).filter((id) => chipRow(g, id)).map((id) => normSn(d.chips[id]?.sn)).filter(Boolean);
-  const want = expectedModel(g, key);
-  const byNum = new Map();
-  for (const img of S.images) {
-    if (img.group_id !== g.id || img.status !== 'done' || d.placed[img.id] !== 'skip') continue;
-    const ai = img.ai || {};
-    const sameModel = want && normSn(want).length >= 4 && normSn(ai.model).length >= 4 && modelLike(ai.model, want);
-    if (ai.kind !== key && !sameModel) continue;
-    const num = candNum(img);
-    const k = normSn(num);
-    if (k && used.some((u) => u.startsWith(k) || k.startsWith(u))) continue;
-    const c = byNum.get(k) || { num, imgs: [], user: false };
-    c.imgs.push(img);
-    if (d.userSkip?.[img.id]) c.user = true;
-    byNum.set(k, c);
-  }
-  // "CN-…-AJ2W" and "CN-…-AJ2W-A02" are one label read twice: keep the shorter number
-  const keys = [...byNum.keys()].filter(Boolean).sort((a, b) => a.length - b.length);
-  for (const k of keys) {
-    const base = keys.find((x) => x !== k && x.length >= 6 && k.startsWith(x) && byNum.has(x));
-    if (!base || !byNum.has(k)) continue;
-    const into = byNum.get(base);
-    into.imgs.push(...byNum.get(k).imgs);
-    into.user &&= byNum.get(k).user;
-    byNum.delete(k);
-  }
-  return [...byNum.values()].sort((a, b) => (!!b.num - !!a.num) || (a.user - b.user) || b.imgs.length - a.imgs.length);
-}
-
-function useCandidate(g, key, cand, sn = cand.num, unit = null) {
-  const d = S.cert.data;
-  const snap = snapshotCert();
-  const ai = cand.imgs[0].ai || {};
-  const chip = {
-    id: uid('c'), sn: sn.replace(/\s+/g, ''), model: ai.model || '', year: ai.year || '', maker: ai.maker || '', country: ai.country || '',
-    ref: ai.ref || '', lot: ai.lot || '', product: ai.product || '', images: cand.imgs.map((i) => i.id), conf: 1, src: 'manual', kind: key, userConfirmed: true, modelChecked: true,
-  };
-  d.chips[chip.id] = chip;
-  for (const img of cand.imgs) {
-    d.placed[img.id] = chip.id;
-    (d.placedAt ||= {})[img.id] = img.attempt || 0;
-    delete d.userSkip?.[img.id];
-  }
-  let col = unit ?? pickColumn(g, key, -1);
-  if (col < 0) col = 0;
-  g.cells[key][col].push(chip.id);
-  save();
-  renderReview();
-  const row = labeledRows(g).find((r) => r.key === key);
-  undoable(`Đã dùng ${chip.sn} làm SN · ${row?.ten || ''} · Máy ${col + 1}`, snap);
-  return chip;
+  const want = normSn(expectedModel(g, key));
+  return S.images.filter((img) => {
+    if (img.group_id !== g.id || img.status !== 'done' || d.placed[img.id] !== 'skip' || d.userSkip?.[img.id]) return false;
+    if (notLabel(img)) return false;
+    const kind = kindOf(img);
+    if (kind && kind !== 'other' && kind !== 'none') return kind === key;
+    return want.length >= 4 && [img.ai?.model, img.ai?.ref].some(code => normSn(code) === want);
+  });
 }
 
 async function retryImages(imgs, limit = 6) {
@@ -2944,7 +2967,10 @@ async function uploadOne(p) {
   try {
     p.stage = 'Đang nén…';
     paintUnit(p.groupId, p.unit);
-    p.sha ||= await fileHash(p.file);
+    if (!p.sha) {
+      try { p.sha = await fileHash(p.file); }
+      catch { throw Object.assign(new Error('Không đọc được ảnh trên máy. Hãy chọn lại ảnh.'), { local: true }); }
+    }
     p.exif ??= await exifTime(p.file);
     p.blob ||= await compress(p.file);
     const sameAsOriginal = p.blob === p.file;
@@ -2978,7 +3004,7 @@ async function uploadOne(p) {
     }
     startPolling();
   } catch (e) {
-    const transient = !e.status || e.status >= 500 || e.status === 408 || e.status === 429;
+    const transient = !e.local && (!e.status || e.status >= 500 || e.status === 408 || e.status === 429);
     p.pct = 0;
     if (transient && (UP.offline || !navigator.onLine)) {
       outcome = 'retry';
@@ -3304,79 +3330,143 @@ async function autoDetectModels() {
 
 // ---------------- step 3: review ----------------
 
-const LEGEND = '<span class="legend small" aria-label="Chú thích"><span class="success-text">✓ Đủ</span><span class="warning-text">⚠ Cần xem</span><span class="danger-text">✕ Thiếu / Sai</span><span class="info-text">✦ AI gợi ý</span><span class="neutral-text">✎ Nhập tay</span></span>';
+function certificateLines(lines) {
+  return lines.map(([text, style]) => `<div class="line">${style === true ? `<b>${esc(text)}</b>` : style === 'italic' ? `<i>${esc(text)}</i>` : esc(text)}</div>`).join('');
+}
+
+function certificateHead({ info = {}, count_label }) {
+  return `<h1>CHỨNG THƯ GIÁM ĐỊNH</h1>
+    <div class="center">Số: ${esc(info.so)} · Ngày: ${esc(info.ngay)}</div>
+    <h3>THÔNG TIN CHUNG</h3>
+    <table class="info">
+      <tr><td>Đơn vị yêu cầu giám định:</td><td><b>${esc(info.don_vi)}</b></td></tr>
+      <tr><td>Tên hàng:</td><td>${esc(info.ten_hang)}</td></tr>
+      <tr><td>Số lượng:</td><td>${esc(count_label)}</td></tr>
+      <tr><td>Nội dung yêu cầu giám định:</td><td>${esc(info.noi_dung)}</td></tr>
+    </table>
+    <h3>KẾT QUẢ GIÁM ĐỊNH</h3>
+    <p>Theo yêu cầu của ${esc(info.cong_ty_yc || info.don_vi)}, chúng tôi - Giám định viên đã tiến hành kiểm tra thực tế toàn bộ hàng hóa nêu trên. Kết quả như sau:</p>
+    <p><b>Bao bì:</b> ${esc(info.bao_bi)}</p>
+    <p><b>${esc(info.de_muc_kq)}</b></p>`;
+}
+
+function serialTable(sns) {
+  const rows = [];
+  for (let start = 0; start < sns.length; start += 4) {
+    rows.push(`<tr>${sns.slice(start, start + 4).map((sn, i) =>
+      `<td>${start + i + 1}</td><td class="mono">${esc(sn || '—')}</td>`).join('')}</tr>`);
+  }
+  return `<table class="sn-grid"><thead><tr>${'<th>STT</th><th>Serial</th>'.repeat(4)}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+}
+
+function certificateEnd({ info = {}, appendix }) {
+  return `<p><b>Tình trạng:</b> ${esc(info.tinh_trang)}</p>
+    <table class="info">
+      <tr><td>Địa điểm giám định:</td><td>${esc(info.dia_diem)}</td></tr>
+      <tr><td>Thời gian giám định:</td><td>${esc(info.thoi_gian)}</td></tr>
+    </table>
+    <table class="info signatures"><tr>
+      <td class="center"><b>GIÁM ĐỊNH VIÊN</b><br><br><br>${esc(info.gdv)}</td>
+      <td class="center"><b>GIÁM ĐỐC</b><br><br><br>${esc(info.giam_doc)}</td>
+    </tr></table>
+    ${appendix?.length ? `<h2 class="center appendix-title">PHỤ LỤC SERIAL NUMBER</h2>
+      ${appendix.map((a) => `<div class="appendix-item"><b>${esc(a.title)}</b>${a.code ? `<div>${esc(a.code)}</div>` : ''}
+        ${serialTable(a.sns)}</div>`).join('')}` : ''}`;
+}
 
 function renderReview() {
   syncChips();
   const d = S.cert.data;
   const focusKey = document.activeElement?.dataset?.focus;
   const scrollY = window.scrollY;
+  const expanded = new Set($$('#step details[open][id]').map(el => el.id));
   const waiting = S.images.filter((i) => i.status === 'pending' || i.status === 'analyzing').length;
   $('#step').innerHTML = `
-    <div class="hint">
-      <details class="plain"><summary>Cách xếp tem</summary><ul class="small">
-        <li>Kéo tem vào đúng ô hoặc chọn “Chuyển tới…”.</li>
-        <li>Thứ tự SN trong chứng thư = thứ tự cột từ trái sang phải (trong một ô thì từ trên xuống).</li>
-        <li>Kiểm tra các giá trị khác nhau giữa tem và hồ sơ trước khi xuất.</li>
-        <li>Bộ lọc “Cần xử lý” chỉ hiện các dòng thiếu/thừa tem hoặc cần quyết định.</li>
-        <li>Bàn phím: Tab tới tem, Enter để mở, Delete để xoá (có hoàn tác).</li>
-      </ul></details>
-    </div>
-    ${waiting ? `<div class="banner info" role="status">⏳ AI còn đang đọc ${waiting} ảnh, bảng sẽ tự cập nhật.</div>` : ''}
-    ${d.groups.map((g, i) => reviewCard(g, i)).join('') || '<div class="card muted">Chưa có thiết bị.</div>'}
+    <article class="doc review-doc">
+      <div class="row spread review-intro"><b>Bản nháp</b>
+        <span class="small muted" id="review-state" role="status">Đang cập nhật nội dung…</span>
+        <button type="button" id="review-info" class="link-btn">Sửa thông tin chung</button>
+      </div>
+      <div id="review-head">${certificateHead({info:d.info, count_label:d.info?.so_luong})}</div>
+      ${waiting ? `<div class="banner info" role="status">AI còn đang đọc ${waiting} ảnh.</div>` : ''}
+      ${d.groups.map((g, i) => reviewCard(g, i)).join('') || '<div class="muted">Chưa có thiết bị.</div>'}
+      <div id="review-end"></div>
+    </article>
     <div class="actionbar">
-      <a class="btn ghost back" href="#/cert/${S.cert.id}/2">←<span class="back-lbl"> Thiết bị & ảnh</span></a>
-      <a class="btn" href="#/cert/${S.cert.id}/4">Tiếp tục: xem trước & xuất →</a>
+      <a class="btn ghost back" href="#/cert/${S.cert.id}/2">${icon('left')}<span class="back-lbl"> Thiết bị & ảnh</span></a>
+      <a class="btn" href="#/cert/${S.cert.id}/4">Xem trước & xuất ${icon('right')}</a>
     </div>`;
+  $('#review-info').addEventListener('click', () => infoDialog(renderReview));
+  $$('#step details[id]').forEach(el => { if (expanded.has(el.id)) el.open = true; });
   d.groups.forEach(bindReview);
-  if (S.focusRow) {
-    const tr = $(`[data-review="${S.focusRow.group}"] tr[data-key="${CSS.escape(S.focusRow.key)}"]`);
-    S.focusRow = null;
-    if (tr) {
-      tr.scrollIntoView({ block: 'center' });
-      tr.classList.add('pulse');
-      $('.rowhead button', tr)?.focus({ preventScroll: true });
-    }
-  } else if (focusKey) {
+  if (!S.focusRow && focusKey) {
     window.scrollTo(0, scrollY);
     $(`[data-focus="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
   }
-  fillReviewChecks();
+  return fillReviewChecks();
 }
 
 let checksSeq = 0;
 async function fillReviewChecks() {
   const seq = ++checksSeq;
-  await saveNow();
-  const p = await api(`/api/certs/${S.cert.id}/preview`).catch(() => null);
-  if (!p || seq !== checksSeq || S.step !== 3) return;
+  const cert = S.cert;
+  const stale = () => seq !== checksSeq || S.step !== 3 || S.cert !== cert;
+  let p;
+  try {
+    await saveNow({ strict: true });
+    if (stale()) return;
+    p = await api(`/api/certs/${cert.id}/preview`);
+  } catch {
+    if (stale()) return;
+    $('#review-state').innerHTML = '<button type="button" class="ghost small">Chưa cập nhật được bản nháp. Thử lại</button>';
+    $('#review-state button').onclick = fillReviewChecks;
+    return;
+  }
+  if (stale()) return;
+  $('#review-state').textContent = 'Mở “Đối chiếu tem” dưới từng dòng để kiểm tra ảnh.';
+  $('#review-head').innerHTML = certificateHead(p);
+  $('#review-end').innerHTML = certificateEnd(p);
   for (const row of p.rows) {
-    const card = $(`[data-review="${row.group_id}"]`);
-    const el = card && $(`[data-checks="${row.key}"]`, card);
+    const card = $(`[data-review="${CSS.escape(row.group_id)}"]`);
+    const el = card && $(`[data-checks="${CSS.escape(row.key)}"]`, card);
     if (!el) continue;
-    const g = S.cert.data.groups.find((x) => x.id === row.group_id);
-    const cands = g ? rowCandidates(g, row.key).reduce((n, c) => n + c.imgs.length, 0) : 0;
-    const issues = (row.issues || []).filter((x) => !/ SN\)$/.test(x.text));
-    el.innerHTML = checkTags(row.checks, true, { group: row.group_id, row: row.key, cands }, issues);
+    const count = (row.checks || []).find(c => c.field === 'SN');
+    const issues = (row.issues || []).filter((x) => !count || !/ SN\)$/.test(x.text));
+    el.innerHTML = checkTags(row.checks, { group: row.group_id, row: row.key }, issues);
     const tr = el.closest('tr');
-    const hasIssue = issues.length > 0;
+    $('[data-output]', tr).innerHTML = certificateLines(row.lines);
+    $('[data-qty]', tr).textContent = row.qty;
+    const hasIssue = issues.length > 0 || !!tr.querySelector('.chip.st-warning, .chip.st-danger, [data-tem-yes]');
     tr?.classList.toggle('has-issue', hasIssue);
-    const pill = tr && $('[data-pill]', tr);
-    if (pill && tr.classList.contains('done')) pill.outerHTML = statusBadgeHtml(hasIssue ? ['warning', '⚠ Cần xem'] : ['success', '✓ Đủ'], 'data-pill');
+    const pill = $('[data-pill]', tr);
+    if (pill && count) {
+      const [n, need] = count.value.split('/').map(Number);
+      tr.classList.toggle('done', n === need);
+      tr.classList.toggle('open', n !== need);
+      pill.outerHTML = snBadge(n, need, hasIssue);
+    }
   }
   for (const card of $$('[data-review]')) updateReviewProgress(card);
+  if (S.focusRow) {
+    const tr = $(`[data-review="${CSS.escape(S.focusRow.group)}"] tr[data-key="${CSS.escape(S.focusRow.key)}"]`);
+    S.focusRow = null;
+    if (tr) {
+      const box = $('.evidence', tr);
+      if (box) box.open = true;
+      tr.scrollIntoView({ block: 'start' });
+      tr.classList.add('pulse');
+      ($('summary', tr) || $('button', tr))?.focus({ preventScroll: true });
+    }
+  }
 }
 
-const statusBadgeHtml = ([cls, text], attr = '') => `<span class="badge ${cls}" ${attr}>${esc(text)}</span>`;
+const statusIcon = { success: 'check', warning: 'alert', danger: 'alert', neutral: 'edit' };
+const statusBadgeHtml = ([cls, text], attr = '') => `<span class="badge ${cls}" ${attr}>${icon(statusIcon[cls])}${esc(text)}</span>`;
 const lvl = (l) => (l === 'bad' ? 'danger' : l === 'warn' ? 'warning' : 'neutral');
 
 function updateReviewProgress(card) {
   const trs = $$('.matrix tbody tr[data-key]', card);
   const open = trs.filter((tr) => tr.classList.contains('has-issue') || !tr.classList.contains('done')).length;
-  const done = trs.length - open;
-  const bar = $('.progress-line', card);
-  if (bar) bar.innerHTML = `<div class="progress" role="progressbar" aria-label="Số dòng đã xong" aria-valuemin="0" aria-valuemax="${trs.length}" aria-valuenow="${done}"><div style="width:${trs.length ? (100 * done) / trs.length : 0}%"></div></div>
-    <span class="small"><b>${done}/${trs.length}</b> dòng đã xong${open ? ` · <b>${open} dòng cần xử lý</b>` : ' · <span class="success-text">✓ sẵn sàng xuất</span>'}</span>`;
   const tab = $('[data-filter="issues"] .count', card);
   if (tab) tab.textContent = open;
   card.classList.toggle('no-open', open === 0);
@@ -3384,40 +3474,24 @@ function updateReviewProgress(card) {
   card.classList.toggle('filter-issues', !!$('.matrix.only-issues', card));
 }
 
-function checkTags(checks, compact = false, ctx = null, issues = null) {
-  if (!checks?.length) return '';
-  const fields = checks.filter((c) => c.field !== 'SN');
+function checkTags(checks, ctx, issues) {
+  const fields = (checks || []).filter((c) => c.field !== 'SN');
   const attrs = (c, choice) => ctx ? `data-decide="${esc(c.key)}" data-choice="${choice}" data-group="${esc(ctx.group)}" data-row="${esc(ctx.row)}" data-image="${esc(c.image)}"` : 'disabled';
-  const decisions = fields.filter((c) => c.status === 'replaced').map((c) => `<div class="decide">
-      <div><b>${esc(c.field)}</b> trên tem: <b>${esc(c.image)}</b> <span class="muted">(file yêu cầu ghi <s>${esc(c.doc)}</s>)</span></div>
-      <div class="row tight">
-        <button type="button" class="small ghost" ${attrs(c, 'image')}>✓ Dùng theo tem</button>
-        <button type="button" class="ghost small" ${attrs(c, 'doc')}>Giữ theo yêu cầu</button>
-      </div></div>`);
-  const chosen = fields.filter((c) => c.status === 'override' || c.status === 'kept').map((c) => `<div class="note">
-      ${c.status === 'override' ? `${esc(c.field)}: dùng theo tem “${esc(c.image)}”` : `${esc(c.field)}: giữ theo yêu cầu “${esc(c.doc)}”`}
-      ${ctx ? `<button type="button" class="link-btn" ${attrs(c, '')}>↺ chọn lại</button>` : ''}</div>`);
-  const sn = checks.find((c) => c.field === 'SN');
-  const problems = issues
-    ? issues.filter((x) => !/cần xác nhận$/.test(x.text)).map((x) => [x.level, x.text])
-    : [
-      ...fields.filter((c) => c.multi && c.status !== 'manual').map((c) => ['warn', `${c.field} các tem ghi khác nhau: ${c.multi}`]),
-      ...(sn && sn.status !== 'ok' && !compact ? [['bad', `SN ${sn.value} – số tem phải bằng số lượng`]] : []),
-    ];
-  const by = (st) => fields.filter((c) => c.status === st).map((c) => c.field);
-  const noPhoto = fields.length && fields.every((c) => c.status === 'doc' || c.status === 'missing');
-  const summary = [
-    noPhoto ? (ctx?.cands ? `${ctx.cands} ảnh chưa đọc được SN` : 'Chưa có ảnh tem') : '',
-    by('match').length ? `✓ Khớp yêu cầu: ${by('match').join(', ')}` : '',
-    by('image').length ? `Lấy từ tem: ${by('image').join(', ')}` : '',
-    by('manual').length ? `Sửa tay: ${by('manual').join(', ')}` : '',
-    !compact && by('unverified').length ? `Tem không ghi, theo yêu cầu: ${by('unverified').join(', ')}` : '',
-    !compact && sn?.status === 'ok' ? `SN ${sn.value}` : '',
-  ].filter(Boolean);
+  const decisions = fields.filter(c => c.status === 'replaced');
+  const chosen = fields.filter(c => c.status === 'override' || c.status === 'kept');
+  const problems = (issues || []).filter(x => !decisions.some(c => x.text.startsWith(`${c.field}:`) && x.text.endsWith('cần xác nhận')));
+  if (!decisions.length && !chosen.length && !problems.length) return '';
   return `<div class="checklist">
-    ${problems.map(([cls, t]) => `<div class="issue ${lvl(cls)}-text">${cls === 'bad' ? '✕' : '⚠'} ${esc(t)}</div>`).join('')}
-    ${decisions.join('')}${chosen.join('')}
-    ${summary.length ? `<div class="muted small">${summary.map(esc).join(' · ')}</div>` : ''}
+    ${problems.map(x => `<div class="issue ${lvl(x.level)}-text">${esc(x.text)}</div>`).join('')}
+    ${decisions.length ? `<div class="decide">
+      <b>Chọn giá trị ghi vào chứng thư</b>
+      ${decisions.map(c => `<div class="field-choice" role="group" aria-label="${esc(c.field)}">
+        <span>${esc(c.field)}</span>
+        <button type="button" class="small ghost" ${attrs(c, 'doc')}><span>Hồ sơ</span>${esc(c.doc)}</button>
+        <button type="button" class="small ghost" ${attrs(c, 'image')}><span>Tem</span>${esc(c.image)}</button>
+      </div>`).join('')}</div>` : ''}
+    ${chosen.map(c => `<div class="note">${esc(c.field)} · ${c.status === 'kept' ? 'Đã giữ hồ sơ' : 'Đã dùng tem'}
+      <button type="button" class="link-btn" ${attrs(c, '')}>Đổi</button></div>`).join('')}
   </div>`;
 }
 
@@ -3450,31 +3524,31 @@ function learnPlacement(g, chip, key) {
 // [class, badge text, long text] or null when the chip needs nothing
 function chipStatus(chip) {
   const dup = chip.dupOf && S.cert.data.chips[chip.dupOf];
-  if (chip.wrongModel) return ['danger', '✕ Sai model', `Model khác yêu cầu (${chip.wrongModel})`];
-  if (!chip.sn) return ['danger', '✕ Thiếu SN', 'Chưa có SN'];
-  if (dup) return ['warning', '⚠ Nghi trùng', `Có thể chụp lại tem ${dup.sn}`];
-  if (chip.src !== 'manual' && chip.conf < 0.6) return ['warning', '⚠ Cần xem', 'AI chưa chắc – kiểm tra lại'];
-  if (chip.seq && !chip.userConfirmed) return ['warning', '⚠ Theo thứ tự chụp', chip.seq];
-  if (chip.src === 'manual') return ['neutral', '✎ Nhập tay', chip.userConfirmed ? 'Bạn đã xác nhận' : 'Nhập tay'];
+  if (chip.wrongModel) return ['danger', 'Sai model', `Model khác yêu cầu (${chip.wrongModel})`];
+  if (!chip.sn) return ['danger', 'Thiếu SN', 'Chưa có SN'];
+  if (dup) return ['warning', 'Nghi trùng', `Có thể chụp lại tem ${dup.sn}`];
+  if (chip.src !== 'manual' && chip.conf < 0.6) return ['warning', 'Cần xem', 'AI chưa chắc – kiểm tra lại'];
+  if (chip.seq && !chip.userConfirmed) return ['warning', 'Theo thứ tự chụp', chip.seq];
+  if (chip.src === 'manual') return ['neutral', 'Nhập tay', chip.userConfirmed ? 'Bạn đã xác nhận' : 'Nhập tay'];
   return null;
 }
 
 function chipHtml(chip) {
   const st = chipStatus(chip);
-  const meta = [chip.model || (chip.ref ? `KMH ${chip.ref}` : ''), chip.year, chip.maker].filter(Boolean);
+  const meta = [chip.model || (chip.ref ? `REF ${chip.ref}` : ''), chip.year, chip.maker].filter(Boolean);
   const hint = `${st ? `, ${st[2]}` : ''}. Enter để xem và sửa, Delete để xoá`;
   return `<div class="chip ${st && st[0] !== 'neutral' ? `st-${st[0]}` : ''}" data-id="${chip.id}">
     <button type="button" class="chip-open" data-focus="chip:${chip.id}" title="${esc([chip.product, ...meta, chip.country].filter(Boolean).join(' · '))}">
       ${chip.images?.length
         ? `<span class="chip-thumb-wrap"><img class="chip-thumb" loading="lazy" alt="" src="/files/${chip.images[0]}/thumb">${chip.images.length > 1 ? `<span class="chip-count">×${chip.images.length}</span>` : ''}</span>`
-        : '<span class="chip-thumb none" aria-hidden="true">✎</span>'}
+        : `<span class="chip-thumb none" aria-hidden="true">${icon('edit')}</span>`}
       <span class="chip-main">
         <span class="sn">${chip.sn ? esc(chip.sn) : '<span class="danger-text">Chưa có SN</span>'}</span>
         ${meta.length ? `<span class="chip-meta">${meta.map(esc).join(' · ')}</span>` : ''}
-        ${st ? `<span class="badge ${st[0]}">${esc(st[1])}</span>` : ''}
+        ${st ? statusBadgeHtml(st) : ''}
       </span><span class="sr-only">${esc(hint)}</span>
     </button>
-    <button type="button" class="chip-del" data-quick-del="${chip.id}" aria-label="Xoá tem ${esc(chip.sn || '')} (có thể hoàn tác)" title="Xoá tem (có thể hoàn tác)">✕</button>
+    <button type="button" class="chip-del" data-quick-del="${chip.id}" aria-label="Xoá tem ${esc(chip.sn || '')} (có thể hoàn tác)" title="Xoá tem (có thể hoàn tác)">${icon('close')}</button>
   </div>`;
 }
 
@@ -3536,7 +3610,7 @@ function imageAudit(g, imgs, b) {
     ['failed', 'danger', b.failed.length, `${b.failed.length} ảnh AI đọc lỗi`],
     ['pending', 'info', b.pending.length, `${b.pending.length} ảnh đang chờ AI`],
   ].filter((s) => s[2]);
-  if (!imgs.length) return `<p class="muted small">Chưa có ảnh nào. <a href="#/cert/${S.cert.id}/2">Tải ảnh ở bước 2 →</a></p>`;
+  if (!imgs.length) return `<p class="muted small">Chưa có ảnh nào. <a href="#/cert/${S.cert.id}/2">Tải ảnh ở bước 2 ${icon('right')}</a></p>`;
   return `<div class="funnel">
       <div class="stackbar" role="group" aria-label="Phân loại ${imgs.length} ảnh">
         ${segs.map(([k, cls, n, text]) => `<button type="button" class="seg ${cls}" style="flex:${n}" data-jump-seg="${k}" title="${esc(text)}" aria-label="${esc(text)}"></button>`).join('')}
@@ -3549,28 +3623,22 @@ function imageAudit(g, imgs, b) {
 }
 
 function skipCategory(img) {
-  if (S.cert.data.userSkip?.[img.id] || img.ai?.sn) return 'deleted';
+  if (S.cert.data.userSkip?.[img.id]) return 'deleted';
   const ai = img.ai || {};
   const labelLike = ai.photo === 'tem' && (ai.model || ai.ref || /^Bỏ SN|không có model/.test(ai.check || ''));
-  return ['khong_sn', 'khong_model'].includes(ai.photo) || labelLike ? 'unread' : 'notlabel';
+  return ['khong_sn', 'khong_model'].includes(ai.photo) || labelLike || ai.sn ? 'unread' : 'notlabel';
 }
 
 const SKIP_GROUPS = [
-  ['unread', 'Ảnh tem chưa đọc được SN', 'Nếu là tem của thiết bị trong chứng thư: bấm ảnh → “Thêm vào bảng” rồi nhập SN, hoặc chụp lại rõ hơn.'],
+  ['unread', 'Ảnh chưa xác nhận SN', 'Mở ảnh để kiểm tra. Chỉ nhập SN khi thấy số sê-ri trên tem.'],
   ['notlabel', 'Không phải tem', 'Ảnh toàn cảnh thiết bị, thùng hộp, giấy tờ… không có SN.'],
-  ['deleted', 'Đã bỏ', 'Tem bạn đã xoá. Bấm ảnh → “Thêm vào bảng” nếu muốn lấy lại.'],
+  ['deleted', 'Đã bỏ', 'Mở ảnh và chọn “Nhập SN” để dùng lại.'],
 ];
 
 function skipReason(img) {
   if (skipCategory(img) === 'deleted') return 'Đã bỏ';
-  const ai = img.ai || {};
-  const num = droppedSn(img);
-  return num ? `Đọc được số ${num} nhưng không chắc là SN` : ai.model || ai.ref ? `Có model ${ai.model || ai.ref}, không thấy SN` : photoLabel(img);
+  return skipCategory(img) === 'unread' ? 'Chưa xác nhận SN' : photoLabel(img);
 }
-
-const shortCheck = (check) => (check || '').split('; ')[0]
-  .replace(/^Bỏ SN (\S+): không có ký hiệu số series.*$/, 'Số $1 không có chữ SN / S/N đứng trước')
-  .replace(/^Bỏ SN (\S+): không thấy số này trên ảnh$/, 'AI đọc ra $1 nhưng không thấy trên ảnh');
 
 function perUnitOf(g, key) {
   if (key === 'main') return 1;
@@ -3591,13 +3659,11 @@ function trayReason(g, chip) {
 const words = (t) => new Set(String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
 
 function likelyRows(g, chip) {
-  const sn = normSn(chip.sn);
   const name = words(chip.product);
   const scored = labeledRows(g).map((r) => {
     const want = expectedModel(g, r.key);
     let s = r.key === chip.kind ? 4 : 0;
     if (chip.model && want && normSn(chip.model).length >= 3 && modelLike(chip.model, want)) s += 3;
-    if (sn.length >= 6 && rowCandidates(g, r.key).some((c) => { const k = normSn(c.num); return k.length >= 6 && (k.startsWith(sn) || sn.startsWith(k)); })) s += 3;
     const overlap = [...words(r.ten)].filter((w) => name.has(w)).length;
     if (overlap) s += Math.min(2, overlap);
     if (rowCount(g, r.key) < r.need) s += 1;
@@ -3613,7 +3679,7 @@ function targetOptions(g, chip, current) {
   return `${rows.map((r) => `<optgroup label="${esc(r.ten)}">${(g.cells[r.key] || []).map((col, u) => {
       const n = col.filter((id) => S.cert.data.chips[id] && id !== chip.id).length, cap = perUnitOf(g, r.key);
       const v = `${r.key}|${u}`;
-      return `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(r.ten)} · Máy ${u + 1} (${n}/${cap}${n >= cap ? ' – đã đủ' : ''})</option>`;
+      return `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(r.ten)} · ${esc(g.item.don_vi || 'Máy')} ${u + 1} (${n}/${cap}${n >= cap ? ' – đã đủ' : ''})</option>`;
     }).join('')}</optgroup>`).join('')}
     ${silent.length ? `<optgroup label="Thiết bị chưa ghi SN (sẽ bật ghi SN)">${silent.map((a) => `<option value="${esc(a.key)}|auto">${esc(accName(a))}</option>`).join('')}</optgroup>` : ''}`;
 }
@@ -3698,118 +3764,128 @@ async function rereadGroup(g) {
   });
 }
 
-function candidateStrip(g, r, cands) {
-  const shown = cands.slice(0, 8);
-  const n = cands.reduce((s, c) => s + c.imgs.length, 0);
-  return `<div class="cands">
-    <div class="cands-head"><span class="badge info">✦ AI gợi ý</span> <b>${n} ảnh chưa đọc được SN</b> <span class="muted small">– AI thấy các ảnh này giống ${esc(r.ten)}. Kiểm tra ảnh rồi bấm để dùng số làm SN.</span></div>
-    <div class="cand-list">
-      ${shown.map((c, i) => `<div class="cand">
-        <button type="button" class="cand-img" data-cand-view="${c.imgs[0].id}"><img loading="lazy" alt="" src="/files/${c.imgs[0].id}/thumb">${c.imgs.length > 1 ? `<span class="chip-count">×${c.imgs.length}</span>` : ''}<span class="sr-only">Xem ảnh ${esc(c.imgs[0].filename || '')}</span></button>
-        <div class="cand-body">
-          ${c.num ? `<span class="mono">${esc(c.num)}</span>${c.user ? '<span class="small muted">bạn đã bỏ trước đó</span>' : ''}
-            <button type="button" class="small ghost" data-cand-use="${i}" data-focus="cand:${r.key}:${i}">Dùng số này làm SN</button>`
-          : `<span class="small muted">Không đọc được số</span><button type="button" class="small ghost" data-cand-type="${i}" data-focus="cand:${r.key}:${i}">Nhập SN…</button>`}
-        </div></div>`).join('')}
-      ${cands.length > shown.length ? `<span class="muted small">+${cands.length - shown.length} nhóm ảnh nữa trong “Ảnh không dùng”</span>` : ''}
-    </div></div>`;
+function candidateStrip(key, photos) {
+  if (!photos.length) return '';
+  return `<div class="cands" data-cands="${esc(key)}">
+    <div class="cand-list">${photos.map(img => `<button type="button" class="cand-img" data-cand-view="${esc(img.id)}"
+      title="${esc(img.filename)}" aria-label="Kiểm tra ${esc(img.filename)}">
+      <img loading="lazy" alt="" src="/files/${esc(img.id)}/thumb"></button>`).join('')}</div>
+  </div>`;
+}
+
+function snBadge(count, need, issue = false) {
+  const label = count < need ? ['warning', `Thiếu ${need - count} SN`] : count > need ? ['danger', `Thừa ${count - need} SN`]
+    : issue ? ['warning', 'Cần xem'] : ['success', 'Đủ SN'];
+  return statusBadgeHtml([label[0], `${label[1]} · ${count}/${need}`], 'data-pill');
+}
+
+function reviewLine(g, row, suggestion) {
+  const { key, ten, need } = row;
+  const labeled = need != null;
+  const count = labeled ? rowCount(g, key) : 0;
+  const candidates = rowCandidates(g, key);
+  const enough = count === need;
+  const cols = g.cells[key] || [];
+  const unitName = g.item.don_vi || 'Máy';
+  return `<tr class="${!labeled || enough ? 'done' : 'open'}" data-key="${esc(key)}">
+    <td>
+      <div class="print-line">
+        <div data-output>${esc(ten)}</div>
+        <b data-qty></b>
+      </div>
+      <div class="review-tools">
+        <div class="row tight">
+          ${labeled ? snBadge(count, need) : ''}
+          <button type="button" class="link-btn" data-row-edit="${esc(key)}">Sửa dòng</button>
+          ${labeled ? `<button type="button" class="link-btn" data-add="${esc(key)}">${icon('plus')} Nhập SN</button>` : ''}
+        </div>
+        <div data-checks="${esc(key)}"></div>
+        ${suggestion ? `<div class="row tight"><span>Ghi SN cho dòng này?</span>
+          <button type="button" class="small ghost" data-tem-yes="${esc(key)}">Ghi SN</button>
+          <button type="button" class="small ghost" data-tem-no="${esc(key)}">Không ghi</button></div>` : ''}
+        ${labeled || candidates.length ? `<details class="evidence" id="evidence-${esc(g.id)}-${esc(key)}">
+          <summary>Đối chiếu tem${candidates.length ? ` · ${candidates.length} ảnh cần xem` : ''}</summary>
+          ${candidateStrip(key, candidates)}
+          ${cols.length ? `<div class="unit-grid">${cols.map((col, u) => {
+            const chips = col.map(id => S.cert.data.chips[id]).filter(Boolean);
+            const name = `${unitName} ${u + 1}`;
+            return `<div class="unit-slot">
+              <div class="row spread"><b>${esc(name)}</b>
+                <button type="button" class="link-btn" data-add="${esc(key)}" data-slot="${u}" aria-label="Nhập SN cho ${esc(name)}">${icon('plus')} SN</button></div>
+              <div class="cell ${chips.length ? '' : 'empty'}" role="group" data-row="${esc(key)}" data-unit="${u}"
+                aria-label="${esc(ten)} · ${esc(name)}">${chips.map(chipHtml).join('')}</div>
+            </div>`;
+          }).join('')}</div>` : ''}
+        </details>` : ''}
+      </div>
+    </td></tr>`;
 }
 
 function reviewCard(g, i) {
   if (!g.item) return `<div class="card"><h2>Thiết bị ${pad2(i + 1)}</h2><div class="muted">Chưa chọn model.</div></div>`;
   ensureCells(g);
   const d = S.cert.data;
-  const rows = labeledRows(g);
+  const labeled = new Map(labeledRows(g).map(row => [row.key, row]));
+  const rows = [labeled.get('main'), ...(g.item.phu_kien || []).map(a => labeled.get(a.key) || { key: a.key, ten: accName(a) })];
   const imgs = S.images.filter((x) => x.group_id === g.id);
   const b = imageBuckets(g, imgs);
   const skipped = [...b.unread, ...b.notlabel, ...b.deleted];
   const trayChips = g.tray.map((id) => d.chips[id]).filter(Boolean);
   const accs = (g.item.phu_kien || []).filter((a) => !MAIN_BODY_RE.test(accName(a)));
   const temOn = accs.filter((a) => a.co_tem).length + 1;
-  const counts = Object.fromEntries(rows.map((r) => [r.key, rowCount(g, r.key)]));
-  const openRows = rows.filter((r) => counts[r.key] !== r.need).length;
-  const filter = (S.reviewFilter ||= {})[g.id] || (openRows || trayChips.length ? 'issues' : 'all');
-  const suggest = temSuggestions(g);
+  const filter = (S.reviewFilter ||= {})[g.id] || 'all';
+  const suggest = new Set(temSuggestions(g).map(s => s.acc.key));
   const rejects = S.rejects[g.id] || [];
   const unitName = g.item.don_vi || 'máy';
   return `
-    <section class="card review" data-review="${g.id}" aria-labelledby="rv-${g.id}">
+    <section class="review" data-review="${g.id}" aria-labelledby="rv-${g.id}">
       <div class="card-head">
-        <h2 id="rv-${g.id}">Thiết bị ${pad2(i + 1)} · ${esc(g.item.ten_hang)} <span class="muted">(${esc(g.item.model)}) · ${g.units} ${esc(unitName)}</span></h2>
+        <h2 id="rv-${g.id}">Mục ${pad2(i + 1)} · ${esc(g.item.ten_hang)} <span class="muted">· ${g.units} ${esc(unitName)}</span></h2>
         <div class="menu">
-          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">⋯</button>
-          <div class="menu-pop" role="menu" hidden><button type="button" role="menuitem" data-act="reread">🔄 Đọc & xếp lại toàn bộ…</button></div>
+          <button type="button" class="icon-btn" data-menu aria-haspopup="true" aria-expanded="false" aria-label="Thao tác khác">${icon('more')}</button>
+          <div class="menu-pop" role="menu" hidden><button type="button" role="menuitem" data-act="reread">${icon('refresh')} Đọc & xếp lại toàn bộ…</button></div>
         </div>
       </div>
-      ${imageAudit(g, imgs, b)}
-      <div class="progress-line"></div>
-      ${suggest.map((s) => `<div class="suggest" role="group" aria-label="AI gợi ý">
-        <span>Ghi SN cho <b>${esc(accName(s.acc))}</b>? · ${s.imgs.length} ảnh</span>
-        <span class="row tight"><button type="button" class="small" data-tem-yes="${esc(s.acc.key)}">Có</button><button type="button" class="small ghost" data-tem-no="${esc(s.acc.key)}">Không</button></span>
-      </div>`).join('')}
-
       <div class="matrix-toolbar">
         <div class="segmented" role="group" aria-label="Lọc dòng">
-          <button type="button" class="${filter === 'issues' ? 'on' : ''}" aria-pressed="${filter === 'issues'}" data-filter="issues">Cần xử lý <span class="count">${openRows}</span></button>
           <button type="button" class="${filter === 'all' ? 'on' : ''}" aria-pressed="${filter === 'all'}" data-filter="all">Tất cả <span class="count">${rows.length}</span></button>
+          <button type="button" class="${filter === 'issues' ? 'on' : ''}" aria-pressed="${filter === 'issues'}" data-filter="issues">Cần kiểm tra <span class="count"></span></button>
         </div>
-        ${LEGEND}
+        ${trayChips.length ? `<button type="button" class="link-btn warning-text" data-jump-tray>${trayChips.length} tem chưa xếp ${icon('down')}</button>` : ''}
         <details class="tem-map">
-          <summary>Thiết bị ghi SN: <b>${temOn}/${accs.length + 1}</b> <span class="link">bật/tắt</span></summary>
+          <summary>Chọn dòng ghi SN (${temOn}/${accs.length + 1})</summary>
           <div class="tem-list">
             ${accs.length ? '<label class="tem-item tem-all"><input type="checkbox" data-tem-all aria-label="Tất cả thiết bị đi kèm"> Tất cả</label>' : ''}
             <span class="tem-item on"><b>Máy chính</b></span>
             ${accs.map((a) => `<label class="tem-item ${a.co_tem ? 'on' : ''}">
               <input type="checkbox" data-tem="${esc(a.key)}" ${a.co_tem ? 'checked' : ''}> ${esc(accName(a))}</label>`).join('')}
           </div>
-          <div class="muted small">Đánh dấu = chứng thư ghi Model / SN / Năm / Hãng / Nước cho thiết bị đó.</div>
         </details>
       </div>
       <div class="matrix-wrap" tabindex="-1"><table class="matrix ${filter === 'issues' ? 'only-issues' : ''}">
-        <thead><tr><th scope="col">Thiết bị</th>${Array.from({ length: g.units }, (_, u) => `<th scope="col">Máy ${u + 1}</th>`).join('')}</tr></thead>
-        <tbody>
-          ${rows.map((r) => {
-            const count = counts[r.key];
-            const ok = count === r.need;
-            const cands = ok ? [] : rowCandidates(g, r.key);
-            const pill = ok ? ['success', '✓ Đủ'] : count < r.need ? ['danger', `✕ Thiếu ${r.need - count}`] : ['danger', `✕ Thừa ${count - r.need}`];
-            return `<tr class="${ok ? 'done' : 'open'}" data-key="${esc(r.key)}">
-              <th scope="row" class="rowhead">
-                <div class="rowhead-title">${esc(r.ten)}</div>
-                <div class="row tight rowhead-meta">
-                  ${statusBadgeHtml(pill, 'data-pill')}<span class="small muted">${count}/${r.need} SN</span>
-                  <span class="row-actions"><button type="button" class="link-btn" data-row-edit="${r.key}" title="Sửa tên, model, hãng, nước, năm, danh sách SN">✎ Sửa</button>
-                  <button type="button" class="link-btn" data-add="${r.key}" title="Thêm SN nhập tay">+ SN</button></span>
-                </div>
-                <div class="checks" data-checks="${r.key}"></div>
-              </th>
-              ${Array.from({ length: g.units }, (_, u) => {
-                const ids = (g.cells[r.key][u] || []).filter((id) => d.chips[id]);
-                return `<td><div class="cell ${ids.length ? '' : 'empty'}" role="group" data-row="${r.key}" data-unit="${u}" aria-label="${esc(r.ten)} · Máy ${u + 1}${ids.length ? '' : ': chưa có tem'}">${ids.map((id) => chipHtml(d.chips[id])).join('')}</div></td>`;
-              }).join('')}
-            </tr>${cands.length ? `<tr class="cand-row open" data-cands="${esc(r.key)}"><td colspan="${g.units + 1}">${candidateStrip(g, r, cands)}</td></tr>` : ''}`;
-          }).join('')}
-        </tbody>
+        <thead><tr><th scope="col"><div class="print-line"><span>Tên hàng, chủng loại</span><span>Số lượng</span></div></th></tr></thead>
+        <tbody>${rows.map(r => reviewLine(g, r, suggest.has(r.key))).join('')}</tbody>
       </table></div>
-      <div class="all-done">✓ Không còn dòng nào cần xử lý. <button type="button" class="link-btn" data-filter="all">Xem tất cả các dòng</button></div>
+      <div class="all-done">${icon('check')} Không còn dòng nào cần xử lý. <button type="button" class="link-btn" data-filter="all">Xem tất cả các dòng</button></div>
 
+      <details class="photo-audit" id="audit-${g.id}"><summary>Thống kê ${imgs.length} ảnh</summary>${imageAudit(g, imgs, b)}</details>
       ${trayChips.length ? `<section class="todo" data-tray-section aria-labelledby="tray-${g.id}">
         <div class="row spread">
-          <h3 id="tray-${g.id}">⚠ Tem chưa xếp <span class="count-badge">${trayChips.length}</span></h3>
+          <h3 id="tray-${g.id}">${icon('alert')} Tem chưa xếp <span class="count-badge">${trayChips.length}</span></h3>
           ${pickBar()}
           ${trayChips.some((c) => c.wrongModel) ? `<button type="button" class="ghost small" data-act="del-wrong">Xoá ${trayChips.filter((c) => c.wrongModel).length} tem sai model</button>` : ''}
         </div>
-        <p class="small muted">Kéo tem vào đúng dòng. Tem chưa xếp sẽ không được xuất.</p>
+        <p class="small muted">Chọn dòng cho từng tem. Tem chưa xếp không có trong chứng thư.</p>
         <div class="tray" data-tray="1">${trayChips.map((c) => trayCard(g, c)).join('')}</div>
-      </section>` : '<div class="tray empty-tray" data-tray="none"><span class="small success-text">✓ Mọi tem AI đọc được đã nằm trong bảng</span></div>'}
+      </section>` : '<div class="tray empty-tray" data-tray="none"></div>'}
 
-      ${b.failed.length ? `<section class="sub-section" data-failed><h3 class="danger-text">✕ Ảnh AI chưa đọc được (${b.failed.length})</h3>
+      ${b.failed.length ? `<section class="sub-section" data-failed><h3 class="danger-text">${icon('alert')} Ảnh AI chưa đọc được (${b.failed.length})</h3>
         <button type="button" class="small ghost" data-act="retry-failed">Đọc lại ${b.failed.length} ảnh lỗi</button>
-        <div class="thumbs info">${b.failed.map((x) => infoThumb(x, '✕ Lỗi', 'danger', x.error || '')).join('')}</div></section>` : ''}
-      ${rejects.length ? `<details class="sub-section" data-rejects><summary><b class="danger-text">✕ ${rejects.length} file không tải được</b></summary>
+        <div class="thumbs info">${b.failed.map((x) => infoThumb(x, 'Lỗi', 'danger', x.error || '')).join('')}</div></section>` : ''}
+      ${rejects.length ? `<details class="sub-section" data-rejects><summary><b class="danger-text">${icon('alert')} ${rejects.length} file không tải được</b></summary>
         <ul class="small">${rejects.map((r) => `<li><b>${esc(r.name)}</b> – ${esc(r.reason)}</li>`).join('')}</ul></details>` : ''}
       ${skipped.length ? `<section class="skipped">
-        <h3>Ảnh không dùng (${skipped.length}) <span class="muted small">– để kiểm tra không sót tem; tên file và giờ chụp giúp tìm lại ảnh trên máy</span></h3>
+        <h3>Ảnh chưa dùng cho SN (${skipped.length})</h3>
         ${SKIP_GROUPS.map(([k, title, hint]) => {
           const list = b[k];
           return list.length ? `<details data-skip-group="${k}">
@@ -3822,7 +3898,7 @@ function reviewCard(g, i) {
                 return m;
               }, {})).sort((a, c) => c[1].length - a[1].length).map(([name, xs]) => `
                 <div class="skip-sub"><b>${esc(name)}</b> <span class="muted">(${xs.length} ảnh)</span></div>
-                <div class="thumbs info">${xs.map((x) => infoThumb(x, x.ai?.photo === 'khong_model' ? '? Model' : '? SN', 'warning', skipReason(x))).join('')}</div>`).join('')
+                <div class="thumbs info">${xs.map((x) => infoThumb(x, x.ai?.photo === 'khong_model' ? 'Thiếu model' : 'Xem SN', 'warning', skipReason(x))).join('')}</div>`).join('')
               : `<div class="thumbs info">${list.map((x) => infoThumb(x, k === 'deleted' ? 'Đã bỏ' : '–', 'neutral', k === 'deleted' ? '' : photoLabel(x))).join('')}</div>`}
           </details>` : '';
         }).join('')}
@@ -3841,7 +3917,7 @@ function trayCard(g, chip) {
       <div class="q-btns">${likely.map((r) => `<button type="button" class="ghost q-btn" data-place-row="${esc(r.key)}" data-chip="${chip.id}">${esc(r.ten)}</button>`).join('')}</div>
       <label class="sr-only" for="pl-${chip.id}">Chọn dòng khác cho tem ${esc(chip.sn || '')}</label>
       <select class="place" id="pl-${chip.id}" data-place="${chip.id}"><option value="">Dòng khác…</option>${targetOptions(g, chip, '')}</select>
-      <details class="plain"><summary class="small">ⓘ chi tiết</summary><div class="small muted">
+      <details class="plain"><summary class="small">${icon('info')} Chi tiết</summary><div class="small muted">
         ${esc(trayReason(g, chip))}.${guess ? ` AI đoán: ${esc(guess)}${chip.match ? ` (${esc(MATCH_LABEL[chip.match] || '')})` : ''}.` : ''}
         ${chip.check ? `<br>${esc(chip.check)}` : ''}</div></details>
     </div>
@@ -3853,9 +3929,8 @@ function bindReview(g) {
   if (!card) return;
   const d = S.cert.data;
   bindMenus(card);
-  const lists = [...$$('.cell', card), ...$$('.tray', card)];
   if (window.Sortable) {
-    lists.forEach((el) => Sortable.create(el, {
+    const attach = (el) => Sortable.create(el, {
       group: `chips-${g.id}`,
       filter: 'select, .chip-del, .q, summary, .pick-wrap',
       preventOnFilter: false,
@@ -3867,7 +3942,17 @@ function bindReview(g) {
       chosenClass: 'sortable-chosen',
       onStart: () => { dragging = true; card.classList.add('dragging'); },
       onEnd: () => { dragging = false; card.classList.remove('dragging'); readMatrix(g, card); },
-    }));
+    });
+    $$('.tray', card).forEach(attach);
+    $$('.evidence', card).forEach((box) => {
+      const init = () => {
+        if (!box.open) return;
+        box.removeEventListener('toggle', init);
+        $$('.cell', box).forEach(attach);
+      };
+      box.addEventListener('toggle', init);
+      init();
+    });
   }
   $$('.chip', card).forEach((el) => {
     const chip = d.chips[el.dataset.id];
@@ -3892,7 +3977,7 @@ function bindReview(g) {
     }
     jump(k === 'failed' ? $('[data-failed]', card) : k === 'rejects' ? $('[data-rejects]', card) : k === 'pending' ? $('.matrix-wrap', card) : $(`[data-skip-group="${k}"]`, card));
   }));
-  $('[data-jump-tray]', card)?.addEventListener('click', (e) => { e.preventDefault(); jump($('[data-tray-section]', card)); });
+  $$('[data-jump-tray]', card).forEach(b => b.addEventListener('click', (e) => { e.preventDefault(); jump($('[data-tray-section]', card)); }));
   $$('[data-filter]', card).forEach((b) => b.addEventListener('click', () => {
     (S.reviewFilter ||= {})[g.id] = b.dataset.filter;
     $('.matrix', card).classList.toggle('only-issues', b.dataset.filter === 'issues');
@@ -3935,13 +4020,10 @@ function bindReview(g) {
     const key = b.dataset.add;
     const chip = { id: uid('c'), sn: '', model: '', year: '', maker: '', country: '', images: [], conf: 1, src: 'manual', kind: key };
     const cols = g.cells[key];
-    const empty = cols.findIndex((c) => !c.filter((id) => d.chips[id]).length);
+    const empty = b.dataset.slot != null ? Number(b.dataset.slot) : cols.findIndex((c) => c.filter((id) => d.chips[id]).length < perUnitOf(g, key));
     chipDialog(g, chip, null, `${key}|${empty >= 0 ? empty : 0}`);
   }));
   $$('[data-cands]', card).forEach((tr) => {
-    const cands = rowCandidates(g, tr.dataset.cands);
-    $$('[data-cand-use]', tr).forEach((b) => b.addEventListener('click', () => useCandidate(g, tr.dataset.cands, cands[Number(b.dataset.candUse)])));
-    $$('[data-cand-type]', tr).forEach((b) => b.addEventListener('click', () => newChipFromImages(g, cands[Number(b.dataset.candType)].imgs, tr.dataset.cands)));
     $$('[data-cand-view]', tr).forEach((b) => b.addEventListener('click', () => skippedDialog(g, S.images.find((x) => x.id === b.dataset.candView), tr.dataset.cands)));
   });
   $$('[data-img]', card).forEach((t) => t.addEventListener('click', () => {
@@ -3963,7 +4045,7 @@ function newChipFromImages(g, imgs, key = bestRowFor(g, imgs[0])) {
   const ai = imgs[0].ai || {};
   const chip = {
     id: uid('c'), sn: candNum(imgs[0]), model: ai.model || '', year: ai.year || '', maker: ai.maker || '',
-    country: ai.country || '', ref: ai.ref || '', lot: ai.lot || '', product: ai.product || '', images: imgs.map((x) => x.id), conf: 1, src: 'manual', kind: key, userConfirmed: true,
+    country: ai.country || '', ref: '', lot: '', product: ai.product || '', images: imgs.map((x) => x.id), conf: 1, src: 'manual', kind: key, userConfirmed: true,
   };
   const col = pickColumn(g, key, -1);
   chipDialog(g, chip, null, `${key}|${col >= 0 ? col : 0}`);
@@ -3972,15 +4054,18 @@ function newChipFromImages(g, imgs, key = bestRowFor(g, imgs[0])) {
 function skippedDialog(g, img, key = null) {
   if (!img) return;
   const cat = skipCategory(img);
+  const proof = proofOf(img);
+  const codes = [proof?.ref && `REF: ${proof.ref}`, proof?.lot && `LOT: ${proof.lot}`].filter(Boolean);
   const body = dialog(`
-    <h2>${cat === 'deleted' ? 'Tem đã bỏ' : 'Ảnh chưa dùng'}: ${esc(skipReason(img))}</h2>
-    <div class="muted small file-info">📄 ${esc(imageInfo(img))} – tìm file này trên máy nếu cần tải lại</div>
+    <h2>${cat === 'deleted' ? 'Tem đã bỏ' : 'Kiểm tra ảnh tem'}</h2>
+    <div class="muted small file-info">${esc(imageInfo(img))}</div>
+    ${codes.length ? `<p class="mono">${esc(codes.join(' · '))}</p>` : ''}
     <img class="preview-img" src="/files/${img.id}/main" alt="Ảnh ${esc(img.filename || '')}">
     <div class="row spread dlg-actions">
-      <span class="muted small">Nếu ảnh này là tem của thiết bị trong chứng thư, thêm vào bảng và kiểm tra SN.</span>
-      <div class="row"><button type="button" class="ghost" data-close>Đóng</button><button type="button" data-act="make">Thêm vào bảng…</button></div>
+      <span class="muted small">Chỉ nhập SN nếu thấy ký hiệu số sê-ri trên tem.</span>
+      <div class="row"><button type="button" class="ghost" data-close>Đóng</button><button type="button" data-act="make">Nhập SN…</button></div>
     </div>`, 'wide');
-  $('[data-act="make"]', body).addEventListener('click', () => newChipFromImages(g, [img], key || bestRowFor(g, img)));
+  $('[data-act="make"]', body).addEventListener('click', () => newChipFromImages(g, [img], g.cells[key] ? key : bestRowFor(g, img)));
 }
 
 function quickDeleteChip(g, chipId, silent = false) {
@@ -4009,6 +4094,7 @@ function readMatrix(g, card) {
       delete chip.wrongModel;
       if (rowBefore[id] !== el.dataset.row) {
         chip.kind = el.dataset.row;
+        chip.userMoved = true;
         learnPlacement(g, chip, el.dataset.row);
       }
     }
@@ -4034,11 +4120,12 @@ function chipDialog(g, chip, onSave, target = null) {
   const body = dialog(`
     <h2>${inGroup ? `Tem ${esc(chip.sn || '(chưa có SN)')}` : 'Thêm tem'}</h2>
     <div class="small muted">
-      ${chip.src === 'manual' ? (chip.userConfirmed ? '✎ Bạn nhập / xác nhận' : '✎ Nhập tay') : `AI đọc từ tem · độ tin cậy ${Math.round((chip.conf || 0) * 100)}%`}
+      ${chip.src === 'manual' ? (chip.userConfirmed ? 'Bạn nhập / xác nhận' : 'Nhập tay') : `AI đọc từ tem · độ tin cậy ${Math.round((chip.conf || 0) * 100)}%`}
       ${chip.product ? ` · Thiết bị: <b>${esc(chip.product)}</b>` : ''} ${st && st[0] !== 'neutral' ? statusBadgeHtml([st[0], st[1]]) : ''}
     </div>
     <div class="dlg-split">
       <div>${chip.images.length ? `<img class="preview-img" id="chip-img" src="/files/${shown}/main" alt="Ảnh tem ${esc(chip.sn || '')}">
+        <div class="small muted file-info" id="chip-file"></div>
         ${chip.images.length > 1 ? `<div class="thumbs mini">${chip.images.map((id, i) => `<button type="button" class="thumb" data-pick="${id}" aria-label="Ảnh ${i + 1}"><img alt="" src="/files/${id}/thumb"></button>`).join('')}</div>` : ''}`
         : '<div class="muted no-img">Tem nhập tay, không có ảnh.</div>'}</div>
       <div class="dlg-form">
@@ -4052,8 +4139,8 @@ function chipDialog(g, chip, onSave, target = null) {
           <label class="field"><span>Nước sản xuất</span><input name="country" value="${esc(chip.country)}"></label>
         </div>
         <label class="field"><span>Hãng</span><input name="maker" value="${esc(chip.maker)}"></label>
-        <p class="muted small">Model, hãng, nước trong chứng thư lấy theo file yêu cầu / danh mục sản phẩm (sửa ở “✎ Sửa” của dòng). Giá trị ở đây chỉ dùng khi chỗ đó để trống.</p>
-        ${chip.check ? `<details class="plain"><summary class="small">ⓘ chi tiết kỹ thuật</summary><div class="small muted">${esc(chip.check)}</div></details>` : ''}
+        <p class="muted small">Kiểm tra các mã trên ảnh trước khi lưu. Để sửa thông tin hồ sơ, chọn “Sửa dòng”.</p>
+        ${chip.check ? `<details class="plain"><summary class="small">${icon('info')} Chi tiết kỹ thuật</summary><div class="small muted">${esc(chip.check)}</div></details>` : ''}
       </div>
     </div>
     ${mergeTargets.length ? `<div class="decide">
@@ -4068,13 +4155,24 @@ function chipDialog(g, chip, onSave, target = null) {
       ${inGroup ? '<button type="button" class="danger" data-act="del">Xoá tem</button>' : '<span></span>'}
       <div class="row"><button type="button" class="ghost" data-close>Huỷ</button><button type="button" data-act="ok">Lưu</button></div>
     </div>`, 'wide');
-  $$('[data-pick]', body).forEach((t) => t.addEventListener('click', () => { shown = t.dataset.pick; $('#chip-img').src = `/files/${shown}/main`; }));
+  const showFile = () => {
+    const img = S.images.find(i => i.id === shown);
+    if (img) $('#chip-file', body).textContent = imageInfo(img);
+  };
+  showFile();
+  $$('[data-pick]', body).forEach((t) => t.addEventListener('click', () => {
+    shown = t.dataset.pick;
+    $('#chip-img').src = `/files/${shown}/main`;
+    showFile();
+  }));
   $('[name="sn"]', body).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('[data-act="ok"]', body).click(); } });
   $('[data-act="ok"]', body).addEventListener('click', () => {
+    if (!inGroup && !$('[name="sn"]', body).value.trim()) return toast('Nhập SN trên tem hoặc bấm Huỷ.', true);
     const snap = snapshotCert();
     for (const f of ['sn', 'model', 'ref', 'lot', 'year', 'maker', 'country']) chip[f] = $(`[name="${f}"]`, body).value.trim();
     chip.sn = chip.sn.replace(/\s+/g, '');
     chip.conf = 1;
+    chip.userConfirmed = true;
     if (!inGroup) {
       d.chips[chip.id] = chip;
       for (const imgId of chip.images) {
@@ -4146,7 +4244,7 @@ function setRowSns(g, key, list) {
     const keep = assigned[u].map((sn, j) => {
       let chip = d.chips[existing[j]];
       if (chip) {
-        if (chip.sn !== sn) Object.assign(chip, { sn, conf: 1 });
+        if (chip.sn !== sn) Object.assign(chip, { sn, conf: 1, userConfirmed: true });
       } else {
         chip = { id: uid('c'), sn, model: '', year: '', maker: '', country: '', images: [], conf: 1, src: 'manual', kind: key };
         d.chips[chip.id] = chip;
@@ -4193,11 +4291,11 @@ function rowDialog(g, key, after = fillReviewChecks, onCancel = null) {
       ${f('country', 'Nước sản xuất', ov.country, `placeholder="${esc(base.country || '')}"`)}
       ${f('year', 'Năm sản xuất (điền vào = ghi đè năm đọc từ tem)', ov.year, `placeholder="${esc([...new Set((g.cells[key] || []).flat().map((id) => S.cert.data.chips[id]?.year).filter(Boolean))].join('; ') || 'tem không có năm')}"`)}
     </div>
-    <div class="muted small">Model / hãng / nước để trống = dùng theo file yêu cầu (chữ mờ); nếu ảnh tem khác, cột Check sẽ hỏi bạn chọn theo ảnh hay giữ theo yêu cầu. Điền vào = luôn dùng giá trị bạn nhập.</div>
+    <div class="muted small">Để trống để dùng thông tin hồ sơ. Nếu tem khác, bạn có thể chọn giá trị ngay dưới dòng đó.</div>
     <div class="muc-box">
       <div class="row spread"><b>Các mục ghi trong chứng thư</b>
-        <span class="row" style="gap:4px"><button type="button" class="ghost small" data-muc="add">+ Thêm mục</button><button type="button" class="ghost small" data-muc="reset">↺ Mặc định</button></span></div>
-      <div class="muted small">Sửa tên mục, xoá mục, đổi thứ tự (↑ ↓) hoặc thêm mục tự nhập. Mục trống giá trị sẽ không in ra.</div>
+        <span class="row" style="gap:4px"><button type="button" class="ghost small" data-muc="add">${icon('plus')} Thêm mục</button><button type="button" class="ghost small" data-muc="reset">${icon('refresh')} Mặc định</button></span></div>
+      <div class="muted small">Sửa tên mục, xoá mục, đổi thứ tự hoặc thêm mục tự nhập. Mục trống giá trị sẽ không in ra.</div>
       <div data-muc-list></div>
     </div>
     <label class="field"><span>SN (cách nhau bằng dấu chấm phẩy, theo thứ tự Máy 1, Máy 2…)${main ? '' : ' – chỉ ghi vào chứng thư khi tick “Có tem”'}</span><textarea name="sns" rows="3">${esc(snText)}</textarea></label>
@@ -4223,11 +4321,11 @@ function rowDialog(g, key, after = fillReviewChecks, onCancel = null) {
     mucList.innerHTML = muc.map((m, i) => `<div class="muc-row" data-muc-row>
         <input data-muc-label value="${esc(m.label || '')}" placeholder="Tên mục">
         ${m.f ? `<span class="muted small muc-src">tự lấy: ${esc(MUC_SOURCE[m.f] || m.f)}</span>` : `<input data-muc-value value="${esc(m.value || '')}" placeholder="Nội dung">`}
-        <button type="button" class="ghost small" data-muc="up" data-i="${i}" ${i ? '' : 'disabled'}>↑</button>
-        <button type="button" class="ghost small" data-muc="down" data-i="${i}" ${i < muc.length - 1 ? '' : 'disabled'}>↓</button>
-        <button type="button" class="ghost small danger-text" data-muc="del" data-i="${i}" title="Xoá mục">🗑</button>
+        <button type="button" class="ghost small" data-muc="up" data-i="${i}" aria-label="Đưa mục lên" ${i ? '' : 'disabled'}>${icon('up')}</button>
+        <button type="button" class="ghost small" data-muc="down" data-i="${i}" aria-label="Đưa mục xuống" ${i < muc.length - 1 ? '' : 'disabled'}>${icon('down')}</button>
+        <button type="button" class="ghost small danger-text" data-muc="del" data-i="${i}" title="Xoá mục">${icon('trash')}</button>
       </div>`).join('') + (missing.length ? `<div class="row small" style="gap:4px;margin-top:4px"><span class="muted">Thêm lại mục có sẵn:</span>
-        ${missing.map((m) => `<button type="button" class="linklike" data-muc="restore" data-f="${m.f}">+ ${esc(m.label)}</button>`).join('')}</div>` : '');
+        ${missing.map((m) => `<button type="button" class="linklike" data-muc="restore" data-f="${m.f}">${icon('plus')} ${esc(m.label)}</button>`).join('')}</div>` : '');
   };
   drawMuc();
   $('.muc-box', body).addEventListener('click', (e) => {
@@ -5078,7 +5176,8 @@ function dedupeSns() {
       const sn = normSn(chip?.sn);
       if (!sn || allowed.has(sn)) continue;
       const first = seen.get(sn);
-      if (!first) { seen.set(sn, { g, id }); continue; }
+      if (!first) { seen.set(sn, { g, id, key: r.key }); continue; }
+      if (first.g !== g || first.key !== r.key || touched(chip) || touched(d.chips[first.id])) continue;
       removed.push(chip.sn);
       for (const imgId of chip.images || []) {
         const keep = d.chips[first.id];
@@ -5115,8 +5214,6 @@ async function renderPreview() {
     fromDraft ? api(`/api/certs/${S.cert.id}/draft-preview`).catch(() => null) : null]);
   if (S.step !== 4 || S.cert !== cert) return;
   const draftHtml = draftDoc?.html || '';
-  const info = p.info;
-  const line = ([text, style]) => `<div class="line">${style === true ? `<b>${esc(text)}</b>` : style === 'italic' ? `<i>${esc(text)}</i>` : esc(text)}</div>`;
   const rowId = (r) => `row-${r.group_id}-${r.key}`;
   const flagged = p.rows.filter((r) => r.issues?.length);
   const general = p.general || [];
@@ -5131,18 +5228,18 @@ async function renderPreview() {
   $('#step').innerHTML = `
     ${done ? `<section class="done-panel" role="status" aria-labelledby="done-title">
       <div class="row spread">
-        <div><h3 id="done-title"><span class="badge success">✓ Đã xuất</span> ${done.name ? esc(done.name) : 'Chứng thư đã được xuất'}</h3>
+        <div><h3 id="done-title"><span class="badge success">${icon('check')} Đã xuất</span> ${done.name ? esc(done.name) : 'Chứng thư đã được xuất'}</h3>
           <div class="small muted">${done.at ? `Lúc ${esc(fmtWhen(done.at))} · ` : ''}Ảnh sẽ tự xoá sau 90 ngày kể từ lần xuất cuối. Sửa tiếp rồi xuất lại nếu cần.</div></div>
-        <button type="button" class="ghost" id="redownload">${done.url ? '⬇ Tải lại file' : '⬇ Xuất & tải lại'}</button>
+        <button type="button" class="ghost" id="redownload">${icon('download')}${done.url ? 'Tải lại file' : 'Xuất & tải lại'}</button>
       </div>
       ${done.warnings?.length ? `<details class="plain"><summary class="small">Đã xuất kèm ${done.warnings.length} cảnh báo bạn chấp nhận</summary><ul class="small">${done.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
     </section>` : ''}
-    ${total ? `<details id="export-issues" class="review-summary notice">
+    ${total || omitted ? `<details id="export-issues" class="review-summary notice">
       <summary>Cần kiểm tra · ${total} mục${omitted ? ` · ${omitted} chưa xếp, không xuất` : ''}</summary>
       ${flagged.map((r) => `<div class="review-line">
         <a href="#" data-jump="${esc(rowId(r))}">${esc([r.stt, r.lines[0]?.[0]].filter(Boolean).join('. '))}</a>
         <ul>${r.issues.map((x) => `<li class="${lvl(x.level)}-text">${esc(x.text)}</li>`).join('')}</ul>
-        <a class="fix-link" data-fix-group="${esc(r.group_id)}" data-fix-key="${esc(r.key)}">Sửa</a>
+        <button type="button" class="link-btn fix-link" data-fix-group="${esc(r.group_id)}" data-fix-key="${esc(r.key)}">Đối chiếu</button>
       </div>`).join('')}
       ${general.length ? `<ul class="general-issues">${general.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
     </details>` : '<div class="banner success" role="status">Không có cảnh báo.</div>'}
@@ -5151,61 +5248,33 @@ async function renderPreview() {
     ${draftHtml ? `<div class="doc draft-doc">${draftHtml}</div>
     <details class="plain row-check" id="row-check"><summary>Kiểm tra và sửa từng dòng</summary>` : ''}
     <div class="doc">
-      <h1>CHỨNG THƯ GIÁM ĐỊNH</h1>
-      <div class="center">Số: ${esc(info.so)}</div>
-      <div class="center">Ngày: ${esc(info.ngay)}</div>
-      <h3 style="margin-top:16px">THÔNG TIN CHUNG</h3>
-      <table class="info">
-        <tr><td>Đơn vị yêu cầu giám định:</td><td><b>${esc(info.don_vi)}</b></td></tr>
-        <tr><td>Tên hàng:</td><td>${esc(info.ten_hang)}</td></tr>
-        <tr><td>Số lượng:</td><td>${esc(p.count_label)}</td></tr>
-        <tr><td>Nội dung yêu cầu giám định:</td><td>${esc(info.noi_dung)}</td></tr>
-      </table>
-      <h3 style="margin-top:16px">KẾT QUẢ GIÁM ĐỊNH</h3>
-      <p>Theo yêu cầu của ${esc(info.cong_ty_yc || info.don_vi)}, chúng tôi - Giám định viên đã tiến hành kiểm tra thực tế toàn bộ hàng hóa nêu trên. Kết quả như sau:</p>
-      <p><b>Bao bì:</b> ${esc(info.bao_bi)}</p>
-      <p><b>${esc(info.de_muc_kq)}</b></p>
+      ${certificateHead(p)}
       <table class="result">
-        <thead><tr><th>STT</th><th>Tên hàng, chủng loại</th><th>Số lượng</th><th class="webonly">Kiểm tra</th></tr></thead>
+        <thead><tr><th>STT</th><th>Tên hàng, chủng loại</th><th>Số lượng</th></tr></thead>
         <tbody>${p.rows.map((r) => `<tr id="${esc(rowId(r))}" class="${r.issues?.length ? 'flag' : ''}">
           <td class="stt"><b>${esc(r.stt)}</b></td>
-          <td>${r.lines.map(line).join('')}</td>
-          <td class="qty">${esc(r.qty)}</td>
-          <td class="webonly">
-            <div class="row-actions">
-              <button type="button" class="link-btn" data-edit-row="${esc(r.group_id)}" data-key="${esc(r.key)}">✎ Sửa</button>
-              ${r.kind === 'main' ? `<button type="button" class="link-btn" data-add-acc="${esc(r.group_id)}" title="Thêm thiết bị đi kèm">+ Đi kèm</button>` : ''}
-              <button type="button" class="icon-btn" data-del-row="${esc(r.group_id)}" data-key="${esc(r.key)}" title="${r.kind === 'main' ? 'Xoá cả thiết bị (máy chính và thiết bị đi kèm)' : 'Xoá dòng này'}" aria-label="${r.kind === 'main' ? 'Xoá cả thiết bị' : 'Xoá dòng này'}">🗑</button>
+          <td>${certificateLines(r.lines)}
+            <div class="review-tools">
+            <div class="row tight">
+              <button type="button" class="link-btn" data-fix-group="${esc(r.group_id)}" data-fix-key="${esc(r.key)}">Đối chiếu tem</button>
+              <button type="button" class="link-btn" data-edit-row="${esc(r.group_id)}" data-key="${esc(r.key)}">Sửa dòng</button>
+              ${r.kind === 'main' ? `<button type="button" class="link-btn" data-add-acc="${esc(r.group_id)}" title="Thêm thiết bị đi kèm">${icon('plus')} Đi kèm</button>` : ''}
+              <button type="button" class="icon-btn" data-del-row="${esc(r.group_id)}" data-key="${esc(r.key)}" title="${r.kind === 'main' ? 'Xoá cả thiết bị (máy chính và thiết bị đi kèm)' : 'Xoá dòng này'}" aria-label="${r.kind === 'main' ? 'Xoá cả thiết bị' : 'Xoá dòng này'}">${icon('trash')}</button>
             </div>
-            ${checkTags(r.checks, false, { group: r.group_id, row: r.key }, r.issues)}
-            ${r.formula ? `<div class="muted small" title="Cách tính số lượng">${esc(r.formula)}</div>` : ''}
+            ${checkTags(r.checks, { group: r.group_id, row: r.key }, r.issues)}
+            </div>
           </td>
+          <td class="qty" title="${esc(r.formula)}">${esc(r.qty)}</td>
         </tr>`).join('')}</tbody>
       </table>
-      <p><b>Tình trạng:</b> ${esc(info.tinh_trang)}</p>
-      <table class="info">
-        <tr><td>Địa điểm giám định:</td><td>${esc(info.dia_diem)}</td></tr>
-        <tr><td>Thời gian giám định:</td><td>${esc(info.thoi_gian)}</td></tr>
-      </table>
-      <table class="info" style="margin-top:24px"><tr>
-        <td class="center"><b>GIÁM ĐỊNH VIÊN</b><br><br><br>${esc(info.gdv)}</td>
-        <td class="center"><b>GIÁM ĐỐC</b><br><br><br>${esc(info.giam_doc)}</td>
-      </tr></table>
-      ${p.appendix?.length ? `<h2 class="center appendix-title">PHỤ LỤC SERIAL NUMBER</h2>
-        ${p.appendix.map((a) => `<div class="appendix-item"><b>${esc(a.title)}</b>${a.code ? `<div>${esc(a.code)}</div>` : ''}
-          <table class="sn-grid"><thead><tr>${'<th>STT</th><th>Serial</th>'.repeat(a.pairs)}</tr></thead><tbody>
-          ${Array.from({ length: Math.ceil(a.total / a.pairs) }, (_, r) => `<tr>${Array.from({ length: a.pairs }, (_, k) => {
-            const n = r * a.pairs + k;
-            return n < a.total ? `<td>${n + 1}</td><td class="mono${a.sns[n] ? '' : ' blank'}">${esc(a.sns[n] || '')}</td>` : '<td></td><td></td>';
-          }).join('')}</tr>`).join('')}
-          </tbody></table></div>`).join('')}` : ''}
+      ${certificateEnd(p)}
     </div>
     ${draftHtml ? '</details>' : ''}
     <div class="actionbar">
-      <a class="btn ghost back" href="#/cert/${S.cert.id}/3">←<span class="back-lbl"> Quay lại sắp xếp tem</span></a>
+      <a class="btn ghost back" href="#/cert/${S.cert.id}/3">${icon('left')}<span class="back-lbl"> Duyệt chứng thư</span></a>
       <div class="row">
-        <button type="button" class="ghost" id="add-group-preview">+ Thêm thiết bị</button>
-        <button type="button" class="ghost" id="edit-info">✎ Thông tin chung</button>
+        <button type="button" class="ghost" id="add-group-preview">${icon('plus')} Thêm thiết bị</button>
+        <button type="button" class="ghost" id="edit-info">${icon('edit')} Thông tin chung</button>
         <button type="button" id="export">${done ? 'Xuất lại (.docx)' : total ? `Xuất chứng thư (còn ${total} cảnh báo)` : 'Xuất chứng thư (.docx)'}</button>
       </div>
     </div>`;
@@ -6235,7 +6304,7 @@ async function renderTrain() {
   const conf = Object.entries(stats.confusions || {}).sort((a, b) => b[1] - a[1]).slice(0, 8);
   const pct = Math.min(100, (100 * u.bytes) / TRAIN.cap);
   const where = TRAIN.mode === 'folder' && TRAIN.dir
-    ? `<span class="badge success">✓ Thư mục</span> <b>${esc(TRAIN.dir.name)}</b> ${perm ? '' : '<span class="badge warning">Chưa cho phép ghi</span>'}`
+    ? `<span class="badge success">${icon('check')} Thư mục</span> <b>${esc(TRAIN.dir.name)}</b> ${perm ? '' : '<span class="badge warning">Chưa cho phép ghi</span>'}`
     : TRAIN.mode === 'zip' ? '<span class="badge info">Lưu trong trình duyệt</span> <span class="small muted">tải .zip để chép về máy</span>'
       : '<span class="badge neutral">Chưa bật</span>';
   if (location.hash.replace(/^#\/?/, '').split('/')[0] !== 'train') return;
@@ -6257,7 +6326,7 @@ async function renderTrain() {
       <h2>Dung lượng</h2>
       <p id="train-usage"><b>Dữ liệu train: ${trainSize(u.bytes)} / ${trainSize(TRAIN.cap)} · ${u.count.toLocaleString('vi-VN')} ảnh chưa train</b>${TRAIN.mode === 'folder' && !perm ? ' <span class="small muted">(chưa đọc được thư mục)</span>' : ''}</p>
       <div class="progress" role="progressbar" aria-label="Dung lượng dữ liệu train" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><div class="${pct >= 100 ? 'bad' : ''}" style="width:${pct}%"></div></div>
-      ${u.bytes >= TRAIN.cap ? '<div class="banner warning" role="status" style="margin-top:12px">⚠ Đã đầy – ngừng lưu ảnh mới. Ảnh chưa train không bao giờ bị tự xoá: train xong rồi bấm “Đã train xong”, hoặc tăng giới hạn.</div>' : ''}
+      ${u.bytes >= TRAIN.cap ? `<div class="banner warning" role="status" style="margin-top:12px">${icon('alert')} Đã đầy – ngừng lưu ảnh mới. Ảnh chưa train không bao giờ bị tự xoá: train xong rồi bấm “Đã train xong”, hoặc tăng giới hạn.</div>` : ''}
       ${u.staged ? `<p class="small">${u.staged.toLocaleString('vi-VN')} ảnh cắt đang chờ trong trình duyệt${TRAIN.mode === 'folder' ? ' (sẽ ghi vào thư mục khi được phép)' : ' – bấm “Tải dữ liệu train (.zip)”'}.</p>` : ''}
       <p class="small muted" id="train-copies">Ảnh tạm trong trình duyệt (chờ cắt): ${copies.length.toLocaleString('vi-VN')} ảnh · ${trainSize(copyBytes)} – tự xoá sau khi cắt hoặc sau ${TRAIN_COPY_DAYS} ngày.</p>
       <div class="row" style="align-items:flex-end">
