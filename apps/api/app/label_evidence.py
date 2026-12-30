@@ -30,7 +30,7 @@ def inspect_photos(item, images):
         raw = img.get("ai")
         if img.get("status") != "done":
             continue
-        raw = raw or {}
+        raw = verify.stored_photo(raw) or {}
         checked = verify.validate_codes(raw)
         tokens = {_code(s) for s in re.findall(r"[A-Za-z0-9]+(?:[./_-][A-Za-z0-9]+)*", raw.get("text") or "")}
         matches = set()
@@ -45,6 +45,12 @@ def inspect_photos(item, images):
             matches.clear()
         proof[img["id"]] = {"sn": sns, "ref": checked.get("ref") or "", "lot": checked.get("lot") or "",
                             "rows": sorted(matches)}
+        model = _code(raw.get("model"))
+        direct = codes.get(_code(checked.get("ref")), set()) | (codes.get(model, set()) if model in tokens else set())
+        if len(matches) == 1 and matches == direct:
+            proof[img["id"]]["exact"] = next(iter(matches))
+        if not checked:
+            proof[img["id"]]["excluded"] = True
     return proof
 
 
@@ -55,11 +61,11 @@ def for_placement(images, proof):
         if not p or not img.get("ai"):
             yield img
             continue
-        ai = dict(img["ai"], ref=p["ref"], lot=p["lot"], sn=next(iter(p["sn"]), ""),
+        ai = dict(verify.stored_photo(img["ai"]), ref=p["ref"], lot=p["lot"], sn=next(iter(p["sn"]), ""),
                   sn_list=p["sn"] if len(p["sn"]) > 1 else [], dropped_sn="", check="")
         if len(p["rows"]) == 1 and ai.get("kind") != p["rows"][0]:
             ai.update(kind=p["rows"][0], model="")
-        yield {**img, "ai": ai, "verified_codes": True}
+        yield {**img, "ai": ai, "verified_codes": True, "exact_row": p.get("exact")}
 
 
 def _fits(proof, row):
@@ -74,6 +80,8 @@ def _verified(label, sources):
             continue
         candidates = [v for p in sources for v in (p[key] if key == "sn" else [p[key]])]
         checked[key] = value if _code(value) and any(_code(value) == _code(v) for v in candidates) else ""
+    if checked.get("ref"):
+        checked["printed_ref"] = True
     return checked
 
 
@@ -102,6 +110,11 @@ def check_output(cert_id, data):
                         continue
                     sources = [proof[k] for k in c.get("images") or [] if k in proof and
                                (c.get("userMoved") or _fits(proof[k], row))]
+                    if sources and all(p.get("excluded") for p in sources) and not c.get("userMoved"):
+                        for key in ("sn", "ref", "lot", "model", "year", "maker", "country"):
+                            original = c.get("ai0") or {}
+                            if key not in original or original[key] == c.get(key):
+                                c[key] = ""
                     c["codeProof"] = _verified(c, sources)
                     # A shared serial is one unit, not evidence that every photo carries the first LOT.
                     serial = _code(c.get("sn"))
@@ -117,7 +130,7 @@ def check_output(cert_id, data):
             kept = []
             for fact in facts:
                 p = proof.get(fact.get("image"))
-                if not p or not _fits(p, row) or (data.get("userSkip") or {}).get(fact["image"]):
+                if not p or p.get("excluded") or not _fits(p, row) or (data.get("userSkip") or {}).get(fact["image"]):
                     continue
                 fact["codeProof"] = _verified(fact, [p])
                 kept.append(fact)

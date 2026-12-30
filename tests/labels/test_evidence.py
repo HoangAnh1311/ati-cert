@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from app import barcode, verify, vision
@@ -23,6 +24,58 @@ def codes(result):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_only_a_close_legible_label_supplies_fields(self):
+        raw = answer("Model: MX42\nSN S1094\nLOT L90", sn="S1094", lot="L90", year="2025")
+        for framing, box in (("overview", [0, 0, 900, 900]), ("unclear", [100, 300, 910, 890]),
+                             ("close", [421, 220, 490, 315]), ("close", [])):
+            found = vision.normalize_result(dict(raw, framing=framing, label_box=box), ["main"])
+            self.assertEqual(found["photo"], "thiet_bi")
+            self.assertFalse(any(found[k] for k in ("sn", "lot", "model", "year", "text")))
+        close = vision.normalize_result(dict(raw, framing="close", label_box=[160, 320, 730, 710]), ["main"])
+        self.assertEqual(close["sn"], "S1094")
+
+    def test_independent_reader_must_see_the_serial_and_its_own_marker(self):
+        ai = answer("REF MX42\nLOT L90\nS/N: 9171", ref="MX42", lot="L90", sn="9171")
+        valid = ("Serial No.: 9171", "S/N: 9171", "SN 9171", "(01)123456(21)9171", "LOT L90 SN 9171")
+        for line in (*valid, "LOT 9171", "No. 9171", "N° 9171", "№ 9171", "See SN 9171", "SN 9172"):
+            with self.subTest(line=line):
+                lines = ["REF MX42", "LOT L90", "See SN on label", line]
+                with patch.object(verify, "_ocr", return_value=(lines, [], None, [1.0] * len(lines))):
+                    out = verify._pixel_check(ai, b"")
+                expected = "9171" if line in valid else ""
+                self.assertEqual(codes(out), ("MX42", "L90", expected))
+        with patch.object(verify, "_ocr", return_value=([], [], None, [])):
+            self.assertEqual(verify._pixel_check(ai, b"")["photo"], "thiet_bi")
+            self.assertEqual(verify._pixel_check(dict(ai, barcode={"sn": ["9171"]}), b"")["sn"], "9171")
+
+    def test_separate_marker_box_must_be_a_heading_not_an_instruction(self):
+        ai = answer("REF MX42\nSN 9171", ref="MX42", sn="9171")
+        boxes = [[[x, 0], [x+40, 0], [x+40, 20], [x, 20]] for x in (0, 44)]
+        for label in ("SN", "Xem SN trên nhãn", "See SN on label", "LOT"):
+            with patch.object(verify, "_ocr", return_value=([label, "9171", "REF MX42"], boxes, None, [1]*3)):
+                self.assertEqual(verify._pixel_check(ai, b"")["sn"], "9171" if label == "SN" else "")
+
+    def test_pixel_check_keeps_serial_lists_and_vetoes_swapped_fields(self):
+        ai = answer("REF L90\nLOT MX42\nSN X20144 X20145", ref="L90", lot="MX42",
+                    sn="X20144", sn_list=["X20144", "X20145"])
+        with patch.object(verify, "_ocr", return_value=(["REF MX42", "LOT L90", "SN X20144", "X20145"],
+                                                        [], None, [1]*4)):
+            out = verify._pixel_check(ai, b"")
+        self.assertEqual(codes(out), ("", "", "X20144"))
+        self.assertEqual(out["sn_list"], ai["sn_list"])
+
+    def test_legacy_overviews_do_not_contribute_invented_fields(self):
+        for fields in (
+            dict(text="REF: 8097514\nSN: 8097514\nLOT: 230301", ref="8097514", lot="230301"),
+            dict(text="S/N: 30000009\nLOT: L19", sn="30000009", lot="L19"),
+            dict(text="Serial No.: 9712\nREF: 123456\nLOT: 202301", ref="123456", sn="9712", lot="202301"),
+        ):
+            source = answer(**fields)
+            out = verify.stored_photo(source)
+            self.assertEqual(out["photo"], "thiet_bi")
+            self.assertEqual(codes(out), ("", "", ""))
+            self.assertEqual(source["photo"], "tem")
+
     def test_unmarked_board_and_quantity(self):
         fields = dict(ref="8713350946BOARD-X", lot="12", sn="871335094BOARD-X", sn_marker="S/N")
         for kind in ("main", "none"):

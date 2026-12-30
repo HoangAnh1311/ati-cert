@@ -851,6 +851,12 @@ def resolve(images: list[dict], item: dict) -> dict:
     out = {}
     for im in done:
         p = placed.get(im["id"]) or placement()
+        # Use the same verified destination for serial-free facts and serial chips.
+        # A neighbouring sheet or timestamp cannot override a unique printed match.
+        exact = im.get("exact_row")
+        if exact in names and p["src"] != "user" and im["ai"].get("photo") in LABEL_PHOTOS:
+            out[im["id"]] = {"kind": exact, "src": "tem", "note": "", "conf": 1.0, "sugg": [], "seg": p["seg"]}
+            continue
         sugg = [{"kind": t, "why": why} for t, why in p["sugg"] if t in names]
         if p["target"]:
             src = "seq" if p["flag"] else p["src"] if p["src"] in ("tem", "sheet") else "seq"
@@ -885,7 +891,8 @@ def row_facts(done: list[dict], kinds: dict, keys: Optional[set] = None) -> dict
     found = {}
     for im in done:
         ai, k = im["ai"], (kinds.get(im["id"]) or {}).get("kind")
-        if not k or ai.get("sn") or (keys is not None and k not in keys) or is_paper(ai) or is_shipping(ai):
+        if (not k or ai.get("sn") or ai.get("photo", "tem") not in LABEL_PHOTOS
+                or (keys is not None and k not in keys) or is_paper(ai) or is_shipping(ai)):
             continue
         fact = {f: (ai.get(f) or "").strip() for f in FACT_FIELDS}
         if any(fact.values()):

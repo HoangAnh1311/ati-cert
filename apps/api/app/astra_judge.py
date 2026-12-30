@@ -87,7 +87,7 @@ def cases(data, images):
         if (not rows.get(gid) or image in protected or img["status"] != "done"
                 or len(placed[image]) > 1):
             continue
-        ai = json.loads(img.get("ai") or "{}") or {}
+        ai = verify.stored_photo(json.loads(img.get("ai") or "{}") or {})
         if (ai.get("photo") not in sequence.LABEL_PHOTOS or sequence.is_paper(ai)
                 or sequence.is_shipping(ai) or len(ai.get("sn_list") or []) > 1):
             continue

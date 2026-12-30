@@ -1907,6 +1907,17 @@ function syncChips() {
   }
   for (const img of S.images) {
     if (img.status !== 'done') continue;
+    const verified = proofOf(img);
+    if ((notLabel(img) || verified?.excluded) && !d.userSkip[img.id]) {
+      const placed = d.placed[img.id];
+      if (placed !== 'skip' && (!placed || !touched(d.chips[placed]))) {
+        if (placed) forgetImage(img.id, true);
+        d.placed[img.id] = 'skip';
+        d.placedAt[img.id] = placeSig(img);
+        changed = true;
+      }
+      continue;
+    }
     if (d.placed[img.id]) {
       const was = String(d.placedAt[img.id] ?? 0);
       if (was === placeSig(img)) continue;
@@ -2006,7 +2017,7 @@ function syncChips() {
     }
   }
   for (const img of S.images) {
-    if (d.placed[img.id] !== 'skip' || d.userSkip[img.id] || img.ai?.sn) continue;
+    if (d.placed[img.id] !== 'skip' || d.userSkip[img.id] || img.ai?.sn || notLabel(img)) continue;
     const evidence = proofOf(img) || img.ai;
     if (evidence?.ref || evidence?.lot || img.ai?.year) continue;
     const sn = fuseOf(img)?.attach;
@@ -2558,7 +2569,7 @@ const poolSig = (i) => (i.pool ? `${i.group_id}|${i.pool.src}|${i.pool.via}|${i.
 const groupNo = (gid) => { const n = S.cert.data.groups.findIndex((g) => g.id === gid); return n < 0 ? '' : `Thiết bị ${pad2(n + 1)}`; };
 const groupTitle = (gid) => { const g = S.cert.data.groups.find((x) => x.id === gid); return g ? `${groupNo(gid)}${g.item?.ten_hang ? ` · ${g.item.ten_hang}` : ''}` : ''; };
 const NOT_LABEL = ['thiet_bi', 'giay_to', 'bao_bi', 'van_chuyen', 'khac'];
-const notLabel = (i) => i.status === 'done' && NOT_LABEL.includes(i.ai?.photo);
+const notLabel = (i) => i.status === 'done' && (NOT_LABEL.includes(i.ai?.photo) || !!proofOf(i)?.excluded);
 
 function poolCard() {
   const groups = S.cert.data.groups;

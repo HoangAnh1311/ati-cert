@@ -107,7 +107,7 @@ def review(data, images):
             stats["no_machine"] += 1
         if image["id"] in assigned or image["id"] in protected:
             continue
-        ai = json.loads(image["ai"] or "{}") or {}
+        ai = verify.stored_photo(json.loads(image["ai"] or "{}") or {})
         if ai.get("photo") not in ("tem", "khong_sn", "khong_model"):
             continue
         if not ai.get("sn"):

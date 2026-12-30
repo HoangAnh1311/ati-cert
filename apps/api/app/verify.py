@@ -1,18 +1,19 @@
-"""Check the vision model's answer against itself and the request before it counts as a label.
+"""Check the vision model's answer against the printed label before using it.
 
-The model is the only reader. The checks use its own transcript ("text") and fields:
+The first pass uses the model's transcript ("text") and fields:
   * REF, LOT and SN need independent evidence: a marked value, a table column or the corresponding GS1 field;
   * a single missing serial line on a model-only label can be kept for review at low confidence;
   * filler serials (1234567890, 000000) and shipping / logistics labels are rejected;
   * the request can corroborate a model or REF, never a lot or serial;
   * a serial-free label still carries product, batch and manufacturing evidence.
-The RapidOCR helpers below are kept for the benchmarks in bench/; production grounding does not call them.
+Live captures also need independent pixel or typed barcode evidence.
 """
 import asyncio
 import io
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, Optional
 
 from PIL import Image
@@ -20,6 +21,8 @@ from PIL import Image
 log = logging.getLogger("gskt")
 
 _engine = None
+# Serialize this reader without occupying the shared upload and storage threads.
+_pixel_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="label-ocr")
 _gate = asyncio.Semaphore(4)
 
 SN_MARKER = re.compile(
@@ -532,6 +535,124 @@ def _check_sn(sn: str, lines: list[str], marker: Optional[bool], printed: Option
 def _drop(result: dict, photo: str, note: str) -> dict:
     return {**result, "kind": "none", "photo": photo, "sn": "", "sn_marker": "", "sn_list": [], "model": "", "ref": "", "lot": "", "product": "", "year": "",
             "mfg_date": "", "maker": "", "country": "", "confidence": 0.0, "check": note}
+
+
+def overview(result):
+    out = _drop(result, "thiet_bi", "Ảnh toàn cảnh hoặc không đọc rõ tem")
+    for key in ("barcode", "boxes", "reread", "dropped_sn", "kind_ai"):
+        out.pop(key, None)
+    out["text"] = ""
+    return out
+
+
+def stored_photo(ai):
+    """Quarantine old, internally inconsistent reads without changing the saved source."""
+    if not ai or ai.get("photo") not in ("tem", "khong_sn", "khong_model"):
+        return ai
+    label = (ai.get("boxes") or {}).get("label")
+    if label and len(label) == 4 and (label[2] - label[0]) * (label[3] - label[1]) < 0.04:
+        return overview(ai)
+    if ai.get("pixel_checked") or any((ai.get("barcode") or {}).get(k) for k in ("sn", "lot", "ref")):
+        return ai
+    sn, ref, lot = (_norm(ai.get(k)) for k in ("sn", "ref", "lot"))
+    if not (sn or ref or lot):
+        return ai
+    text = ai.get("text") or ""
+    # Fictitious template reads often contain a counting sequence, the same number
+    # under two incompatible headings, or a serial made almost entirely of zeros.
+    example_ref = ref.isdigit() and len(ref) >= 5 and (placeholder(ref) or
+        all(ord(b) - ord(a) == 1 for a, b in zip(ref, ref[1:])))
+    example_sn = re.fullmatch(r"[1-9]0{5,}[0-9]", sn) and not ai.get("sn_list")
+    serials = re.findall(r"(?i)\bS\s*/?\s*N\b\s*[:：#]?\s*(\d{6,})\b", text)
+    if (example_ref or example_sn or any(placeholder(value) for value in serials)
+            or (ref.isdigit() and _marked_anywhere(ref, text))):
+        return overview(ai)
+    return ai
+
+
+def _serial_heading(text):
+    """A printed serial field, not a generic number sign or an instruction about SN."""
+    text = text.strip(" []:：#.-")
+    if text == "(21)":
+        return True
+    match = CODE_MARKER.fullmatch(text)
+    return bool(match and match["sn"] and SN_MARKER.fullmatch(match["sn"])
+                and match["sn"].upper() not in ("N°", "Nº", "№"))
+
+
+def _pixel_check(ai, jpeg):
+    """No request text or candidate codes are supplied to the second reader."""
+    lines, boxes, _, scores = _ocr(jpeg)
+    lines = [line if score >= 0.55 else "" for line, score in zip(lines, scores)]
+    barcode = ai.get("barcode") or {}
+    listed = ai.get("sn_list") or ([ai["sn"]] if ai.get("sn") else [])
+    # Never let an instruction such as "see SN on label" qualify a number elsewhere.
+    printed = _evidence(lines, listed)
+    marked = {_norm(v) for line in lines if (v := gs1(line).get("21"))}
+    if len(listed) > 1:
+        for i, line in enumerate(lines):
+            heading = CODE_MARKER.match(line.strip())
+            if heading and _serial_heading(heading.group()):
+                block = [line]
+                for following in lines[i + 1:]:
+                    if not CODE_TOKEN.fullmatch(following) or CODE_MARKER.match(following):
+                        break
+                    block.append(following)
+                marked.update(_evidence(block, listed)["sn"])
+
+    def decoded(key, value):
+        return _norm(value) in {_norm(v) for v in barcode.get(key) or []}
+
+    def serial(value):
+        if decoded("sn", value):
+            return True
+        if _supported(value, marked):
+            return True
+        for i, line in enumerate(lines):
+            for offset in _span_hits(_norm(value), line, fold=True):
+                before = _prefix_before(line, offset).strip()
+                if before:
+                    markers = list(CODE_MARKER.finditer(before))
+                    if (markers and (len(markers) > 1 or not before[:markers[-1].start()].strip(" [("))
+                            and _serial_heading(before[markers[-1].start():])
+                            and _supported(value, _evidence([line])["sn"])):
+                        return True
+                    continue
+                for neighbor in (_box_left(boxes, i), _line_above(boxes, i)):
+                    if neighbor is not None and _serial_heading(lines[neighbor]):
+                        return True
+        return False
+
+    out = dict(ai, pixel_checked=True)
+    kept = [v for v in listed if serial(v)]
+    if not kept:
+        out.update(sn="", sn_list=[], sn_marker="", dropped_sn="", photo="khong_sn")
+        out.pop("reread", None)
+    else:
+        out.update(sn=kept[0], sn_list=kept if len(kept) > 1 else [])
+    for key in ("ref", "lot"):
+        value = ai.get(key)
+        if not value or decoded(key, value) or _supported(value, printed[key]):
+            continue
+        if any(_supported(value, values) for values in printed.values()) or not _find(value, lines):
+            out[key] = ""
+    if not kept and not (out.get("ref") or out.get("lot")):
+        visible = any(_find(ai[k], lines) for k in ("model", "year", "maker") if ai.get(k))
+        if not visible:
+            return overview(ai)
+    if listed and not kept:
+        out["check"] = "Không xác nhận được ký hiệu và số sê-ri trên ảnh"
+    return out
+
+
+async def confirm_photo(ai, jpeg):
+    if ai.get("photo") not in ("tem", "khong_sn", "khong_model"):
+        return ai
+    try:
+        return await asyncio.get_running_loop().run_in_executor(_pixel_reader, _pixel_check, ai, jpeg)
+    except Exception:
+        log.warning("Independent label verification unavailable; skipping auto-fill", exc_info=True)
+        return overview(ai)
 
 
 def known_codes(item: Optional[dict]) -> set:

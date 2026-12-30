@@ -145,7 +145,8 @@ def kv_update(key: str, update: Callable[[Any], Any], default: Any = None) -> An
 
 
 def image_to_dict(row: sqlite3.Row, lite: bool = False) -> dict:
-    ai = json.loads(row["ai"]) if row["ai"] else None
+    from . import verify
+    ai = verify.stored_photo(json.loads(row["ai"])) if row["ai"] else None
     if lite and ai:
         ai["has_text"] = bool(ai.pop("text", ""))
     from . import pool

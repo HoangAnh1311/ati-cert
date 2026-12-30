@@ -319,7 +319,11 @@ def _segments(photo: dict, pos: int, request: set = frozenset()) -> list[dict]:
     new = lambda: {**base, "bar": defaultdict(set), "unmarked_model": set(), **{f: {} for f in ("ref", "lot", "sn", "model")}}  # noqa: E731
     segs = [new()]
     paper = bool(DOCUMENT.search(text))
+    confirmed = {_n(v) for v in (ai.get("sn_list") or [ai.get("sn") or ""])}
     for field, value in marked(text):
+        if ai.get("pixel_checked") and field in ("sn", "ref", "lot"):
+            if _n(value) not in (confirmed if field == "sn" else {_n(ai.get(field) or "")}):
+                continue
         if field == "model" and paper:
             continue
         seg = segs[-1]
@@ -395,7 +399,7 @@ def _segments(photo: dict, pos: int, request: set = frozenset()) -> list[dict]:
 
 def is_label(photo: dict) -> bool:
     """A device label: not a shipping / package label ("Package: 1/6"), a sheet or an overview."""
-    ai = photo.get("ai") or {}
+    ai = verify.stored_photo(photo.get("ai") or {})
     text = ai.get("text") or ""
     if ai.get("photo", "tem") not in sequence.LABEL_PHOTOS or verify._is_shipping(text) or PACKAGE.search(text):
         return False

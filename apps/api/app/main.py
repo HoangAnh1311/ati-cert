@@ -409,7 +409,11 @@ async def _finish(image_id: str, attempt: int, result: dict, item: dict, jpeg: b
         except Discarded:
             return
         except Exception:
-            log.exception("grounding/matching failed for %s, keeping the plain AI result", image_id)
+            log.exception("grounding/matching failed for %s, requiring independent verification", image_id)
+        try:
+            result = await _cancellable(image_id, verify.confirm_photo(result, jpeg))
+        except Discarded:
+            return
         drop_main = config.IMAGE_STORE == "none"
         updated = db.execute(
             "UPDATE images SET status='done', ai=?, error=NULL" + (", key_main=NULL" if drop_main else "") + " WHERE id=? AND attempt=?",

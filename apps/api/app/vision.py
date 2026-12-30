@@ -83,7 +83,10 @@ COUNTRIES = {
 
 PROMPT = """Bạn là giám định viên đọc tem nhãn (nameplate/label) trên thiết bị y tế.
 Ảnh này thuộc danh mục: {group_name} (model máy chính: {group_model}).
-Bước 1 – photo: ảnh này là gì?
+Bước 1 – nhìn bố cục trước khi đọc chữ. framing = close chỉ khi một tem rõ nét là chủ thể của ảnh, đọc được ký hiệu ngay cạnh mã.
+Nếu thấy nhiều sản phẩm, nhiều túi xếp cạnh nhau, toàn bộ khay hoặc toàn cảnh máy thì framing = overview và photo = thiet_bi.
+Không phóng đoán mã từ các tem nhỏ trong ảnh toàn cảnh. Nếu chữ mờ, phản sáng hoặc chỉ thấy logo thì framing = unclear.
+Không chép mã từ cấu hình để bù vào ảnh. photo: ảnh này là gì?
 - tem: ảnh chụp cận một tem nhãn / nameplate của nhà sản xuất dán hoặc in trên thiết bị, phụ kiện hay hộp sản phẩm, đọc được chữ trên tem.
   Không bắt buộc có SN hoặc model. Chỉ ghi các thông tin đọc được trên tem.
 - van_chuyen: tem vận chuyển / logistics: tem kiện hàng, vận đơn (AWB, HAWB, PRO #), tem kho, shipping mark, phiếu đóng gói, tem ghi Consignee / Ship to / Pkg / Cont / "1 of 6"
@@ -114,10 +117,11 @@ Quy tắc:
   Với phụ kiện, model là tên/mã của chính phụ kiện đó (ví dụ "12-Lead Patient Cable"), không lấy tên máy mà phụ kiện cắm vào hay dùng kèm (ví dụ chữ "PageWriter Cardiograph" in trên đầu nối cáp).
 - Chỉ chọn một loại trong danh sách khi tên thiết bị hoặc model trên tem khớp với loại đó. Nếu tem ghi model khác hẳn mọi model trong danh sách thì chọn other, không đoán là máy chính.
 - sn: số series viết liền, bỏ khoảng trắng. CHỈ lấy giá trị đứng ngay sau (cùng hàng, bên phải) hoặc ngay bên dưới (cùng cột) một ký hiệu số series:
-  SN, S/N, Serial No., SER, Service Tag (Dell ghi tắt "ST:"; "EX:" / Express Service Code KHÔNG phải SN), ký hiệu SN trong ô vuông, (21) trong mã GS1, N°, hoặc "No." đứng riêng,
+  SN, S/N, Serial No., SER, Service Tag (Dell ghi tắt "ST:"; "EX:" / Express Service Code KHÔNG phải SN), ký hiệu SN trong ô vuông, (21) trong mã GS1,
   Serien-Nr., N° de série, Número de serie, 製造番号, シリアル番号, 序列号, 出厂编号, 제조번호, 일련번호. Không ghép ký hiệu ở cột/hàng này với con số ở cột/hàng khác.
   KHÔNG lấy số sau LOT, REF, Cat. No., P/N, Part No., Model No., PO, Order, Board No., AWB, số kiện, số container, mã vạch không có ký hiệu. Không có ký hiệu số series thì để trống, dù trên tem có nhiều con số.
   Mã GS1: (01) là GTIN, (10) là LOT, (17) là hạn dùng – không phải SN; chỉ (21) là SN.
+  Dòng hướng dẫn “số seri xem SN trên nhãn” không phải là số seri. Không có giá trị ngay cạnh ký hiệu thì để trống sn, sn_marker và sn_list.
 - sn_list: mỗi tem chỉ có một SN hoặc không có SN, để sn_list = []. Chỉ dùng danh sách khi ảnh là bảng S/N chung của nhiều đơn vị cùng sản phẩm và lô, sn là số đầu tiên.
 - sn_marker: chép đúng ký hiệu in ngay trước số series (ví dụ "SN", "S/N", "Serial No.", "(21)"). Để trống nếu sn trống.
 - ref: ký mã hiệu in trên tem (sau REF, Cat. No., P/N, Part No.), viết liền. Để trống nếu không có, không lấy SN hay model vào đây.
@@ -133,8 +137,11 @@ Quy tắc:
 - text: chép nguyên văn các dòng in trên tem, ưu tiên các dòng có ký hiệu SN, REF, LOT, Model và mã GS1.
   Giữ cả ký hiệu và giá trị cạnh nhau, mỗi dòng một mã. Không tự thêm ký hiệu hoặc chép từ danh sách thiết bị."""
 
+LABEL_PROMPT = """
+- label_box: khung bao sát một tem đang đọc [x1, y1, x2, y2] theo thang 0–1000 của ảnh (góc trên trái là 0, 0).
+  Không bao cả sản phẩm hoặc nhiều túi. Không có tem rõ thì để []."""
 BOX_PROMPT = """
-- label_box: khung bao cả tem [x1, y1, x2, y2] theo thang 0–1000 của ảnh (góc trên trái là 0, 0). sn_box: khung bao dòng chữ in giá trị sn
+- sn_box: khung bao dòng chữ in giá trị sn
   (chỉ các ký tự của sn, không gồm ký hiệu SN, KHÔNG phải mã vạch hay mã khác cùng tem). Không có thì để []."""
 
 
@@ -169,6 +176,7 @@ def _schema(kinds: list[str]) -> dict:
     return {
         "type": "object",
         "properties": {
+            "framing": {"type": "string", "enum": ["close", "overview", "unclear"]},
             "photo": {"type": "string", "enum": PHOTO_TYPES},
             "text": {"type": "string"},
             "kind": {"type": "string", "enum": kinds},
@@ -184,10 +192,11 @@ def _schema(kinds: list[str]) -> dict:
             "maker": {"type": "string"},
             "country": {"type": "string"},
             "confidence": {"type": "number"},
-            **({"label_box": BOX, "sn_box": BOX} if config.VISION_BOXES else {}),
+            "label_box": BOX,
+            **({"sn_box": BOX} if config.VISION_BOXES else {}),
         },
-        "required": ["photo", "kind", "product", "model", "sn", "sn_list", "sn_marker", "ref", "lot", "mfg_date", "year", "maker", "country", "confidence", "text"]
-                    + (["label_box", "sn_box"] if config.VISION_BOXES else []),
+        "required": ["framing", "photo", "kind", "product", "model", "sn", "sn_list", "sn_marker", "ref", "lot", "mfg_date", "year", "maker", "country", "confidence", "text", "label_box"]
+                    + (["sn_box"] if config.VISION_BOXES else []),
     }
 
 
@@ -231,6 +240,11 @@ def _normalize_country(value: str) -> str:
 
 def normalize_result(result: dict, kinds: list[str]) -> dict:
     photo = result.get("photo") if result.get("photo") in PHOTO_TYPES else "tem"
+    if photo == "tem" and "framing" in result:
+        box = _box(result.get("label_box"))
+        if (result["framing"] != "close" or not box
+                or (box[2] - box[0]) * (box[3] - box[1]) < 0.04):
+            photo = "thiet_bi"
     if photo != "tem":
         return {"kind": "none", "photo": photo, "model": "", "sn": "", "sn_list": [], "product": "", "ref": "", "lot": "", "mfg_date": "",
                 "year": "", "maker": "", "country": "", "confidence": 0.0, "text": ""}
@@ -482,7 +496,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}},
-                    {"type": "text", "text": prompt + (BOX_PROMPT if config.VISION_BOXES else "")},
+                    {"type": "text", "text": prompt + LABEL_PROMPT + (BOX_PROMPT if config.VISION_BOXES else "")},
                 ],
             }
         ],
@@ -498,6 +512,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
             result = _parse(await _complete(client, payload))
         if result is None:
             raise ValueError("AI trả kết quả không hợp lệ")
+        result.setdefault("framing", "unclear")
         out = normalize_result(result, kinds)
         if out["photo"] == "tem" and not out["sn"] and looks_like_sheet(out):
             out = {**normalize_result({"photo": "giay_to"}, kinds), "text": out["text"]}

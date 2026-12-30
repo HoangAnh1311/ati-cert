@@ -127,6 +127,23 @@ test('serial-free facts and manual labels count without creating serials', t => 
   assert.equal(run('state("a1").done'), false);
 });
 
+test('rechecking overview photos clears stale automatic serials but preserves confirmed entries', t => {
+  const { run } = setup(t);
+  run(`S.images = ['old', 'confirmed'].map((id,i) => ({id, status:'done', group_id:'g', unit:i,
+      ai:{kind:'a0',photo:'tem',sn:'S'+i}}));
+    syncChips();
+    d.chips[d.placed.confirmed].userConfirmed = true;
+    for (const img of S.images) img.ai = {photo:'thiet_bi',kind:'none'};
+    S.seq = {g:{proof:{old:{sn:[],rows:[],excluded:true}}, facts:{a0:[{image:'close',ref:'R1',lot:'L1'}]}}};
+    syncChips()`);
+  assert.equal(run('d.placed.old'), 'skip');
+  assert.equal(run('d.chips[d.placed.confirmed].sn'), 'S1');
+  assert.equal(run('rowCandidates(g,"a0").length'), 0);
+  run('removeChip(g,d.placed.confirmed)');
+  assert.equal(run('labelState(g,{key:"a0",need:10},d.chips).serialized'), false);
+  assert.equal(run('labelState(g,{key:"a0",need:10},d.chips).done'), true);
+});
+
 test('different LOTs on one serial survive deduplication and reordering', t => {
   const { run } = setup(t);
   run(`S.images = [['S1','L1'], ['S1','L2'], ['S1','L1'], ['S2','L3']].map(([sn,lot],i) =>

@@ -391,7 +391,11 @@ def _screen_codes(part, ov, labels, omitted):
         fixed = (ov.get(key) or "").strip() or (part.get(key) or "").strip()
         for c in labels:
             value = _key(c.get(key))
-            if c.get(key) and _automatic(c, key) and (value in reserved or value in reviewed_sns or not _proved(c, key)):
+            # A manufacturer's printed REF can be the model used in the request.
+            proof = c.get("codeProof")
+            printed_ref = key == "ref" and isinstance(proof, dict) and proof.get("printed_ref") is True
+            if c.get(key) and _automatic(c, key) and (
+                    (value in reserved and not printed_ref) or value in reviewed_sns or not _proved(c, key)):
                 c[key] = ""
                 if not fixed:
                     omitted.add(key)

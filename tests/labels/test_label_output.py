@@ -56,6 +56,27 @@ class OutputProof(unittest.TestCase):
         self.chip.update(userConfirmed=True)
         self.assertEqual(self.result(), ("S123456", "", "12"))
 
+    def test_exact_ref_anchors_lots_even_when_the_nearby_sheet_indicates_another_row(self):
+        from app import sequence
+        item = self.item
+        photos = [photo(str(i), f"REF PX200\nLOT {lot}", photo="khong_sn", ref="PX200", lot=lot,
+                        kind="none", model="PX200", year="2025") for i, lot in enumerate(("L891", "L902"))]
+        proof = label_evidence.inspect_photos(item, photos)
+        images = list(label_evidence.for_placement(photos, proof))
+        for i, img in enumerate(images):
+            img.update(created_at=i, filename=f"{i}.jpg")
+        weak = {im["id"]: dict(sequence.placement(), target="main", src="seq") for im in images}
+        with patch.object(sequence, "segment", return_value=weak):
+            result = sequence.resolve(images, item)
+        self.assertEqual([f["lot"] for f in result["facts"]["a1"]], ["L891", "L902"])
+        data = {"groups": [dict(self.group, cells={}, facts=result["facts"])], "chips": {}}
+        with patch.object(db, "query", return_value=photos), patch.object(db, "image_to_dict", side_effect=lambda r: r):
+            label_evidence.check_output("test", data)
+        row = docgen.build_preview(data)["rows"][1]
+        self.assertEqual(row["code_lines"], [("REF", "PX200"), ("LOT", "L891; L902")])
+        self.assertEqual(row["values"]["sn"], "")
+        self.assertFalse(any("SN" in issue["text"] for issue in row["issues"]))
+
     def test_valid_serial_but_foreign_lot(self):
         self.photos[1]["ai"]["text"] += "\nS/N S123456"
         self.assertEqual(self.result(), ("S123456", "", "L6789"))
