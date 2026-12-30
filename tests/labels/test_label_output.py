@@ -33,6 +33,25 @@ class OutputProof(unittest.TestCase):
     def test_mixed_photos_and_empty_original_lot(self):
         self.assertEqual(self.result(), ("", "", "L6789"))
 
+    def test_legacy_merged_photos_recover_both_verified_branches(self):
+        self.group["facts"] = {}
+        self.photos = [photo(k, f"Model: MX100\nSN S123456\nREF {r}\nLOT {l}", sn="S123456", ref=r, lot=l)
+                       for k, r, l in [("first", "R100", "L100"), ("second", "R200", "L200")]]
+        self.chip.update(ref="R100", lot="L100")
+        self.assertEqual(self.result(), ("S123456", "R100; R200", "L100; L200"))
+        preview = docgen.build_preview({"groups": [self.group], "chips": {"c": self.chip}})
+        self.assertEqual(preview["rows"][0]["code_lines"],
+                         [("LOT", "L100"), ("REF", "R100"), ("SN", "S123456"),
+                          ("LOT", "L200"), ("REF", "R200"), ("SN", "S123456")])
+
+    def test_verified_short_lot_and_ref_prefixes_remain_distinct(self):
+        from app.sequence import row_facts
+        images = [photo(k, f"REF {r}\nLOT {l}", ref=r, lot=l, photo="khong_sn")
+                  for k, r, l in [("first", "RX100", "12"), ("second", "RX1002", "1234")]]
+        checked = list(label_evidence.for_placement(images, label_evidence.inspect_photos(self.item, images)))
+        facts = row_facts(checked, {im["id"]: {"kind": "main"} for im in images})
+        self.assertEqual([(f["ref"], f["lot"]) for f in facts["main"]], [("RX100", "12"), ("RX1002", "1234")])
+
     def test_confirmed_user_input_survives(self):
         self.chip.update(userConfirmed=True)
         self.assertEqual(self.result(), ("S123456", "", "12"))

@@ -105,13 +105,53 @@ class DocumentCodes(unittest.TestCase):
         group = cert["groups"][0]
         group["units"] = 3
         group["cells"]["main"].append(["2"])
-        self.assertIn("SN: S111; S222; S333", exported_text(cert))
+        self.assertIn("SN: S333\nLOT: B101\nSN: S111\nLOT: B102\nSN: S222", exported_text(cert))
+        self.assertTrue(any("LOT của SN: S333" in w for w in docgen.build_preview(cert)["warnings"]))
         self.assertNotIn("BAD", exported_text(cert))
         group["units"] = 2
         group["item"]["lot"] = "DOC"
         self.assertIn("LOT: DOC\nSN: S111; S222", exported_text(cert))
         group["overrides"]["main"] = {"lot": "MANUAL"}
         self.assertIn("LOT: MANUAL\nSN: S111; S222", exported_text(cert))
+
+    def test_serial_free_accessory_and_shared_fields(self):
+        cert = certificate({"sn": "M001"})
+        group = cert["groups"][0]
+        group["item"]["phu_kien"] = [dict(key="a", ten="Cap", co_tem=True, sl_moi_may=15)]
+        group["cells"]["a"] = [["x", "y"]]
+        cert["chips"].update(x=dict(ref="R1", lot="L1", year="2025"), y=dict(ref="R2", lot="L1"))
+        row = docgen.build_preview(cert)["rows"][1]
+        self.assertEqual(row["issues"], [])
+        self.assertEqual([v for v, _ in row["lines"]], ["Cap", "LOT: L1", "REF: R1; R2", "Năm sản xuất: 2025"])
+        cert["chips"]["y"].update(ref="R1", lot="L2")
+        self.assertIn("REF: R1\nLOT: L1; L2", exported_text(cert))
+        group["item"]["phu_kien"][0]["sn_doc"] = ["EXP01"]
+        self.assertTrue(any("SN" in i["text"] for i in docgen.build_preview(cert)["rows"][1]["issues"]))
+
+    def test_distinct_branches_and_repeat_photos(self):
+        cert = certificate(*[dict(ref=r, lot=l, sn=s) for l, r, s in [
+            ("L1", "R1", "S1"), ("L1", "R2", "S2"), ("L2", "R1", "S3"),
+            ("L2", "R1", "S3"), ("L2", "R1", "S1")]])
+        group = cert["groups"][0]
+        group["units"] = 3
+        group["cells"]["main"] = [["0", "4"], ["1"], ["2", "3"]]
+        result = docgen.build_preview(cert)
+        self.assertEqual(result["rows"][0]["checks"][-1]["value"], "3/3")
+        self.assertFalse(result["general"])
+        self.assertIn("LOT: L1\nREF: R1\nSN: S1\nLOT: L2\nREF: R1\nSN: S1; S3\nLOT: L1\nREF: R2\nSN: S2", exported_text(cert))
+
+    def test_single_model_many_lots(self):
+        cert = certificate(dict(model="MX", lot="L1", sn="S1"), dict(model="MX", lot="L2", sn="S2"))
+        printed = exported_text(cert)
+        self.assertIn("MX\nLOT: L1\nSN: S1\nLOT: L2\nSN: S2", printed)
+        self.assertNotIn("REF: MX", printed)
+
+    def test_lot_links_survive_appendix_without_moving_serial_slots(self):
+        cert = certificate(*[dict(ref="R1", lot=f"L{i%2}", sn=f"S{i:03d}") for i in range(30)])
+        entry = docgen.build_preview(cert)["appendix"][0]
+        self.assertEqual(len(entry["sns"]), 30)
+        self.assertIn("LOT: L0 · STT: 1, 3, 5", entry["lot_lines"][0])
+        self.assertIn("LOT: L1 · STT: 2, 4, 6", entry["lot_lines"][1])
 
     def test_same_serial_only_once_in_counts_and_appendix(self):
         cert = certificate({"src": "ai", "sn": "S-001"}, {"src": "ai", "sn": "s001"}, self.legacy)

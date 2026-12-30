@@ -5,7 +5,7 @@ The model is the only reader. The checks use its own transcript ("text") and fie
   * a single missing serial line on a model-only label can be kept for review at low confidence;
   * filler serials (1234567890, 000000) and shipping / logistics labels are rejected;
   * the request can corroborate a model or REF, never a lot or serial;
-  * a label needs a serial number plus a model (or a product code / REF when no model is printed).
+  * a serial-free label still carries product, batch and manufacturing evidence.
 The RapidOCR helpers below are kept for the benchmarks in bench/; production grounding does not call them.
 """
 import asyncio
@@ -622,14 +622,13 @@ async def ground(result: dict, jpeg: bytes = b"", known: Iterable[str] = ()) -> 
             notes.append(f"Bỏ model {model}: AI không chép mã này trong chữ đọc được trên tem (tự suy ra)")
             result["model"] = ""
             inferred = True
-    # kind_ai: the AI's row pick, kept for the shooting-order pass (app.sequence) on labels that do not count as a tem
+    # Keep the row hint for sequence placement. A serial-free label still contributes its own facts.
     if not result["sn"]:
-        notes.append("Tem không có ký hiệu số series – không tính là tem")
-        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_sn",
+        return {**result, "kind_ai": result.get("kind"), "photo": "khong_sn",
                 "check": "; ".join(notes)}
-    if not (result.get("model") or "").strip() and not (result.get("ref") or "").strip() and not inferred:
-        notes.append("Tem không có model hay ký mã hiệu – không tính là tem")
-        return {**result, "kind": "none", "kind_ai": result.get("kind"), "photo": "khong_model", "sn": "", "sn_list": [], "check": "; ".join(notes)}
+    if not any((result.get(k) or "").strip() for k in ("model", "ref", "lot")) and not inferred:
+        notes.append("Tem chỉ có SN – kiểm tra thiết bị tương ứng")
+        return {**result, "kind": "other", "kind_ai": result.get("kind"), "photo": "khong_model", "check": "; ".join(notes)}
     if notes:
         result["check"] = "; ".join(notes)
     return result

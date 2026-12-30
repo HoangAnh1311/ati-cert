@@ -34,10 +34,10 @@ from . import config, docgen
 
 DRAFT_DIR = config.DATA_DIR / "drafts"
 SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-FIELDS = [("model", "Model"), ("ky_ma_hieu", "Ký mã hiệu"), ("ref", "REF"), ("year", "Năm sản xuất"), ("maker", "Hãng sản xuất"),
+FIELDS = [("model", "Model"), ("ky_ma_hieu", "Ký mã hiệu"), ("ref", "REF"), ("lot", "LOT"), ("year", "Năm sản xuất"), ("maker", "Hãng sản xuất"),
           ("country", "Nước sản xuất")]
-ITEM_KEYS = {"main": {"model": "model", "ky_ma_hieu": "ky_ma_hieu", "ref": "ref", "year": "nam_sx", "maker": "hang_sx", "country": "nuoc_sx"},
-             "acc": {"model": "model", "ky_ma_hieu": "ky_ma_hieu", "ref": "ref", "year": "nam", "maker": "hang", "country": "nuoc"}}
+ITEM_KEYS = {"main": {"model": "model", "ky_ma_hieu": "ky_ma_hieu", "ref": "ref", "lot": "lot", "year": "nam_sx", "maker": "hang_sx", "country": "nuoc_sx"},
+             "acc": {"model": "model", "ky_ma_hieu": "ky_ma_hieu", "ref": "ref", "lot": "lot", "year": "nam", "maker": "hang", "country": "nuoc"}}
 
 
 # ---------- base documents ----------
@@ -264,6 +264,41 @@ def _request_group(group: dict) -> bool:
     return bool(source.get("file")) and source.get("kind") in (None, "request")
 
 
+def _insert_label_block(meta, row, where, change):
+    """Fill empty code lines together so that repeated LOT/REF/SN stay adjacent."""
+    if meta["phu_luc"] or meta["multi"]:
+        return False
+    codes = list(row.get("code_lines") or [])
+    if row["values"].get("year") and "year" not in meta["at"]:
+        codes.append(("Năm sản xuất", row["values"]["year"]))
+    if not any(k != "SN" for k, _ in codes):
+        return False
+    existing = [meta["at"][f] for f in ("ref", "lot", "sn") if f in meta["at"]]
+    if any(not _blank(_value(line)) for line in existing) or len(existing) > len(codes):
+        return False
+    lines = [x for x in meta["lines"] if getattr(x, "p", None) is not None]
+    if not lines:
+        return False
+    existing.sort(key=lambda x: next(i for i, line in enumerate(lines) if line is x))
+    anchor = existing[-1] if existing else next((meta["at"][k] for k in ("ky_ma_hieu", "model") if k in meta["at"]), lines[0])
+    own = sum(x.p is anchor.p for x in lines) == 1
+    text = [f"{k}: {v}" for k, v in codes]
+
+    def write():
+        for line, value in zip(existing, text):
+            nodes = [n for n, _, _ in _segment(line.p, line.seg) if n.tag == qn("w:t")]
+            if not nodes:
+                raise ValueError("Không thể điền dòng tem trong bản nháp.")
+            _set_t(nodes[0], value)
+            for n in nodes[1:]:
+                _set_t(n, "")
+        for value in reversed(text[len(existing):]):
+            insert_line(anchor, value, own)
+
+    change(f"{row['group_id']}|{row['key']}|labels", where, "Thông tin tem", "", "\n".join(text), "new_line", write)
+    return True
+
+
 def has_supplement(data: dict) -> bool:
     groups = data.get("groups") or []
     return any((g.get("source") or {}).get("kind") == "draft" for g in groups) and any(map(_request_group, groups))
@@ -383,7 +418,10 @@ def _work(cert_id: str, data: dict, body, apply: bool) -> dict:
             where = _row_name(index, key, part)
             values = row.get("values") or {}
             ov = ov_all.get(key) or {}
+            block = _insert_label_block(meta, row, where, change)
             for field, label in FIELDS:
+                if field in meta["multi"] or (block and field in ("ref", "lot")):
+                    continue
                 line = meta["at"].get(field)
                 if line is None or (field == "ky_ma_hieu" and "model" in meta["at"]):
                     continue
@@ -399,7 +437,10 @@ def _work(cert_id: str, data: dict, body, apply: bool) -> dict:
                     why = "blank" if _blank(old) else "user" if user else "pick"
                     change(cid, where, re.split(r"[:：]", line, 1)[0].strip() or label, old, want, why,
                            lambda line=line, want=want: set_value(line, want))
-            entry = _sn(g, key, dk, at, part, orig, meta, row, prev, parsed, locs, where, picks, change, conflict, notes)
+            if block:
+                entry = prev["appendix"][row["appendix_index"]] if row["phu_luc"] else None
+            else:
+                entry = _sn(g, key, dk, at, part, orig, meta, row, prev, parsed, locs, where, picks, change, conflict, notes)
             if entry:
                 new_blocks[positions[at, dk]] = entry
     count_cell = locs.get("count")

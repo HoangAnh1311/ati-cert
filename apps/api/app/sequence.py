@@ -93,8 +93,7 @@ def is_paper(ai: dict) -> bool:
     "… main unit:"), and no serial unless the sheet shows several of them."""
     if ai.get("photo") == "giay_to":
         return True
-    found = sum(1 for _ in vision.PAPER_QTY.finditer("\n".join([ai.get("product") or "", ai.get("text") or ""])))
-    return found >= (2 if ai.get("sn") else 1)
+    return vision.looks_like_sheet(ai)
 
 
 def is_shipping(ai: dict) -> bool:
@@ -752,7 +751,7 @@ def _row_steps(done: list[dict], rows: list[dict]) -> list[Step]:
             ptr = ai.get("pointer") if ai.get("pointer") in keys else ""
             s.ptr, s.weak = (ptr, False) if ptr else (row, bool(row))
             s.marker = bool(s.ptr)
-        elif not is_shipping(ai) and ai.get("photo") in LABEL_PHOTOS and any(ai.get(f) for f in ("sn", "ref", "lot", "model", "product", "text")):
+        elif not is_shipping(ai) and ai.get("photo") in LABEL_PHOTOS and any(ai.get(f) for f in ("sn", "ref", "lot", "model", "year", "product", "text")):
             printed = _code(ai.get("text")) + " " + _code(ai.get("model"))
             s.codes = _tokens(ai) | {m for m in map(_code, (r.get("model") for r in rows)) if len(m) >= 4 and m in printed}
             s.ref = _code(ai.get("ref"))
@@ -889,14 +888,15 @@ def row_facts(done: list[dict], kinds: dict, keys: Optional[set] = None) -> dict
         if not k or ai.get("sn") or (keys is not None and k not in keys) or is_paper(ai) or is_shipping(ai):
             continue
         fact = {f: (ai.get(f) or "").strip() for f in FACT_FIELDS}
-        for f in ("ref", "lot"):
-            if len(_code(fact[f])) < 3:
-                fact[f] = ""
         if any(fact.values()):
             found.setdefault(k, []).append({**fact, "image": im["id"]})
+    # Never rewrite a verified identifier to another label's more frequent prefix.
+    # Legacy callers without per-photo evidence still need the old OCR fallback.
+    verified = {im["id"] for im in done if im.get("verified_codes")}
     for facts in found.values():
         for f in ("ref", "lot"):
             canon = _canon([x[f] for x in facts])
             for x in facts:
-                x[f] = canon.get(x[f], x[f])
+                if x["image"] not in verified:
+                    x[f] = canon.get(x[f], x[f])
     return found

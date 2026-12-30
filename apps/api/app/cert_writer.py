@@ -8,8 +8,8 @@ Result table, the inspector's layout: STT | [contract item number] | Item name a
                (level 3+ indented by INDENT per level); a row with children ends with an italic intro wording.
   With a contract item number column the STT column numbers the machines 1, 2, … and contract item number holds Machine.stt_hd (or stt).
   Quantities are Qty.raw verbatim; a row without one stays empty and is highlighted (warnings() lists it).
-Label values (LabelFields) become lines of their row: Model, REF, LOT, SN (all distinct values joined "; "; several REFs
-each with its own LOT/SN print as REF/LOT/SN groups), then "Year of manufacture" (only when the label has a year) after the
+Label values (LabelFields) become lines of their row: Model, grouped REF/LOT/SN identifiers from the observed labels,
+then "Year of manufacture" (only when the label has a year) after the
 manufacturing lines (Manufacturer / Country of manufacture / Origin), else after SN. A Model line already in the row takes the label's
 model; a REF on a label without model replaces the row's Model/Product code line unless the row has a separate REF.
 A flagged value is printed highlighted (docx) / with class "flagged" (HTML).
@@ -30,7 +30,7 @@ from docx import Document
 from docx.oxml.ns import qn
 from lxml import etree
 
-from . import cert_import, config, docgen, draft_export
+from . import cert_import, config, docgen, draft_export, fill
 from .certdraft import CertDraft, LabelFields, Machine, Node, Qty
 
 TEMPLATE_PATH = Path(os.getenv("GSKT_CERT_TEMPLATE", str(config.API_DIR / "templates" / "configuration.docx")))
@@ -163,6 +163,15 @@ def _value_line(key: str, values: List[str], field: str, flag) -> list:
 def label_lines(lines: List[str], label: LabelFields) -> List[list]:
     """The row's lines (after its first line) with the label values inserted, as segment lines."""
     label = label or {}
+    appendix = label.get("sn") == [docgen.PHU_LUC_NOTE]
+    identifiers = fill.identifier_lines({**label, "sn": []} if appendix else label)
+    codes = [(key, _values(value)) for key, value in identifiers]
+    if appendix:
+        codes.append(("SN", [docgen.PHU_LUC_NOTE]))
+    if label.get("pairs"):
+        # Older drafts only stored the first REF at the top level.
+        totals = {key: docgen._uniq(v for k, values in codes if k == key for v in values) for key in ("REF", "LOT", "SN")}
+        label = {**label, "ref": "; ".join(totals["REF"]), "lot": totals["LOT"], "sn": totals["SN"]}
     flag = _flagger(label)
     model, refs = (label.get("model") or "").strip(), _values(label.get("ref") or "")
     if model or refs or label.get("flags"):
@@ -193,7 +202,6 @@ def label_lines(lines: List[str], label: LabelFields) -> List[list]:
             warning = flag(field, value, source=True)
             if warning:
                 out[i] = [(line[:match.start(2)], "", None), (value, "label", warning)]
-    lots, sns = [v for v in label.get("lot") or [] if v], list(dict.fromkeys(v.strip() for v in label.get("sn") or [] if v and v.strip()))
     block, at = [], None
     if model_at is not None and model:
         m = _KV.match(lines[model_at])
@@ -206,17 +214,7 @@ def label_lines(lines: List[str], label: LabelFields) -> List[list]:
         at = model_at + 1
     elif model:
         block.append(_value_line("Model", [model], "model", flag))
-    if len(refs) > 1 and (lots or sns) and len(lots) in (0, len(refs)) and len(sns) in (0, len(refs)):
-        for i, ref in enumerate(refs):
-            block.append(_value_line("REF", [ref], "ref", flag))
-            if lots:
-                block.append(_value_line("LOT", [lots[i]], "lot", flag))
-            if sns:
-                block.append(_value_line("SN", [sns[i]], "sn", flag))
-    else:
-        for key, field, values in (("REF", "ref", refs), ("LOT", "lot", lots), ("SN", "sn", sns)):
-            if values:
-                block.append(_value_line(key, values, field, flag))
+    block.extend(_value_line(key, values, key.lower(), flag) for key, values in codes)
     kinds = [info_kind(line) for line in lines]
     if ref_at is not None:
         if at is None and (model or refs):
@@ -312,6 +310,28 @@ def _printed_qty(raw: str) -> str:
     return f"{int(m.group(1)):02d} {unit}".strip()
 
 
+def _appendix_code(label, main, pairs, sns):
+    """Keep one table per row, naming each known group by its numbered serial slots."""
+    if len(pairs) > 1:
+        positions = {sn: i for i, sn in enumerate(sns, 1)}
+        ranges = []
+        for pair in pairs:
+            codes = ", ".join(f"{k}: {v}" for k, v in fill.identifier_lines({**pair, "sn": []}))
+            if not codes:
+                continue
+            # The same serial can belong to several components but has just one slot.
+            runs = []
+            for index in sorted(positions[s] for s in docgen._uniq(pair.get("sn") or [])):
+                if runs and index == runs[-1][1] + 1:
+                    runs[-1][1] = index
+                else:
+                    runs.append([index, index])
+            ranges.extend(f"STT {start}–{end} ({codes})" for start, end in runs)
+        if ranges:
+            return "; ".join(ranges)
+    return docgen._code_line(label, main)
+
+
 def layout(draft: CertDraft, hd: bool = False) -> dict:
     """{"hd": bool, "rows": [{"id", "kind", "stt", "hd", "merge", "span", "indent", "lines", "qty"}]}."""
     machines = list(draft.get("machines") or [])
@@ -320,13 +340,15 @@ def layout(draft: CertDraft, hd: bool = False) -> dict:
 
     def for_print(part, title, main):
         label = part.get("label") or {}
-        sns = docgen._uniq(label.get("sn") or [])
+        pairs = fill.identifier_pairs(label)
+        sns = docgen._uniq(sn for pair in pairs for sn in pair.get("sn") or [])
         if not docgen.needs_appendix(sns):
             return part
         qty = _printed_qty((part.get("qty") or {}).get("raw", ""))
         caption = f"{title}: {qty}" if qty else title
-        appendix.append(docgen._appendix_entry(caption, docgen._code_line(label, main), sns))
-        return {**part, "label": {**label, "sn": [docgen.PHU_LUC_NOTE]}}
+        appendix.append(docgen._appendix_entry(caption, _appendix_code(label, main, pairs, sns), sns))
+        stripped = [{**pair, "sn": []} for pair in pairs]
+        return {**part, "label": {**label, "pairs": stripped, "sn": [docgen.PHU_LUC_NOTE]}}
 
     for index, m in enumerate(machines, start=1):
         stt = str(index) if hd else (m.get("stt") or "")
@@ -698,11 +720,44 @@ def qty_of(raw: str) -> Qty:
     return {"n": float(m.group(1).replace(",", ".")), "unit": m.group(2).strip(), "raw": raw}
 
 
+def _printed_pairs(codes, refs, lots):
+    """Only repeated headings establish groups, never two lists of the same length."""
+    repeated = {key for key in ("ref", "lot") if sum(k == key for k, _ in codes) > 1}
+    if not repeated:
+        return []
+    # New certificates group by LOT; older ones used repeated REF/LOT blocks.
+    headings = [k for k, _ in codes if k in repeated]
+    first = "lot" if "lot" in repeated else "ref"
+    if headings == ["ref", "lot"] * headings.count("lot"):
+        first = "ref"
+    groups = []
+    current = None
+    for key, values in codes:
+        if key == first:
+            current = {"ref": "", "lot": [], "sn": []}
+            groups.append(current)
+            if first == "lot" and len(refs) == 1:
+                current["ref"] = refs[0]
+            if first == "ref" and len(lots) == 1:
+                current["lot"] = lots
+        elif current is None:
+            if key == "ref" and len(refs) > 1:
+                groups.extend({"ref": ref, "lot": [], "sn": []} for ref in values)
+            continue
+        if key == "ref":
+            current["ref"] = "; ".join(values)
+        elif key == "lot":
+            current["lot"] = values
+        elif not any(cert_import.APPENDIX_NOTE.search(v) for v in values):
+            current["sn"].extend(values)
+    return groups
+
+
 def split_label(lines: List[str]) -> tuple:
     """(lines kept, LabelFields) of a printed row: REF / LOT / SN / year lines move to the label; Model lines stay and
     their (first) value is the label's model. Label lines with no value stay as written."""
     kept, label = [], {}
-    refs, lots, sns, years = [], [], [], []
+    refs, lots, sns, years, codes = [], [], [], [], []
     for line in (part for raw in lines for part in _paired_codes(raw)):
         key, value = _split_kv(line)
         field = label_field(key, value) if key is not None else None
@@ -714,7 +769,13 @@ def split_label(lines: List[str]) -> tuple:
         elif field == "year":
             years.append(value)
         else:
-            {"ref": refs, "lot": lots, "sn": sns}[field].extend(_values(value))
+            values = _values(value)
+            codes.append((field, values))
+            {"ref": refs, "lot": lots, "sn": sns}[field].extend(values)
+    refs, lots = docgen._uniq(refs), docgen._uniq(lots)
+    pairs = _printed_pairs(codes, refs, lots)
+    if pairs:
+        label["pairs"] = pairs
     if refs:
         label["ref"] = "; ".join(refs)
     if lots:
@@ -724,6 +785,33 @@ def split_label(lines: List[str]) -> tuple:
     if years:
         label["year"] = "; ".join(years)
     return kept, label
+
+
+def _restore_serials(label, entry):
+    slots = entry["slots"]
+    label["sn"] = [sn for sn in slots if sn]
+    # Only our own numbered appendix captions explicitly identify serial ranges.
+    groups = {}
+    for start, end, codes in re.findall(r"STT (\d+)–(\d+) \(([^)]+)\)", entry.get("code", "")):
+        _, pair = split_label(codes.split(", "))
+        if not (1 <= int(start) <= int(end) <= len(slots)):
+            continue
+        ref, lots = pair.get("ref", ""), pair.get("lot", [])
+        if not (ref or lots) or (ref and ref not in _values(label.get("ref"))) or not set(lots) <= set(label.get("lot", [])):
+            continue
+        group = groups.setdefault((ref, tuple(lots)), {"ref": ref, "lot": lots, "sn": []})
+        group["sn"].extend(s for s in slots[int(start) - 1:int(end)] if s)
+    if groups:
+        for pair in label.get("pairs") or []:
+            groups.setdefault((pair["ref"], tuple(pair["lot"])), pair)
+        label["pairs"] = list(groups.values())
+        # A shared REF/LOT line can also include a component with no serials.
+        for ref in _values(label.get("ref")):
+            if not any(ref == p["ref"] for p in groups.values()):
+                label["pairs"].append({"ref": ref, "lot": [], "sn": []})
+        for lot in label.get("lot", []):
+            if not any(lot in p["lot"] for p in groups.values()):
+                label["pairs"].append({"ref": "", "lot": [lot], "sn": []})
 
 
 def _bullet(text: str, left: int) -> tuple:
@@ -811,5 +899,5 @@ def read_final(docx: bytes) -> CertDraft:
         if len(marked) != len(tables):
             draft["warnings"].append("Số bảng phụ lục không khớp số dòng tham chiếu SN.")
         for label, entry in zip(marked, tables):
-            label["sn"] = [sn for sn in entry["slots"] if sn]
+            _restore_serials(label, entry)
     return draft

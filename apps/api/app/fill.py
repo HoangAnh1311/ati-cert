@@ -1,6 +1,6 @@
 """Fill one certificate row from the label photos assigned to it: the exact values to print, or flags.
 
-Print order (inspector's rule 7): Model if the label prints one, else REF; then LOT; then SN; then Year of manufacture. A row may
+Print order: Model, REF/LOT codes in label order, SN and year of manufacture, when present. A row may
 hold several REF/LOT (or REF/SN) pairs of different sub-parts: they are kept together in `pairs`.
 A value is printed only when
   (a) a decoded barcode gives it (app.barcode fields(): {gtin, lot, sn, ref, year}, stored on the photo or its ai as "barcode"),
@@ -21,6 +21,7 @@ from typing import Iterable, List, Optional, TypedDict
 
 from . import sequence, verify
 from .certdraft import LabelFields
+from .label_codes import code_lines
 
 FOLD = verify.LOOKALIKE
 LOOK = set("ODQILSBZG0125896")
@@ -350,8 +351,21 @@ def _segments(photo: dict, pos: int, request: set = frozenset()) -> list[dict]:
         home("model", model, ref)["model"].setdefault(_n(model), model)
     elif _n(model):
         segs[0]["unmarked_model"].add(model)
-    for code in _barcodes(photo):
-        seg = home("ref", code.get("ref") or "", code.get("ref") or ref) if code.get("ref") else home("ref", ref, ref)
+    codes = _barcodes(photo)
+    barcode_refs = {_n(c["ref"]) for c in codes if c.get("ref")}
+    barcode_lots = {_n(c["lot"]) for c in codes if c.get("lot")}
+    for code in codes:
+        # A symbol names its own REF. Separate symbols (or unpaired barcode lists)
+        # must not all inherit the first label's LOT and serials.
+        key = _n(code.get("ref"))
+        seg = home("ref", key or ref, key or ref)
+        if len(barcode_refs) > 1 or len(barcode_lots) > 1:
+            lot = _n(code.get("lot"))
+            seg = next((s for s in segs if (key in s["ref"] if key else not s["ref"])
+                        and (lot in s["lot"] if lot else not s["lot"])), None)
+            if seg is None:
+                seg = new()
+                segs.append(seg)
         for field in ("ref", "lot", "sn"):
             if _n(code.get(field)):
                 seg[field].setdefault(_n(code[field]), str(code[field]).strip())
@@ -478,16 +492,28 @@ def _pairs(segs: list[dict]) -> list[list[dict]]:
         return i
 
     folds = [{_fold(k) for k in s["ref"]} for s in segs]
+    # A common LOT is not evidence of a typo when both REFs have independent proof.
+    proven = {_fold(key) for cluster in _clusters(_reads(segs, "ref")) for key, data in cluster.items()
+              if data["bar"] or len(data["photos"]) >= 2}
+    roots = [refs & proven for refs in folds]
+
+    def join(i, j):
+        a, b = find(i), find(j)
+        if roots[a] and roots[b] and roots[a].isdisjoint(roots[b]):
+            return
+        parent[b] = a
+        roots[a].update(roots[b])
+
     for i, a in enumerate(segs):
         for j in range(i + 1, len(segs)):
             b = segs[j]
             if folds[i] & folds[j]:
-                parent[find(j)] = find(i)
+                join(i, j)
                 continue
             shared = any(len(k) >= 5 and (k in b["lot"] or k in b["sn"]) for k in list(a["lot"]) + list(a["sn"]))
             close = not folds[i] or not folds[j] or any(verify._lev_at_most(x, y, 1) for x in folds[i] for y in folds[j])
             if shared and close:
-                parent[find(j)] = find(i)
+                join(i, j)
     groups = defaultdict(list)
     for i, s in enumerate(segs):
         groups[find(i)].append(s)
@@ -539,16 +565,37 @@ def _check_count(pairs: list[dict], units: Optional[int], flags: list) -> None:
     if not units or not any(p["sn"] for p in pairs):
         return
     accepted = [(pair, item) for pair in pairs for item in pair["sn"] if item[1]]
-    if len(accepted) > units:
-        weak = sorted([a for a in accepted if a[1][2] == "c"], key=lambda a: len(a[1][0][a[1][1]]["photos"]))
-        for pair, item in weak[:len(accepted) - units]:
+    counts = Counter(item[1] for _, item in accepted)
+    if len(counts) > units:
+        weak = sorted([a for a in accepted if a[1][2] == "c" and counts[a[1][1]] == 1],
+                      key=lambda a: len(a[1][0][a[1][1]]["photos"]))
+        for pair, item in weak[:len(counts) - units]:
             pair["sn"][pair["sn"].index(item)] = (item[0], "", "surplus")
+            del counts[item[1]]
             flags.append(f"SN {_raw(item[0][item[1]])}: chỉ 1 ảnh đọc và dòng đã có nhiều SN hơn số lượng ({units}) – kiểm tra")
-        accepted = [(p, i) for p in pairs for i in p["sn"] if i[1]]
-        if len(accepted) > units:
-            flags.append(f"Đọc được {len(accepted)} SN nhưng số lượng là {units} – có thể chụp nhầm tem khác, kiểm tra")
-    if len(accepted) < units:
-        flags.append(f"Chỉ xác định được {len(accepted)}/{units} SN theo số lượng – kiểm tra các tem còn thiếu")
+        if len(counts) > units:
+            flags.append(f"Đọc được {len(counts)} SN nhưng số lượng là {units} – có thể chụp nhầm tem khác, kiểm tra")
+    if len(counts) < units:
+        flags.append(f"Chỉ xác định được {len(counts)}/{units} SN theo số lượng – kiểm tra các tem còn thiếu")
+
+
+def _by_lot(pair: Pair, segments: list[dict]) -> list[Pair]:
+    """Recover observed LOT/SN links after consensus grouped all reads of one REF."""
+    if len(pair["lot"]) < 2 or not pair["sn"]:
+        return [pair]
+    lots = {_fold(_n(v)): v for v in pair["lot"]}
+    owners = defaultdict(set)
+    for seg in segments:
+        seen = {lots[_fold(k)] for k in seg["lot"] if _fold(k) in lots}
+        if len(seen) == 1:
+            for sn in seg["sn"]:
+                owners[_fold(sn)].update(seen)
+    groups = [Pair(ref=pair["ref"], lot=[lot], sn=[s for s in pair["sn"] if lot in owners[_fold(_n(s))]])
+              for lot in pair["lot"]]
+    loose = [s for s in pair["sn"] if not owners[_fold(_n(s))]]
+    if loose:
+        groups.append(Pair(ref=pair["ref"], lot=[], sn=loose))
+    return groups
 
 
 def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[dict] = ()) -> LabelFields:
@@ -611,10 +658,7 @@ def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[di
             pair["lot"].remove(key)
 
     units = _qty(row)
-    # several REF pairs with serials are sub-units of the row: each carries the row's quantity of serials
-    counted = [p for p in decided if p["sn"]]
-    for scope in ([[p] for p in counted] if len(counted) > 1 else [decided]):
-        _check_count(scope, units, flags)
+    _check_count(decided, units, flags)
 
     names = {"ref": "REF", "lot": "LOT", "sn": "SN"}
     pairs_out = []
@@ -644,15 +688,18 @@ def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[di
                 seen = ", ".join(f"{_raw(d)} ({len(d['photos'])} ảnh)" for d in sorted(cluster.values(), key=lambda d: -len(d["photos"])))
                 why = "các ảnh đọc khác nhau" if len(cluster) > 1 else "chỉ 1 ảnh đọc, không khớp yêu cầu hay dạng các giá trị cùng dòng"
                 flags.append(f"{names[field]} chưa chắc chắn ({why}): {seen}")
-        orphan = len(decided) > 1 and not any(s["ref"] for g in [groups[pi]] for s in g)
+        orphan = len(decided) > 1 and not any(s["ref"] for s in groups[pi])
         if orphan:
             for field in ("lot", "sn"):
                 for value in out[field]:
                     flags.append(f"{names[field]} {value}: không rõ thuộc REF nào trong dòng – kiểm tra")
-                    candidates[field].append(value)
-            continue
+                # Keep independent lists when none of the REFs carries that field.
+                # A stray extra read among established groups still needs review.
+                if any(p[field] for p in pairs_out):
+                    candidates[field].extend(out[field])
+                    out[field] = []
         if out["ref"] or out["lot"] or out["sn"]:
-            pairs_out.append(out)
+            pairs_out.extend(_by_lot(out, groups[pi]))
 
     models = []
     for cluster in _clusters(_reads(segs, "model")):
@@ -694,8 +741,9 @@ def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[di
             flags.append(f"Năm sản xuất chưa chắc chắn: {seen}")
             candidates["year"] += list(cluster)
 
-    fields = LabelFields(model=models[0][0] if models else "", ref=pairs_out[0]["ref"] if pairs_out else "",
-                         lot=[v for p in pairs_out for v in p["lot"]], sn=[v for p in pairs_out for v in p["sn"]],
+    fields = LabelFields(model=models[0][0] if models else "", ref="; ".join(dict.fromkeys(p["ref"] for p in pairs_out if p["ref"])),
+                         lot=list(dict.fromkeys(v for p in pairs_out for v in p["lot"])),
+                         sn=list(dict.fromkeys(v for p in pairs_out for v in p["sn"])),
                          year="; ".join(sorted(year_out)), flags=list(dict.fromkeys(flags)))
     if len(pairs_out) > 1:
         fields["pairs"] = pairs_out
@@ -704,24 +752,38 @@ def row_fields(photos: list[dict], row: dict, machine: dict, others: Iterable[di
     return fields
 
 
+def identifier_pairs(fields: dict) -> list[dict]:
+    """Flat REF/LOT lists carry no positional links. Prefer the observed pairs."""
+    pairs = fields.get("pairs") or []
+    lots, sns = fields.get("lot") or [], fields.get("sn") or []
+    if pairs:
+        assigned = {s for p in pairs for s in p.get("sn") or []}
+        loose = [s for s in sns if s not in assigned]
+        return [*pairs, {"sn": loose}] if loose else pairs
+    refs = [v.strip() for v in re.split(r"[;,]", fields.get("ref") or "") if v.strip()]
+    if len(refs) <= 1 and len(lots) <= 1:
+        return [{"ref": refs[0] if refs else "", "lot": lots, "sn": sns}]
+    return [{"ref": v} for v in refs] + [{"lot": lots}, {"sn": sns}]
+
+
+def identifier_lines(fields: dict) -> list[tuple[str, str]]:
+    """Shared plain-text and certificate layout."""
+    return code_lines(identifier_pairs(fields))
+
+
 def label_lines(fields: dict, row: dict, main: bool = False) -> list[str]:
-    """The label lines to print under a row, in the inspector's order: Model (if the label prints one) else REF, LOT, SN,
-    Year of manufacture; several REF pairs each print REF / LOT / SN. A Model line the row already shows is not repeated; on the
-    machine row a label REF without model replaces the configuration's Model line (the caller drops that line)."""
+    """Print available label values, skipping model and REF values already shown on the row."""
     shown = [m for line in row.get("lines") or [] for m in CODE_LINE.finditer(line)]
     have_model = {_n(m.group(2)) for m in shown if not re.match(r"(?i)ref", m.group(1))}
-    have_ref = {_n(m.group(2)) for m in shown if re.match(r"(?i)ref", m.group(1))}
+    have_ref = {_n(v) for m in shown if re.match(r"(?i)ref", m.group(1)) for v in re.split(r"[;,]", m.group(2))}
     out = []
     if fields.get("model") and _n(fields["model"]) not in have_model:
         out.append(f"Model: {fields['model']}")
-    pairs = fields.get("pairs") or [{"ref": fields.get("ref", ""), "lot": fields.get("lot") or [], "sn": fields.get("sn") or []}]
-    for pair in pairs:
-        if pair.get("ref") and (len(pairs) > 1 or not fields.get("model")) and _n(pair["ref"]) not in have_ref:
-            out.append(f"REF: {pair['ref']}")
-        if pair.get("lot"):
-            out.append("LOT: " + "; ".join(pair["lot"]))
-        if pair.get("sn"):
-            out.append("SN: " + "; ".join(pair["sn"]))
+    for key, value in identifier_lines(fields):
+        if key == "REF":
+            value = "; ".join(v for v in value.split("; ") if _n(v) not in have_ref)
+        if value:
+            out.append(f"{key}: {value}")
     if fields.get("year"):
         out.append(f"Năm sản xuất: {fields['year']}")
     return out

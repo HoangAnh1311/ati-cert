@@ -85,7 +85,7 @@ PROMPT = """Bạn là giám định viên đọc tem nhãn (nameplate/label) tr�
 Ảnh này thuộc danh mục: {group_name} (model máy chính: {group_model}).
 Bước 1 – photo: ảnh này là gì?
 - tem: ảnh chụp cận một tem nhãn / nameplate của nhà sản xuất dán hoặc in trên thiết bị, phụ kiện hay hộp sản phẩm, đọc được chữ trên tem.
-  Một tem hợp lệ phải có số series (có ký hiệu số series) VÀ model (hoặc ký mã hiệu / REF nếu tem không in model)
+  Không bắt buộc có SN hoặc model. Chỉ ghi các thông tin đọc được trên tem.
 - van_chuyen: tem vận chuyển / logistics: tem kiện hàng, vận đơn (AWB, HAWB, PRO #), tem kho, shipping mark, phiếu đóng gói, tem ghi Consignee / Ship to / Pkg / Cont / "1 of 6"
 - giay_to: giấy tờ, văn bản, bảng kê, danh mục, hoá đơn, màn hình máy tính / điện thoại. Tờ giấy in danh mục hàng hoá (dòng có STT, số lượng như
   "01 cái", "0,25 hộp", dấu tick viết tay, thường có bút chỉ vào một dòng) là giay_to, kể cả khi trên giấy in tên / model thiết bị
@@ -101,6 +101,9 @@ Bước 2 – kind: phân loại tem vào ĐÚNG MỘT loại trong danh sách s
 - none: ảnh không có tem, tem không đọc được, hoặc ảnh chụp giấy tờ / văn bản / bảng kê (không phải tem dán trên thiết bị)
 
 Quy tắc:
+- Mỗi tem là một bản ghi riêng. Chỉ chép từng trường có trên chính tem đó. Có tem không có nghĩa là có SN:
+  tem phụ kiện có thể chỉ ghi REF, LOT, Model hoặc năm sản xuất. Vẫn phân loại tem dù không có SN.
+  Các tem khác nhau có thể trùng LOT, REF hoặc SN. Không ghép mã của những tem khác nhau thành một bản ghi.
 - Phân loại theo TÊN THIẾT BỊ in trên tem (ví dụ "Electrode", "Patient Cable", "Battery", "Recording paper" là thiết bị đi kèm, không phải máy chính). Chỉ chọn main khi tem là của chính máy chính.
 - product: tên sản phẩm ngắn gọn bằng tiếng Việt kèm tên tiếng Anh in trên tem, ví dụ "Dây cáp điện tim 12 đạo trình (12-Lead Patient Cable)".
 - Thuật ngữ thường gặp: Electrode = điện cực; Welsh / Suction / Chest electrode = điện cực ngực (bóp cao su); Limb clamp electrode = điện cực chi (kẹp);
@@ -115,7 +118,7 @@ Quy tắc:
   Serien-Nr., N° de série, Número de serie, 製造番号, シリアル番号, 序列号, 出厂编号, 제조번호, 일련번호. Không ghép ký hiệu ở cột/hàng này với con số ở cột/hàng khác.
   KHÔNG lấy số sau LOT, REF, Cat. No., P/N, Part No., Model No., PO, Order, Board No., AWB, số kiện, số container, mã vạch không có ký hiệu. Không có ký hiệu số series thì để trống, dù trên tem có nhiều con số.
   Mã GS1: (01) là GTIN, (10) là LOT, (17) là hạn dùng – không phải SN; chỉ (21) là SN.
-- sn_list: tem in nhiều số series (hộp nhiều cái, bảng S/N) thì liệt kê từng số, sn là số đầu tiên. Tem một số series thì sn_list = [].
+- sn_list: mỗi tem chỉ có một SN hoặc không có SN, để sn_list = []. Chỉ dùng danh sách khi ảnh là bảng S/N chung của nhiều đơn vị cùng sản phẩm và lô, sn là số đầu tiên.
 - sn_marker: chép đúng ký hiệu in ngay trước số series (ví dụ "SN", "S/N", "Serial No.", "(21)"). Để trống nếu sn trống.
 - ref: ký mã hiệu in trên tem (sau REF, Cat. No., P/N, Part No.), viết liền. Để trống nếu không có, không lấy SN hay model vào đây.
 - lot: số lô in trên tem (sau LOT, Lot No., Batch, ký hiệu LOT trong ô vuông, (10) trong mã GS1), viết liền. Để trống nếu không có, không lấy SN hay REF vào đây.
@@ -308,7 +311,17 @@ def _parse(content: str) -> Optional[dict]:
 PAPER_QTY = re.compile(r"(?i)(?<!lượng)(?<!lượng )(?<!cách)(?<!cách )[:：]\s*\d{1,3}(?:[.,]\d{1,3})?\s*"
                        r"(?:hộp|cái|bộ|chiếc|lọ|chai|cuộn|túi|thùng|tuýp|kit|bình|can)(?![\wà-ỹđ])(?!\s*[x×*]\s*\d)"
                        r"|[:：]\s*0[.,]\d{1,3}\s*(?:[x×]\s*\d|(?:hộp|lọ|chai|bộ|cái|kit|bình|can)(?![\wà-ỹđ]))"
-                       r"|\(\s*mua tại\b|\bsố lot\s*[:：]|máy chính\s*[:：]|\btên thiết bị\W{0,5}đơn vị\b|\bmới 100\s*%")
+                       r"|\(\s*mua tại\b|(?P<lot_heading>\bsố lot\s*[:：])|máy chính\s*[:：]|\btên thiết bị\W{0,5}đơn vị\b|\bmới 100\s*%")
+
+
+def looks_like_sheet(ai: dict) -> bool:
+    """A grounded LOT heading alone is not a form. Other sheet markers still count."""
+    text = "\n".join([ai.get("product") or "", ai.get("text") or ""])
+    matches = list(PAPER_QTY.finditer(text))
+    if not ai.get("sn") and ai.get("lot") and any(m.lastgroup == "lot_heading" for m in matches):
+        if verify.validate_codes(ai).get("lot"):
+            matches = [m for m in matches if m.lastgroup != "lot_heading"]
+    return len(matches) >= (2 if ai.get("sn") else 1)
 
 # The sheet pointer is read in two calls: the tip point on the whole photo (the model places it well), then the row at
 # the tip on a crop with the tip ringed. Asked in one go on the whole photo, the model names the row next to the tip
@@ -486,7 +499,7 @@ async def analyze(jpeg: bytes, item: dict, client: Optional[httpx.AsyncClient] =
         if result is None:
             raise ValueError("AI trả kết quả không hợp lệ")
         out = normalize_result(result, kinds)
-        if out["photo"] == "tem" and not out["sn"] and PAPER_QTY.search(f"{out['product']}\n{out['text']}"):
+        if out["photo"] == "tem" and not out["sn"] and looks_like_sheet(out):
             out = {**normalize_result({"photo": "giay_to"}, kinds), "text": out["text"]}
         if out["photo"] == "giay_to" and item:
             out.update(await pointer(jpeg, item, client, pool_rows))

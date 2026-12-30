@@ -150,6 +150,13 @@ check("finer row", tray(sequence.resolve(seqs, CHOL), seqs[2]["id"]), "tray")
 
 # 15. request-sheet lines vs importer stickers
 check("sheet lot", sequence.is_paper({"photo": "khong_sn", "text": "Số lot: 2643"}), True)
+batch = {"photo": "khong_sn", "text": "Số lot: 2643", "lot": "2643"}
+check("grounded lot-only sticker", sequence.is_paper(batch), False)
+check("live lot-only sticker", sequence.vision.looks_like_sheet(dict(batch, photo="tem")), False)
+check("unverified lot heading", sequence.is_paper(dict(batch, lot="8888")), True)
+check("sheet with real lot and quantity", sequence.is_paper(dict(batch, text="Số lot: 2643\n+ ALT: 01 hộp")), True)
+check("explicit sheet with lot", sequence.is_paper(dict(batch, photo="giay_to")), True)
+check("lot survives placement", sequence.row_facts([{"id": "p", "ai": batch}], {"p": {"kind": "a1"}})["a1"][0]["lot"], "2643")
 check("sheet main", sequence.is_paper({"photo": "khong_sn", "text": "Máy chính: Máy xét nghiệm AU480"}), True)
 check("sheet fraction", sequence.is_paper({"photo": "khong_sn", "text": "+ ALT: 0,25 hộp x2"}), True)
 check("importer sticker", sequence.is_paper({"photo": "khong_sn", "text": "Màn hình LG. Định lượng : 1 chiếc"}), False)

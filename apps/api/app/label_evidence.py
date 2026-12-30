@@ -38,7 +38,7 @@ def inspect_photos(item, images):
             matches.update(codes.get(code, ()))
         sns = checked.get("sn_list") or ([checked["sn"]] if checked.get("sn") else [])
         photo = raw.get("photo", "tem")
-        if photo != "tem":
+        if photo not in ("tem", "khong_model"):
             sns = []
         if photo not in ("tem", "khong_sn", "khong_model"):
             checked = {}
@@ -59,7 +59,7 @@ def for_placement(images, proof):
                   sn_list=p["sn"] if len(p["sn"]) > 1 else [], dropped_sn="", check="")
         if len(p["rows"]) == 1 and ai.get("kind") != p["rows"][0]:
             ai.update(kind=p["rows"][0], model="")
-        yield {**img, "ai": ai}
+        yield {**img, "ai": ai, "verified_codes": True}
 
 
 def _fits(proof, row):
@@ -81,6 +81,9 @@ def check_output(cert_id, data):
     """Recompute proof from this certificate's photos, never from a client assertion. Only edit the export copy."""
     chips = data.get("chips") or {}
     groups = data.get("groups") or []
+    for c in chips.values():
+        c.pop("_observations", None)
+        c.pop("_linked_sn", None)
     if not any(g.get("facts") for g in groups) and not any(c.get("images") or c.get("src") == "ai" or "codeProof" in c for c in chips.values()):
         return
     photos = defaultdict(list)
@@ -100,6 +103,11 @@ def check_output(cert_id, data):
                     sources = [proof[k] for k in c.get("images") or [] if k in proof and
                                (c.get("userMoved") or _fits(proof[k], row))]
                     c["codeProof"] = _verified(c, sources)
+                    # A shared serial is one unit, not evidence that every photo carries the first LOT.
+                    serial = _code(c.get("sn"))
+                    linked = [p for p in sources if serial and any(_code(v) == serial for v in p["sn"])]
+                    if len(linked) > 1:
+                        c["_observations"] = [{"ref": p["ref"], "lot": p["lot"]} for p in linked]
                     # The old merge filled empty fields without updating ai0. That isn't a manual edit.
                     original = c.get("ai0") or {}
                     for key in ("lot", "ref"):
