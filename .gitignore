@@ -21,3 +21,5 @@ backups/
 *.docx
 *.zip
 node_modules/
+/.agents/skills/aticert-review/
+/.claude/skills/aticert-review/

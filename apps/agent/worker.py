@@ -1,16 +1,19 @@
-"""ATICert terminal worker. Python 3.9+, OpenSSH and the signed-in agent CLI."""
+"""ATICert terminal worker. Python 3.9+, OpenSSH and one signed-in reviewer CLI."""
 import argparse
 import asyncio
 import json
 import os
 import re
 import shlex
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, STDOUT
 
 ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / ".cursor" / "skills" / "aticert-review" / "SKILL.md"
 
 
 def bridge(command):
@@ -30,15 +33,68 @@ AGENT = (
     "agent", "--workspace", str(ROOT), "--print", "--mode", "ask",
     "--sandbox", "enabled", "--model", "gpt-6.3-astra-high", "--output-format", "json",
 )
+PROVIDERS = {
+    "cursor": ("GPT-6.3 Astra High", "agent login"),
+    "codex": ("Codex", "codex login"),
+    "claude": ("Claude Code", "claude auth login"),
+}
+CODEX = ("codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+         "--ignore-user-config", "--color", "never", "-")
+CLAUDE = ("claude", "--print", "--output-format", "json", "--tools", "", "--strict-mcp-config",
+          "--disable-slash-commands", "--no-session-persistence")
 PROMPT = """Use only the following numeric evidence. No tools, files, commands or edits.
 Prioritize up to five distinct photo numbers for manual review, strongest first.
-Each candidate is eligible, has a serial number and a unique REF match.
-Rows: [photo, group, accessory (0=main), has EXIF, assigned to group,
+Candidates are unassigned photos with a unique product match. Each physical label is a separate
+observation with at most one value per field. A label may have only REF, LOT, Model or manufacture
+year. SN is optional. Shared REF, LOT, Model or SN alone does not prove two labels are the same.
+Only rank the supplied evidence; do not infer missing codes, pairings or serials.
+Rows: [photo, group, accessory (0=main), has EXIF, assigned to group, has SN,
 optional expected quantity, placed serial count, draft serial count].
-Favor matching rows with shortages. Draft counts are not placements. Missing last
+Favor matching rows with verified shortages. Draft counts are not placements. Missing last
 three fields means unknown, not zero. Photo order without EXIF is uncertain.
 Return only JSON {"photos":[...]} with listed photo numbers, or {"photos":[]}.
 """
+
+CASE_FORMAT = """
+Each case is [photo, equipment, currentRow, previousEXIFRow, nextEXIFRow, hasSN, hasREF, hasLOT,
+duplicateSerialAcrossRows, unsupportedCode, secondRead, options, totalExactRows].
+Row 1 is the main unit; 2 onwards are accessories. Row 0 means unplaced or unknown.
+secondRead: 0 unavailable, 1 corroborates, 2 contradicts, 3 no comparable fields.
+Each option is [row, exactModel, exactREF, documentedSN, nameSimilarityPercent,
+expectedQuantity, placedSerialCount, secondReadProductMatch]. Flags are 1=yes and 0=no.
+Return only JSON {"decisions":[[photo,targetRow],...]} in priority order for up to five distinct
+photos. Use 0 for inspection without reassignment. Never supply a row outside that photo's options.
+Return {"decisions":[]} if there are no useful interventions.
+Cases:
+"""
+
+
+def review_prompt(batch):
+    """Reject arbitrary server text. Only the local skill and bounded numbers enter the CLI."""
+    if not isinstance(batch, list) or not 1 <= len(batch) <= 12:
+        raise ValueError
+    allowed = {}
+    for case in batch:
+        if not isinstance(case, list) or len(case) != 13 or not isinstance(case[11], list) or not 1 <= len(case[11]) <= 5:
+            raise ValueError
+        if not all(type(v) is int and 0 <= v <= 10**9 for v in case[:11] + case[12:]):
+            raise ValueError
+        if not case[0] or not case[1] or case[0] in allowed or max(case[5:10]) > 1 or case[10] > 3:
+            raise ValueError
+        options = {0}
+        for row in case[11]:
+            if not isinstance(row, list) or len(row) != 8 or not all(
+                    (type(v) is int or (i == 5 and type(v) is float)) and 0 <= v <= 10**9
+                    for i, v in enumerate(row)):
+                raise ValueError
+            if row[0] in options or max(*row[1:4], row[7]) > 1 or row[4] > 100:
+                raise ValueError
+            options.add(row[0])
+        allowed[case[0]] = options
+    policy = SKILL.read_text(encoding="utf-8").partition("## Independent review policy")[2].strip()
+    if not policy or len(policy) > 8000:
+        raise ValueError
+    return policy + CASE_FORMAT + json.dumps(batch, allow_nan=False), allowed
 
 
 def rows(evidence):
@@ -55,7 +111,7 @@ def rows(evidence):
         counts[item["row"]] = values
     result = []
     for c in candidates:
-        if c["eligible"] is not True or c["has_sn"] is not True:
+        if c["eligible"] is not True or (c["has_sn"] is not True and c.get("has_metadata") is not True):
             continue
         if type(c["match_count"]) is not int or c["match_count"] != 1:
             continue
@@ -67,7 +123,7 @@ def rows(evidence):
         if not match or c["machine"] not in (None, "G" + match[1]):
             raise ValueError
         result.append([photo, int(match[1]), int(match[2] or 0), int(c["exif"] is True),
-                       int(c["machine"] is not None), *counts.get(label, [])])
+                       int(c["machine"] is not None), int(c["has_sn"] is True), *counts.get(label, [])])
     return result
 
 
@@ -80,11 +136,17 @@ async def stop(process):
     await process.wait()
 
 
-async def cli(argv, timeout, stderr=DEVNULL):
+async def cli(argv, timeout, stderr=DEVNULL, *, cwd=ROOT, prompt=None):
+    if sys.platform == "win32":
+        # Resolve npm-provided CLI shims with PATHEXT before entering the temporary directory.
+        executable = shutil.which(argv[0])
+        if not executable:
+            raise FileNotFoundError(argv[0])
+        argv = (executable, *argv[1:])
     process = await asyncio.create_subprocess_exec(
-        *argv, cwd=ROOT, stdin=DEVNULL, stdout=PIPE, stderr=stderr)
+        *argv, cwd=cwd, stdin=PIPE if prompt is not None else DEVNULL, stdout=PIPE, stderr=stderr)
     try:
-        out, _ = await asyncio.wait_for(process.communicate(), timeout)
+        out, _ = await asyncio.wait_for(process.communicate(prompt.encode() if prompt is not None else None), timeout)
         if process.returncode:
             raise OSError
         return out.decode()
@@ -92,26 +154,59 @@ async def cli(argv, timeout, stderr=DEVNULL):
         await stop(process)
 
 
-async def logged_in():
+async def logged_in(provider="cursor"):
     try:
+        if provider == "claude":
+            status = json.loads(await cli(("claude", "auth", "status", "--json"), 15))
+            return isinstance(status, dict) and status.get("loggedIn") is True
+        if provider == "codex":
+            status = await cli(("codex", "login", "status"), 8, STDOUT)
+            return bool(re.search(r"(?im)^Logged in (?:using|with) \S", status))
+        if provider != "cursor":
+            return False
         status = await cli(("agent", "status"), 8, STDOUT)
         status = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", status)
         return bool(re.search(r"(?im)^[^\w\n]*(?:logged in|authenticated) (?:as|via|with) \S", status))
-    except (OSError, asyncio.TimeoutError, UnicodeError):
+    except (OSError, asyncio.TimeoutError, ValueError):
         return False
 
 
-async def review(evidence):
+async def ask_reviewer(prompt, provider):
+    if provider == "cursor":
+        text = await cli((*AGENT, prompt), 120)
+    else:
+        # Only send the policy and numeric evidence. No project files or chat history.
+        argv = {"codex": CODEX, "claude": CLAUDE}[provider]
+        with tempfile.TemporaryDirectory(prefix="aticert-review-") as folder:
+            text = await cli(argv, 120, cwd=folder, prompt=prompt)
+        if provider == "codex":
+            return json.loads(text)
+    reply = json.loads(text)
+    if reply["type"] != "result" or reply["subtype"] != "success" or reply["is_error"] is not False:
+        raise ValueError("Review failed")
+    return json.loads(reply["result"])
+
+
+async def review(evidence, provider="cursor"):
     try:
-        data = rows(evidence)
-        if not data:
-            return []
-        allowed = {row[0] for row in data}
-        reply = json.loads(await cli((*AGENT, PROMPT + json.dumps(data)), 120))
-        if (reply["type"] != "result" or reply["subtype"] != "success"
-                or reply["is_error"] is not False):
-            return None
-        result = json.loads(reply["result"])
+        if "cases" in evidence:
+            prompt, allowed = review_prompt(evidence["cases"])
+        else:
+            data = rows(evidence)
+            if not data:
+                return []
+            allowed = {row[0] for row in data}
+            prompt = PROMPT + json.dumps(data)
+        result = await ask_reviewer(prompt, provider)
+        if "cases" in evidence:
+            votes = result["decisions"]
+            if list(result) != ["decisions"] or not isinstance(votes, list) or len(votes) > 5:
+                return None
+            for vote in votes:
+                if (not isinstance(vote, list) or len(vote) != 2 or not all(type(n) is int for n in vote)
+                        or vote[1] not in allowed.pop(vote[0], ())):
+                    return None
+            return {"decisions": votes}
         photos = result["photos"]
         if (list(result) == ["photos"] and isinstance(photos, list) and len(photos) <= 5
                 and all(type(p) is int and p in allowed for p in photos)
@@ -136,24 +231,24 @@ async def exchange(ssh, message):
     return job
 
 
-async def main():
+async def main(provider="cursor"):
     transport = bridge("worker")
     ssh = task = completed = None
     available = False
     check_at = 0
     previous, heartbeat = "", "--:--:--"
     labels = {"ready": "Ready", "busy": "Reviewing", "error": "CLI or login error"}
-    print("ATICert · GPT-6.3 Astra High · Press Ctrl-C to stop")
+    print(f"ATICert · {PROVIDERS[provider][0]} · Press Ctrl-C to stop")
     try:
         while True:
             if task and task.done():
                 photos = task.result()
-                completed = {"id": job_id, "photos": photos}
+                completed = {"id": job_id, **(photos if isinstance(photos, dict) else {"photos": photos})}
                 task = None
                 if photos is None:
                     available, check_at = False, time.monotonic() + 60
             if not task and time.monotonic() >= check_at:
-                available = await logged_in()
+                available = await logged_in(provider)
                 check_at = time.monotonic() + (300 if available else 60)
             state = "busy" if task else "ready" if available else "error"
             message = {"state": state}
@@ -169,7 +264,7 @@ async def main():
                 completed = None
                 if job:
                     job_id = job["id"]
-                    task = asyncio.create_task(review(job["evidence"]))
+                    task = asyncio.create_task(review(job["evidence"], provider))
                 label = labels["busy" if task else state]
             except (OSError, asyncio.TimeoutError, KeyError, TypeError, ValueError, RecursionError):
                 if ssh:
@@ -189,9 +284,9 @@ async def main():
             await stop(ssh)
 
 
-async def control(command):
+async def control(command, provider="cursor"):
     if command == "run":
-        await main()
+        await main(provider)
         return
     if command == "pair":
         url = os.environ.get("GSKT_PUBLIC_URL", "").rstrip("/")
@@ -203,8 +298,8 @@ async def control(command):
         print(f"{url}/#/pair/{token}")
         return
     if command == "doctor":
-        if not await logged_in():
-            raise ValueError("CLI sign-in not detected. Run agent status, then agent login.")
+        if not await logged_in(provider):
+            raise ValueError(f"Install {PROVIDERS[provider][0]} and sign in with `{PROVIDERS[provider][1]}`.")
         print("CLI is signed in.")
     reply = json.loads(await cli(bridge("status"), 20))
     state = reply["state"]
@@ -213,6 +308,7 @@ async def control(command):
     if command == "doctor":
         print("Connected to the server over SSH.")
     print(json.dumps({"state": state, "age_s": reply.get("age_s")}))
+    return state
 
 
 if __name__ == "__main__":

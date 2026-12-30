@@ -46,8 +46,28 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
         with patch.object(worker, "cli", return_value=response([5, 1])) as cli:
             self.assertEqual(await worker.review(data), [5, 1])
             cli.assert_awaited_once_with((*worker.AGENT, worker.PROMPT +
-                                          "[[1, 2, 3, 1, 1, 3.5, 1, 2], [5, 1, 0, 0, 0]]"), 120)
+                                          "[[1, 2, 3, 1, 1, 1, 3.5, 1, 2], [5, 1, 0, 0, 0, 1]]"), 120)
         self.assertEqual(worker.AGENT[2], str(worker.ROOT))
+
+    async def test_verified_label_without_serial_is_reviewable(self):
+        data = evidence(candidate(3, has_sn=False, has_metadata=True, lot="PRIVATE"))
+        self.assertEqual(worker.rows(data), [[3, 2, 3, 1, 1, 0, 3.5, 1, 2]])
+
+    async def test_independent_review_uses_skill_and_bounded_choices(self):
+        batch = [[3, 1, 0, 2, 2, 0, 1, 1, 0, 0, 1, [[2, 0, 1, 0, 80, 10, 0, 1]], 1]]
+        data = {"cases": batch, "extra": "PRIVATE"}
+        for votes in ([[3, 2]], [[3, 0]], [], [[3, 99]], [[9, 2]], [[True, 0]], [[3, 2], [3, 0]]):
+            reply = dict(type="result", subtype="success", is_error=False, result=json.dumps({"decisions": votes}))
+            with patch.object(worker, "cli", return_value=json.dumps(reply)) as cli:
+                result = await worker.review(data)
+                self.assertEqual(result, {"decisions": votes} if votes in ([[3, 2]], [[3, 0]], []) else None)
+                prompt = cli.await_args.args[0][-1]
+                self.assertIn("Act as a second reviewer", prompt)
+                self.assertNotIn("PRIVATE", prompt)
+                self.assertNotIn("worker.py status", prompt)
+        batch[0][11][0][3] = "PRIVATE"
+        self.assertIsNone(await worker.review(data))
+        self.spawn.assert_not_called()
 
     async def test_skip_empty_or_invalid_evidence_without_spending(self):
         self.assertEqual(await worker.review(evidence(candidate(1, has_sn=False))), [])
@@ -74,6 +94,35 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
                 cli.assert_awaited_once_with(("agent", "status"), 8, worker.STDOUT)
         with patch.object(worker, "cli", side_effect=FileNotFoundError):
             self.assertFalse(await worker.logged_in())
+
+    async def test_provider_login_checks(self):
+        for provider, command, valid, invalid in (
+                ("codex", ("codex", "login", "status"), "Logged in using ChatGPT", "Not logged in"),
+                ("claude", ("claude", "auth", "status", "--json"), '{"loggedIn":true}', '{"loggedIn":"false"}')):
+            with patch.object(worker, "cli", side_effect=[valid, invalid, FileNotFoundError()]) as cli:
+                self.assertTrue(await worker.logged_in(provider))
+                self.assertFalse(await worker.logged_in(provider))
+                self.assertFalse(await worker.logged_in(provider))
+                self.assertTrue(all(c.args[0] == command for c in cli.await_args_list))
+
+    async def test_provider_stdin_and_decision_validation(self):
+        batch = [[3, 1, 0, 2, 2, 0, 1, 1, 0, 0, 1, [[2, 0, 1, 0, 80, 10, 0, 1]], 1]]
+        data = {"cases": batch, "private": "PRIVATE"}
+        for provider, command in (("codex", worker.CODEX), ("claude", worker.CLAUDE)):
+            for target in (2, 42):
+                decisions = {"decisions": [[3, target]]}
+                text = json.dumps(decisions)
+                if provider == "claude":
+                    text = json.dumps(dict(type="result", subtype="success", is_error=False, result=text))
+                with patch.object(worker, "cli", return_value=text) as cli:
+                    self.assertEqual(await worker.review(data, provider), decisions if target == 2 else None)
+                    cli.assert_awaited_once()
+                    self.assertEqual(cli.await_args.args, (command, 120))
+                    self.assertNotEqual(cli.await_args.kwargs["cwd"], worker.ROOT)
+                    self.assertEqual(cli.await_args.kwargs["prompt"], worker.review_prompt(batch)[0])
+            with patch.object(worker, "cli", side_effect=OSError) as cli:
+                self.assertIsNone(await worker.review(data, provider))
+                cli.assert_awaited_once()
 
     async def test_timeout_terminates_cli(self):
         process = self.spawn.return_value = Mock(returncode=None, wait=AsyncMock())
@@ -111,7 +160,7 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         sleeps = []
 
-        async def review(data):
+        async def review(data, provider):
             await release.wait()
             return [1]
 
@@ -128,12 +177,12 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
                 patch.object(worker, "review", side_effect=review) as run, \
                 patch.object(asyncio, "sleep", side_effect=tick), patch("builtins.print") as log:
             with self.assertRaises(asyncio.CancelledError):
-                await worker.main()
+                await worker.main("codex")
         self.assertNotIn("PRIVATE", str(log.call_args_list))
         self.assertEqual(sleeps, [8] * 5)
         self.assertEqual([call.args for call in self.spawn.await_args_list], [worker.bridge("worker")] * 2)
-        status.assert_awaited_once()
-        run.assert_awaited_once_with(job["evidence"])
+        status.assert_awaited_once_with("codex")
+        run.assert_awaited_once_with(job["evidence"], "codex")
         done = {"state": "ready", "completed": {"id": "PRIVATE", "photos": [1]}}
         messages = [json.loads(call.args[0]) for ssh in (first, second)
                     for call in ssh.stdin.write.call_args_list]

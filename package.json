@@ -1,0 +1,18 @@
+{
+  "name": "aticert-review",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Install and run the ATICert reviewer from the terminal",
+  "bin": {
+    "aticert-review": "apps/agent/cli.cjs"
+  },
+  "files": [
+    "apps/agent/cli.cjs",
+    "apps/agent/__main__.py",
+    "apps/agent/worker.py",
+    ".cursor/skills/aticert-review/SKILL.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
