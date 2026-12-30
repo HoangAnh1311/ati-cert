@@ -7,7 +7,8 @@ from collections import Counter, defaultdict
 from contextlib import closing
 
 
-from .sequence import ordered_with_source
+from . import verify
+from .sequence import FACT_FIELDS, ordered_with_source
 
 
 def codes(part):
@@ -16,6 +17,10 @@ def codes(part):
             value = re.sub("[^A-Z0-9]", "", raw.upper())
             if len(value) >= 4 and any(c.isdigit() for c in value):
                 yield value
+
+
+def _has_metadata(label, fields=FACT_FIELDS):
+    return any(str(label.get(field) or "").strip() for field in fields)
 
 
 def review(data, images):
@@ -37,7 +42,7 @@ def review(data, images):
         tray += len(group.get("tray") or [])
         seen_parts = {}
         for j, part in enumerate([item, *(item.get("phu_kien") or [])]):
-            key = part.get("key") if j else "main"
+            key = (part.get("key") or f"a{j}") if j else "main"
             row = f"{label}.A{j}" if j else f"{label}.M"
             for code in codes(part):
                 targets[code].add(row)
@@ -57,6 +62,13 @@ def review(data, images):
                 if not part.get("co_tem"):
                     disabled.add(row)
                     continue
+            override = (group.get("overrides") or {}).get(key) or {}
+            facts = (group.get("facts") or {}).get(key) or []
+            assigned.update(f["image"] for f in facts if isinstance(f, dict) and f.get("image") and _has_metadata(f))
+            # A catalog model alone is not a label observation. One LOT can cover many units.
+            has_metadata = (_has_metadata(part, ("ref", "lot", "year", "nam", "nam_sx"))
+                            or _has_metadata(override, ("ref", "lot", "year"))
+                            or any(_has_metadata(f) for f in facts if isinstance(f, dict)))
             sns = set()
             for col in ((group.get("cells") or {}).get(key) or [])[:units]:
                 for cid in col:
@@ -64,13 +76,15 @@ def review(data, images):
                     assigned.update(chip.get("images") or [])
                     sn = (chip.get("sn") or "").strip()
                     if sn:
-                        sns.add(sn)
+                        sns.add(sn.upper())
                         occurrences[sn.upper()].add(row)
+                    elif _has_metadata(chip):
+                        has_metadata = True
             draft = (group.get("source") or {}).get("kind") == "draft"
-            original = {s.strip() for s in part.get("sn_doc") or [] if s.strip()} if draft else set()
-            if count != len(sns):
+            documented = {s.strip() for s in part.get("sn_doc") or [] if isinstance(s, str) and s.strip()}
+            original = documented if draft else set()
+            if count != len(sns) and (sns or documented or not has_metadata):
                 differences.append(dict(row=row, expected=count, placed=len(sns), draft=len(original)))
-            override = (group.get("overrides") or {}).get(key) or {}
             if override.get("phu_luc") or len(sns or original) >= 30:
                 appendix.append(row)
 
@@ -96,12 +110,15 @@ def review(data, images):
         ai = json.loads(image["ai"] or "{}") or {}
         if ai.get("photo") not in ("tem", "khong_sn", "khong_model"):
             continue
+        if not ai.get("sn"):
+            ai = verify.validate_codes(ai)
         matches = sorted({row for code in codes(ai) for row in targets[code]})
         if matches:
             eligible = (len(matches) == 1 and matches[0] not in disabled and
                         (not gid or matches[0].split(".")[0] == group_names.get(gid)))
             candidates.append(dict(photo=n, exif=stamp(image) is not None, machine=group_names.get(gid),
                                    eligible=eligible, has_sn=bool(ai.get("sn")),
+                                   has_metadata=bool(ai.get("ref") or ai.get("lot") or ai.get("year")),
                                    match_count=len(matches), matches=matches[:5]))
 
     sources = data.get("cfg_sources") or []
@@ -146,12 +163,19 @@ def snapshot(path, cert_id):
             "SELECT id, group_id, pool_group, filename, taken_at, taken_src, status, ai, created_at, pool_path, pool_seq FROM images "
             "WHERE cert_id=? AND purged=0 ORDER BY created_at, id", (cert_id,)
         ).fetchall()
-    return review(json.loads(cert["data"]), [dict(row) for row in images])
+    from .astra_judge import cases
+    data, images = json.loads(cert["data"]), [dict(row) for row in images]
+    evidence = review(data, images)
+    if not evidence["step2"].get("in_progress"):
+        batch = cases(data, images)
+        if batch:
+            evidence["cases"] = batch
+    return evidence
 
 
 def demo():
     data = {"groups": [{"id": "g", "units": 1, "item": {"model": "TEST100", "phu_kien": [
         {"key": "a1", "ref": "DEMO-204", "co_tem": True, "sl_moi_may": 1}]}}]}
     photo = dict(id="i", group_id="g", pool_group=None, filename="IMG_001.jpg", taken_at=1, taken_src="exif",
-                 status="done", ai=json.dumps({"photo": "tem", "ref": "Demo204"}))
+                 status="done", ai=json.dumps({"photo": "tem", "ref": "Demo204", "text": "REF Demo204"}))
     return {"demo": True, **review(data, [photo])}

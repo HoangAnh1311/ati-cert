@@ -1,5 +1,6 @@
 """Private Astra bridge. Only the SSH stdio process ever builds or sees evidence."""
 import argparse
+import asyncio
 import hashlib
 import json
 import secrets
@@ -67,7 +68,7 @@ def _revision(cid, now, conn=None, *, partial=False):
     if not ready and not partial:
         return None
     # Re-saving the same data resets the quiet period, but doesn't cost another review.
-    rev = _hash(row["data"] + str((row["n"], row["touched"], row["deleted"])))
+    rev = _hash("independent-review-v1:" + row["data"] + str((row["n"], row["touched"], row["deleted"])))
     return rev if ready else "check:" + rev
 
 
@@ -90,8 +91,15 @@ def status(payload: dict, request: Request):
         return reply
     step = payload.get("step")
     checks = type(step) is int and 1 <= step <= 4
-    rev = _revision(cid, now, partial=checks)
+    rev = _revision(cid, now, partial=True)
     if not rev:
+        return reply
+    cached = db.kv_get("astra:cert:" + cid)
+    # Navigation saves unchanged data. An identical reviewed revision is still valid
+    # during the quiet period, even though a new job cannot start yet.
+    if cached and rev == "check:" + cached[0]:
+        rev = cached[0]
+    elif rev.startswith("check:") and not checks:
         return reply
     if checks:
         saved = db.kv_get("astra:checks:" + cid)
@@ -99,9 +107,14 @@ def status(payload: dict, request: Request):
             reply["check"] = saved[1].get(f"step{step}")
             if rev.startswith("check:"):
                 return reply
-    cached = db.kv_get("astra:cert:" + cid)
     if cached and cached[0] == rev:
-        reply["result"] = db.kv_get(cached[1])
+        result = db.kv_get(cached[1])
+        if isinstance(result, dict):
+            reply["result"] = result["photos"]
+            reply["findings"] = result["findings"]
+            reply["revision"] = rev
+        else:
+            reply["result"] = result
         if not checks or "check" in reply:
             return reply
     if checks and (worker["state"] == "busy" or not _has_budget(worker, now) or cached and cached[0] == rev):
@@ -134,13 +147,31 @@ def _prepare(worker, now, *, busy=False):
         return None
     cid, rev = first
     if not _current(cid, rev, now):
-        return cid, rev, None
+        return cid, rev, None, {}
     try:
         from .astra_review import snapshot
 
-        return cid, rev, snapshot(config.DATA_DIR / "gskt.db", cid)
+        evidence = snapshot(config.DATA_DIR / "gskt.db", cid)
+        bindings = {}
+        batch = evidence.get("cases")
+        if batch and not rev.startswith("check:"):
+            from .astra_judge import compare_images
+            from .sequence import order
+            images = order([dict(r) for r in db.query(
+                "SELECT id,filename,taken_at,taken_src,pool_path,pool_seq,created_at,ai,key_main,key_thumb "
+                "FROM images WHERE cert_id=? AND purged=0 ORDER BY created_at,id", (cid,))])
+            if not _current(cid, rev, db.now()):
+                return cid, rev, None, {}
+            bindings = {str(c[0]): images[c[0]-1]["id"] for c in batch}
+            if any(images[c[0]-1]["key_main"] or images[c[0]-1]["key_thumb"] for c in batch[:3]):
+                data = json.loads(db.query_one("SELECT data FROM certificates WHERE id=?", (cid,))["data"])
+                try:
+                    asyncio.run(asyncio.wait_for(compare_images(batch, images, data), timeout=6))
+                except (asyncio.TimeoutError, OSError):
+                    pass
+        return cid, rev, evidence, bindings
     except (Exception, SystemExit):  # A bad/deleted draft must not strand other jobs or completions.
-        return cid, rev, None
+        return cid, rev, None, {}
 
 
 def _put(conn, key, value):
@@ -154,7 +185,7 @@ def _current(cid, rev, now, conn=None):
 
 
 def _dispatch(conn, worker, prepared, now):
-    cid, rev, evidence = prepared
+    cid, rev, evidence, bindings = prepared
     partial = rev.startswith("check:")
     if worker["queue"].get(cid) != rev or (not partial and not _has_budget(worker, now)):
         return None
@@ -166,17 +197,23 @@ def _dispatch(conn, worker, prepared, now):
         _put(conn, "astra:checks:" + cid, [rev.removeprefix("check:"), summary(evidence)])
     if partial:
         return None
-    key = "astra:result:" + _hash(json.dumps(evidence, sort_keys=True))
+    batch = evidence.get("cases") or []
+    cache_input = [cid, rev, bindings, evidence] if batch else evidence
+    key = "astra:result:" + _hash(json.dumps(cache_input, sort_keys=True))
     _put(conn, "astra:cert:" + cid, [rev, key])
     if conn.execute("SELECT 1 FROM kv WHERE key=?", (key,)).fetchone():
         return None
     allowed = [c["photo"] for c in evidence["step3"]["candidates"]
-               if c["eligible"] is True and c["has_sn"] is True]
+               if c["eligible"] is True and (c["has_sn"] is True or c.get("has_metadata") is True)]
+    if batch:
+        allowed = [case[0] for case in batch]
     if not allowed:
         _put(conn, key, [])
         return None
     job_id = secrets.token_hex(16)
     worker["active"] = {"id": job_id, "at": now, "key": key, "allowed": allowed}
+    if batch:
+        worker["active"].update(cases=batch, bindings=bindings, cert=cid, rev=rev)
     worker["starts"].append(now)
     _put(conn, key, None)  # A failed/lost job must not trigger another spend.
     return {"id": job_id, "evidence": evidence}
@@ -201,7 +238,22 @@ def _tick(message):
         done = message.get("completed")
         if active and isinstance(done, dict) and done.get("id") == active["id"]:
             photos = done.get("photos")
-            if isinstance(photos, list):
+            if active.get("cases"):
+                if _current(active["cert"], "check:" + active["rev"], now, conn):
+                    from .astra_judge import finding
+                    cases = {c[0]: c for c in active["cases"]}
+                    findings = []
+                    votes = done.get("decisions")
+                    if isinstance(votes, list) and len(votes) <= 5:
+                        for vote in votes:
+                            if not (isinstance(vote, list) and len(vote) == 2 and all(type(n) is int for n in vote)):
+                                continue
+                            case = cases.pop(vote[0], None)
+                            decision = finding(case, vote[1]) if case else None
+                            if decision:
+                                findings.append(dict(decision, image=active["bindings"][str(vote[0])]))
+                        _put(conn, active["key"], dict(photos=[f["photo"] for f in findings], findings=findings))
+            elif isinstance(photos, list):
                 result = dict.fromkeys(p for p in photos if type(p) is int and p in active["allowed"])
                 _put(conn, active["key"], list(result))
             worker.pop("active")

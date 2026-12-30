@@ -32,6 +32,147 @@ function setup(t) {
   return { run, doc:w.document };
 }
 
+function uploadStep(t, multiple = false) {
+  const { run, doc } = setup(t);
+  run(`S.step = 2; window.requestAnimationFrame = fn => fn();
+    const received = [];
+    addFiles = (group, unit, files) => received.push([group.id, unit, ...files.map(f => f.poolPath || f.name)]);
+    if (${multiple}) d.groups.push({id:'b', units:1, item:{ten_hang:'Máy B', phu_kien:[]}});
+    renderGroups()`);
+  function pick(selector = '[data-act="pool-files"]') {
+    const input = doc.querySelector(selector + ' input');
+    const files = ['10.jpg', '2.jpg', '._1.jpg', 'notes.txt'].map(name => ({
+      name, type: '', webkitRelativePath: 'Photos/' + name,
+    }));
+    Object.defineProperty(input, 'files', { configurable: true, value: files });
+    input.dispatchEvent(new doc.defaultView.Event('change'));
+  }
+  return { run, doc, pick };
+}
+
+test('one equipment group has one primary picker, inline progress and a cancellable folder confirmation', t => {
+  const { run, doc, pick } = uploadStep(t);
+  assert.equal(doc.querySelectorAll('#step .drop').length, 1);
+  assert.match(doc.querySelector('#pool-title').textContent, /Thiết bị 01 · Máy thử/);
+  assert.match(doc.querySelector('[data-pool]').textContent, /10 máy/);
+  assert.ok(doc.querySelector('#photo-progress #upload-bar'));
+  pick();
+  assert.match(doc.querySelector('#dialog h2').textContent, /2 ảnh/);
+  assert.match(doc.querySelector('#dialog .file-name').textContent, /Photos/);
+  assert.equal(doc.querySelector('[data-photo-target]'), null);
+  doc.querySelector('#dialog [data-close]').click();
+  assert.equal(run('received.length'), 0);
+  pick();
+  doc.querySelector('[data-confirm-photos]').click();
+  assert.equal(run('received[0].join()'), '_pool,-1,Photos/2.jpg,Photos/10.jpg');
+  run('renderGroups()');
+  assert.equal(doc.querySelectorAll('#photo-progress #upload-bar').length, 1);
+});
+
+test('multi-device upload defaults to automatic sorting and allows a destination change before sending', t => {
+  const { run, doc, pick } = uploadStep(t, true);
+  assert.equal(doc.querySelectorAll('#step .drop').length, 1);
+  pick();
+  const select = doc.querySelector('[data-photo-target]');
+  assert.equal(select.value, '_pool');
+  select.value = 'b';
+  select.dispatchEvent(new doc.defaultView.Event('change'));
+  assert.match(doc.querySelector('.photo-destination').textContent, /Thiết bị 02 · Máy B/);
+  assert.equal(run('received.length'), 0);
+  doc.querySelector('[data-confirm-photos]').click();
+  assert.equal(run('received[0].slice(0,2).join()'), 'b,-1');
+  doc.querySelector('[data-group="g"] [data-act="add-specific"]').click();
+  pick('#dialog .drop');
+  assert.equal(doc.querySelector('[data-photo-target]').value, 'g');
+  run('S.cert = { id:"other", data:d }');
+  doc.querySelector('[data-confirm-photos]').click();
+  assert.equal(run('received.length'), 1);
+});
+
+test('explicit per-machine mode preserves the selected machine and has no automatic fallback', t => {
+  const { run, doc, pick } = uploadStep(t, true);
+  doc.querySelector('[data-act="split-on"]').click();
+  pick('[data-unit="2"] .drop');
+  assert.match(doc.querySelector('.photo-destination').textContent, /Máy 3/);
+  assert.equal(doc.querySelector('[data-photo-target]'), null);
+  doc.querySelector('[data-confirm-photos]').click();
+  assert.equal(run('received[0].slice(0,2).join()'), 'g,2');
+});
+
+test('serial-free facts and manual labels count without creating serials', t => {
+  const { run, doc } = setup(t);
+  run(`g.facts = {a0:[{image:'p', ref:'R1', lot:'L1'}]};
+    const state = key => labelState(g, {key,need:10}, d.chips);
+    renderReview = () => {};
+    chipDialog(g, {id:'c',images:[],src:'manual',sn:'',year:'',country:'',maker:'',model:''}, null, 'a1|0')`);
+  assert.ok(run('state("a0").done && !state("a0").serialized'));
+  doc.querySelector('#dialog [name=lot]').value = 'L2';
+  doc.querySelector('#dialog [name=year]').value = '2025';
+  doc.querySelector('#dialog [data-act=ok]').click();
+  assert.ok(run('state("a1").done && !state("a1").serialized && !d.chips.c.sn'));
+  run(`g.item.phu_kien[1].sn_doc = ['S1']`);
+  assert.equal(run('state("a1").done'), false);
+});
+
+test('different LOTs on one serial survive deduplication and reordering', t => {
+  const { run } = setup(t);
+  run(`S.images = [['S1','L1'], ['S1','L2'], ['S1','L1'], ['S2','L3']].map(([sn,lot],i) =>
+    ({id:'p'+i,status:'done',group_id:'g',unit:-1,ai:{kind:'main',sn,lot,ref:'R1'}}));
+    syncChips()`);
+  assert.equal(run('dedupeSns().length'), 0);
+  assert.equal(run('rowSns(g,"main").join()'), 'S1,S2');
+  assert.equal(run('g.cells.main[0].length'), 2);
+  run(`setRowSns(g,"main",['S2','S1'])`);
+  assert.equal(run('g.cells.main[1].map(id=>d.chips[id].lot).join()'), 'L1,L2');
+  assert.equal(run('d.chips[g.cells.main[0][0]].lot'), 'L3');
+});
+
+async function independentReview(t) {
+  const ctx = setup(t);
+  await ctx.run(`g.item.phu_kien = g.item.phu_kien.slice(0,1);
+    g.units=1; ensureCells(g);
+    S.images = [{id:'photo',filename:'IMG_01.jpg',group_id:'g',unit:0,status:'done',ai:{kind:'main',sn:'S1234'}}];
+    const report = {revision:'r1',findings:[{photo:1,image:'photo',group:1,current:1,row:2,
+      reason:'ref',suggest:true,visual:1}]};
+    const oldApi = api;
+    api = async path => path === '/api/astra/status' ? report : oldApi(path);
+    let undo;
+    toast = (msg, bad, opts) => {undo=opts?.run};
+    renderReview()`);
+  ctx.run('showAstraFindings(report)');
+  return ctx;
+}
+
+test('independent suggestion needs confirmation, supports cancel and undo', async t => {
+  const {run,doc} = await independentReview(t);
+  const button = doc.querySelector('tr[data-key="a0"] [data-astra-note] button');
+  assert.ok(button);
+  const current = () => run('chipRow(d.groups[0],d.placed.photo)');
+  button.click();
+  assert.equal(doc.querySelector('#dialog [name=move]').value, 'a0|0');
+  assert.equal(current(), 'main');
+  doc.querySelector('#dialog [data-close]').click();
+  assert.equal(current(), 'main');
+  button.click();
+  doc.querySelector('#dialog [data-act=ok]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current(), 'a0');
+  run('undo()');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(current(), 'main');
+});
+
+test('stale and protected placements cannot be changed by reviewer results', async t => {
+  const {run,doc} = await independentReview(t);
+  doc.querySelector('[data-astra-note] button').click();
+  run(`api=async()=>({revision:'r2'})`);
+  doc.querySelector('#dialog [data-act=ok]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(run('chipRow(g,d.placed.photo)'), 'main');
+  run('showAstraFindings(null);d.chips[d.placed.photo].userMoved=true;showAstraFindings(report)');
+  assert.equal(doc.querySelector('[data-astra-note]'), null);
+});
+
 test('one source picker automatically hands technical tables to the correct draft once', async t => {
   const { run, doc } = setup(t);
   run(`window.removeEventListener('hashchange', route);

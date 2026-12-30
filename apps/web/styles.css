@@ -316,7 +316,11 @@ table.matrix th, table.matrix td { border-bottom: 1px solid var(--border); paddi
 table.matrix thead th { background: var(--surface); color: var(--text-muted); }
 table.matrix tr { scroll-margin-top: calc(var(--topbar-h) + 12px); }
 .row-actions { display: inline-flex; gap: 2px; margin-left: auto; }
-table.matrix.only-issues tr.done:not(.has-issue) { display: none; }
+table.matrix.only-issues tr.done:not(.has-issue):not(.astra-issue) { display: none; }
+.astra-note { margin: 5px 0; padding: 8px 10px; border-left: 3px solid var(--brand); border-radius: 5px; background: var(--brand-soft); color: var(--text); overflow-wrap: anywhere; }
+.astra-note > span { flex: 1 1 230px; }
+.astra-note > button { min-height: 32px; }
+@media print { .astra-note { display: none; } }
 .cell { min-height: 44px; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-1); border-radius: var(--radius); padding: 2px; }
 .cell.empty::after { content: "Chưa có SN"; color: var(--text-muted); padding: 8px 4px; font-size: var(--fs-sm); }
 .dragging .cell { outline: 1px dashed var(--neutral-border); outline-offset: -1px; }
@@ -669,8 +673,20 @@ details.config > .pick-bar.on, .unit .pick-bar.on, #cat-accs > .pick-bar { margi
   .cert-list tbody tr.picked td { background: none; }
 }
 /* cert-level photo pool + "Unassigned equipment" tray */
-.card.pool { border-color: var(--brand); }
-.card.pool .drop { padding: var(--sp-5, 24px) var(--sp-4); }
+.card.pool { border-color: var(--brand); overflow-wrap: anywhere; }
+.card.pool .unit.bulk { margin-bottom: 0; }
+.card.pool .drop { padding: var(--sp-4); gap: var(--sp-2); border-color: var(--brand); background: var(--brand-soft); }
+.card.pool .drop b { display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2); padding: 9px 16px; border-radius: var(--radius); color: var(--on-brand); background: var(--brand); }
+.card.pool .drop:is(:hover, :focus-visible, .over) b { background: var(--brand-hover); }
+.card.pool .drop.over { border-style: solid; box-shadow: var(--focus-ring); }
+.card.pool .drop-extra { text-align: center; }
+.card.pool .thumbs:empty { display: none; }
+.card.pool [data-count]:not(:empty) { margin-top: var(--sp-2); }
+#photo-progress .upload-bar { position: static; width: 100%; margin: var(--sp-3) 0; background: var(--surface-2); box-shadow: none; }
+.photo-results { gap: var(--sp-2); border-top: 1px solid var(--border); padding-top: var(--sp-2); color: var(--text-muted); font-size: var(--fs-sm); }
+.photo-results button, #groups .card-head > div:first-child { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.photo-destination { padding: var(--sp-3); border-radius: var(--radius); background: var(--brand-soft); color: var(--brand-text); font-weight: 600; overflow-wrap: anywhere; }
+[data-photo-target] { min-width: 0; width: 100%; }
 .pool-tray { margin-top: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--warning-border); border-radius: var(--radius); background: var(--warning-soft); }
 .pool-tray h3 { margin: 0; }
 .pool-tray-list { list-style: none; margin: var(--sp-2) 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: var(--sp-2); }

@@ -165,7 +165,7 @@ class BridgeTest(unittest.TestCase):
         self.clock.return_value += 15
         job = self.start()
         self.assertNotIn("SENSITIVE", json.dumps(job))
-        self.assertEqual(rows(job["evidence"]), [[1, 1, 0, 0, 1, 1, 0, 0]])
+        self.assertEqual(rows(job["evidence"]), [[1, 1, 0, 0, 1, 1, 1, 0, 0]])
         self.tick(completed={"id": job["id"], "photos": [1]})
         self.assertEqual(self.status(), {"state": "ready", "result": [1]})
 
@@ -183,6 +183,41 @@ class BridgeTest(unittest.TestCase):
             self.assertIsNone(self.tick())
             self.clock.return_value += 11
         self.snapshot.assert_not_called()
+
+    def independent_job(self):
+        from app.astra_review import snapshot
+        self.snapshot.side_effect = snapshot
+        data = {"groups": [{"id": "private", "units": 1, "item": {"model": "MX100", "phu_kien": [
+            {"key": "a1", "ref": "RX401", "co_tem": True, "sl_moi_may": 1}]}, "cells": {"main": [["c"]]}}],
+            "chips": {"c": {"src": "ai", "images": ["a"]}}}
+        self.db.execute("UPDATE certificates SET data=?", (json.dumps(data),))
+        self.db.execute("UPDATE images SET ai=? WHERE id='a'",
+                        (json.dumps({"photo": "khong_sn", "ref": "RX401", "text": "REF RX401"}),))
+        self.clock.return_value += 15
+        job = self.start()
+        self.assertIn("cases", job["evidence"])
+        self.assertNotIn("RX401", json.dumps(job))
+        self.assertNotIn("private", json.dumps(job))
+        return job["id"]
+
+    def test_vote_is_checked_bound_to_photo_and_does_not_mutate_draft(self):
+        job = self.independent_job()
+        before = self.db.query_one("SELECT data FROM certificates")[0]
+        self.db.execute("UPDATE certificates SET updated_at=?", (self.clock(),))
+        self.tick(completed={"id": job, "decisions": [[9, 99], [True, 2], [1, 2], [1, 0]]})
+        status = self.status()
+        self.assertEqual(status["result"], [1])
+        self.assertEqual(status["findings"], [dict(image="a", photo=1, group=1, current=1, row=2,
+                                                  suggest=True, visual=0, reason="ref")])
+        self.assertEqual(self.db.query_one("SELECT data FROM certificates")[0], before)
+        self.db.execute("DELETE FROM images WHERE id='a'")
+        self.assertNotIn("findings", self.status())
+
+    def test_change_during_independent_review_invalidates_result(self):
+        job = self.independent_job()
+        self.db.execute("UPDATE images SET status='pending' WHERE id='b'")
+        self.tick(completed={"id": job, "decisions": [[1, 2]]})
+        self.assertNotIn("findings", self.status())
 
     def test_redacted_dispatch_filtered_completion_and_content_dedup(self):
         job = self.start()

@@ -43,6 +43,58 @@ class ReviewTests(unittest.TestCase):
         images[0]["filename"] = "custom.jpg"
         self.assertEqual(review(self.data, images)["step2"]["order"], "upload")
 
+    def test_one_label_fact_can_cover_many_units_without_chips(self):
+        self.group["item"]["phu_kien"] = [dict(key="a1", co_tem=True, sl_moi_may=40)]
+        self.group["overrides"] = {"a1": {"phu_luc": True}}
+        for field, value in (("ref", "R123"), ("lot", "L123"), ("year", "2025")):
+            with self.subTest(field=field):
+                self.group["facts"] = {"a1": [{"image": "1", field: value}]}
+                result = review(self.data, [])["step4"]
+                # Only the main row still lacks label evidence.
+                self.assertEqual(result["sample"], [dict(row="G1.M", expected=1, placed=0, draft=0)])
+                self.assertEqual(result["appendix"], ["G1.A1"])
+
+    def test_only_unplaced_metadata_reaches_ranking(self):
+        image = photo(101, 1)
+        image["ai"] = json.dumps(dict(photo="khong_sn", ref="XYZ123", text="REF XYZ123"))
+        step = review(self.data, [image])["step3"]
+        self.assertTrue(step["candidates"][0]["has_metadata"])
+        self.assertFalse(step["candidates"][0]["has_sn"])
+        self.assertNotIn("XYZ123", json.dumps(step))
+        self.group["facts"] = {"main": [{"image": "101", "ref": "XYZ123"}]}
+        self.assertEqual(review(self.data, [image])["step3"]["candidate_count"], 0)
+
+    def test_metadata_sources_and_blank_values(self):
+        self.group["units"] = 5
+        self.group["facts"] = {"main": [{"image": "1", "ref": " "}]}
+        self.group["item"]["sn_doc"] = [" "]
+        self.assertEqual(review(self.data, [])["step4"]["differences"], 1)
+        self.group["item"]["lot"] = "B123"
+        self.assertEqual(review(self.data, [])["step4"]["differences"], 0)
+        del self.group["item"]["lot"]
+        self.group["overrides"] = {"main": {"year": "2025"}}
+        self.assertEqual(review(self.data, [])["step4"]["differences"], 0)
+        del self.group["overrides"]
+        self.group["cells"] = {"main": [["c"]]}
+        self.data["chips"] = {"c": {"sn": " ", "ref": "R123"}}
+        self.assertEqual(review(self.data, [])["step4"]["differences"], 0)
+
+    def test_metadata_does_not_hide_expected_or_partial_serials(self):
+        self.group["item"]["phu_kien"] = [dict(key="a1", co_tem=True, sl_moi_may=3, sn_doc=["S1"])]
+        self.group["facts"] = {"a1": [{"lot": "B123"}]}
+        self.group["cells"] = {"main": [["c"]]}
+        self.data["chips"] = {"c": {"sn": "S1"}}
+        for kind, draft_count in (("request", 0), ("draft", 1)):
+            self.group["source"] = {"kind": kind}
+            self.assertEqual(review(self.data, [])["step4"]["sample"],
+                             [dict(row="G1.A1", expected=3, placed=0, draft=draft_count)])
+        del self.group["item"]["phu_kien"][0]["sn_doc"]
+        self.group["cells"]["a1"] = [["other"]]
+        self.data["chips"]["other"] = {"sn": "s1"}
+        result = review(self.data, [])["step4"]
+        self.assertEqual(result["sample"], [dict(row="G1.A1", expected=3, placed=1, draft=0)])
+        self.assertEqual(result["duplicate_sn_across_rows"], 1)
+
     def test_draft_appendix_and_override(self):
         self.group["source"] = {"kind": "draft"}
         serials = self.group["item"]["sn_doc"] = [str(i) for i in range(29)] + ["0"]

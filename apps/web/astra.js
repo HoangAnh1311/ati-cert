@@ -78,6 +78,7 @@
     const pairing = token !== null;
     if (!pairing && (paired === false || document.hidden)) return;
     const id = S.cert?.id || null;
+    const epoch = S.reviewEpoch;
     const step = id && [1, 2, 3, 4].includes(S.step) ? S.step : undefined;
     const hash = location.hash;
     const controller = new AbortController();
@@ -99,6 +100,7 @@
         toast('Đã kết nối Astra');
       } else if (data.state === 'unpaired') {
         paired = false;
+        window.showAstraFindings?.(null);
         render(null);
       } else {
         if (!['ready', 'busy', 'offline', 'error'].includes(data.state)) throw new Error('Invalid state');
@@ -107,13 +109,17 @@
         const routeId = hash.match(/^#\/?cert\/([^/]+)/)?.[1];
         const current = id && id === S.cert?.id && hash === location.hash && step === S.step
           && (!hash || routeId === String(id));
+        window.showAstraFindings?.(current && epoch === S.reviewEpoch && [3, 4].includes(step) ? data : null);
         render(data.state === 'error' ? 'offline' : data.state, current ? data.result : null,
           current ? stepNote(step, data.check) : '');
       }
     } catch (_) {
       if (request !== controller) return;
       if (pairing) toast('Không thể kết nối Astra. Vui lòng kiểm tra lại liên kết.', true);
-      else if (paired) render('offline');
+      else if (paired) {
+        window.showAstraFindings?.(null);
+        render('offline');
+      }
     } finally {
       if (request === controller) {
         clearTimeout(timer);
@@ -127,6 +133,7 @@
   window.addEventListener('hashchange', event => {
     const token = takeLink(event.oldURL ? new URL(event.oldURL).hash : '');
     if (token === null) {
+      window.showAstraFindings?.(null);
       if (el.title) render(displayed);
       return;
     }
@@ -137,6 +144,12 @@
     run();
   });
   document.addEventListener('visibilitychange', run);
+  window.refreshAstra = () => {
+    if (started && paired && !request) {
+      clearTimeout(timer);
+      timer = setTimeout(run, 800);
+    }
+  };
   window.startAstra = () => {
     if (started) return;
     started = true;
@@ -146,6 +159,7 @@
     started = false;
     cancel();
     paired = null;
+    window.showAstraFindings?.(null);
     render(null);
   };
 })();
