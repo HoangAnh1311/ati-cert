@@ -104,6 +104,7 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await worker.logged_in(provider))
                 self.assertFalse(await worker.logged_in(provider))
                 self.assertTrue(all(c.args[0] == command for c in cli.await_args_list))
+                self.assertTrue(all(c.kwargs["cwd"] is None for c in cli.await_args_list))
 
     async def test_provider_stdin_and_decision_validation(self):
         batch = [[3, 1, 0, 2, 2, 0, 1, 1, 0, 0, 1, [[2, 0, 1, 0, 80, 10, 0, 1]], 1]]

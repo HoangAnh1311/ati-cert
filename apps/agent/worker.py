@@ -160,11 +160,12 @@ async def cli(argv, timeout, stderr=DEVNULL, *, cwd=ROOT, prompt=None):
 
 async def logged_in(provider="cursor"):
     try:
+        # Inherit the detached process's stable directory, not the evictable npx package.
         if provider == "claude":
-            status = json.loads(await cli(("claude", "auth", "status", "--json"), 15))
+            status = json.loads(await cli(("claude", "auth", "status", "--json"), 15, cwd=None))
             return isinstance(status, dict) and status.get("loggedIn") is True
         if provider == "codex":
-            status = await cli(("codex", "login", "status"), 8, STDOUT)
+            status = await cli(("codex", "login", "status"), 8, STDOUT, cwd=None)
             return bool(re.search(r"(?im)^Logged in (?:using|with) \S", status))
         if provider != "cursor":
             return False
