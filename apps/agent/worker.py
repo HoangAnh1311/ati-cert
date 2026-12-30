@@ -69,7 +69,14 @@ Cases:
 """
 
 
-def review_prompt(batch):
+def load_policy():
+    policy = SKILL.read_text(encoding="utf-8").partition("## Independent review policy")[2].strip()
+    if not policy or len(policy) > 8000:
+        raise ValueError("Invalid ATICert review policy")
+    return policy
+
+
+def review_prompt(batch, policy=None):
     """Reject arbitrary server text. Only the local skill and bounded numbers enter the CLI."""
     if not isinstance(batch, list) or not 1 <= len(batch) <= 12:
         raise ValueError
@@ -91,10 +98,7 @@ def review_prompt(batch):
                 raise ValueError
             options.add(row[0])
         allowed[case[0]] = options
-    policy = SKILL.read_text(encoding="utf-8").partition("## Independent review policy")[2].strip()
-    if not policy or len(policy) > 8000:
-        raise ValueError
-    return policy + CASE_FORMAT + json.dumps(batch, allow_nan=False), allowed
+    return (policy or load_policy()) + CASE_FORMAT + json.dumps(batch, allow_nan=False), allowed
 
 
 def rows(evidence):
@@ -187,10 +191,10 @@ async def ask_reviewer(prompt, provider):
     return json.loads(reply["result"])
 
 
-async def review(evidence, provider="cursor"):
+async def review(evidence, provider="cursor", *, policy=None):
     try:
         if "cases" in evidence:
-            prompt, allowed = review_prompt(evidence["cases"])
+            prompt, allowed = review_prompt(evidence["cases"], policy)
         else:
             data = rows(evidence)
             if not data:
@@ -217,18 +221,22 @@ async def review(evidence, provider="cursor"):
     return None
 
 
+def checked_job(reply, message):
+    job = reply["job"]
+    if job is not None:
+        if (message["state"] != "ready" or not isinstance(job["id"], str)
+                or not 1 <= len(job["id"]) <= 128 or not isinstance(job["evidence"], dict)):
+            raise ValueError
+    return job
+
+
 async def exchange(ssh, message):
     ssh.stdin.write(json.dumps(message).encode() + b"\n")
     await ssh.stdin.drain()
     line = await ssh.stdout.readline()
     if not line.endswith(b"\n"):
         raise ConnectionError
-    job = json.loads(line)["job"]
-    if job is not None:
-        if (message["state"] != "ready" or not isinstance(job["id"], str)
-                or not 1 <= len(job["id"]) <= 128 or "evidence" not in job):
-            raise ValueError
-    return job
+    return checked_job(json.loads(line), message)
 
 
 async def main(provider="cursor"):

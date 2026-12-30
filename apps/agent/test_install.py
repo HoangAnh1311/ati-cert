@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 from apps.agent import __main__ as entry
 
@@ -70,13 +70,10 @@ class TestInstall(unittest.TestCase):
             entry.install()
         self.assertEqual(list(destination.iterdir()), [])
 
-    def test_install_run_checks_status_before_starting(self, log):
-        for state in ("ready", "busy", "error", "offline"):
-            with patch.object(entry.worker, "control", return_value=state) as control:
-                entry.main(["install", "codex", "--run"])
-                expected = [call("doctor", "codex")]
-                if state == "offline":
-                    expected.append(call("run", "codex"))
-                self.assertEqual(control.await_args_list, expected)
+    def test_install_run_connects_directly_without_ssh(self, log):
+        with patch.object(entry.worker, "control") as control, patch.object(entry.device, "connect") as connect:
+            entry.main(["install", "codex", "--run", "--url", "https://example.test"])
+            connect.assert_awaited_once_with("codex", "https://example.test")
+            control.assert_not_called()
         self.assertTrue(self.codex.exists())
         self.assertFalse(self.claude.exists())

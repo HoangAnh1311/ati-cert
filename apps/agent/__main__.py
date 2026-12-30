@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import worker
+from . import device, worker
 
 
 CLIENTS = {"codex": (".agents", "$aticert-review"), "claude": (".claude", "/aticert-review")}
@@ -48,12 +48,24 @@ def install(provider=None, *, user=False):
     for name in names:
         folder, _ = CLIENTS[name]
         path = root / folder / "skills" / "aticert-review"
-        body = source.replace("apps.agent doctor cursor", f"apps.agent doctor {name}")
-        body = body.replace("apps.agent run cursor", f"apps.agent run {name}")
-        if user:
-            body = body.replace("From the project root,", "From any directory,")
-            body = body.replace(" On Windows use `py -3` instead of `python3`.", "")
-            body = body.replace("Follow the README for", "Use").replace("python3 -m apps.agent", NPX)
+        command = NPX if user else "python3 -m apps.agent"
+        location = "From any directory" if user else "From the project root (on Windows replace python3 with py -3)"
+        header, _, _ = source.partition("# ATICert reviewer")
+        _, marker, policy = source.partition("The paired browser requests checks automatically:")
+        if not marker:
+            raise ValueError("Missing ATICert browser instructions.")
+        body = header + f"""# ATICert reviewer
+
+{location}, run `{command} status`.
+Report one line with the local provider, state and heartbeat age when available.
+Never print private pairing links, browser data or credentials.
+
+Only on explicit setup requests, use `{command} doctor {name}` to check login and
+`{command} run {name}` to open ATICert. Ask the user to compare the terminal and browser
+codes before approving. Do not start another reviewer while one is running.
+Use `{command} stop` only when the user asks to disconnect.
+
+""" + marker + policy
         if name == "codex":
             body = body.replace("disable-model-invocation: true\n", "")
             targets[path / "agents" / "openai.yaml"] = CODEX_POLICY
@@ -68,7 +80,10 @@ def install(provider=None, *, user=False):
           "Open a new session in this folder to check the reviewer.")
 
 
-async def launch(provider):
+async def launch(provider, url=None):
+    if provider != "cursor":
+        await device.connect(provider, url)
+        return
     state = await worker.control("doctor", provider)
     if state != "offline":
         print(f"An ATICert reviewer is already registered ({state}). No second worker started.")
@@ -82,11 +97,16 @@ def main(argv=None):
     setup = commands.add_parser("install", help="Install project skills for Codex and Claude Code")
     setup.add_argument("provider", nargs="?", choices=CLIENTS, help="Install only this skill")
     setup.add_argument("--user", action="store_true", help="Install for this user across projects")
-    setup.add_argument("--run", action="store_true", help="Also start the selected reviewer if offline")
-    for action in ("run", "doctor"):
-        commands.add_parser(action).add_argument("provider", choices=worker.PROVIDERS)
-    commands.add_parser("status")
-    commands.add_parser("pair")
+    setup.add_argument("--run", action="store_true", help="Pair and start a background reviewer")
+    run = commands.add_parser("run")
+    run.add_argument("provider", choices=worker.PROVIDERS)
+    for command in (setup, run):
+        command.add_argument("--url", help="ATICert HTTPS address (or set ATICERT_URL)")
+    commands.add_parser("doctor").add_argument("provider", choices=worker.PROVIDERS)
+    commands.add_parser("status", help="Show the local background reviewer's heartbeat")
+    commands.add_parser("stop", help="Stop the local reviewer and disconnect the browser")
+    commands.add_parser("ssh-status", help="Check the legacy shared SSH reviewer")
+    commands.add_parser("pair", help="Generate a link for the legacy SSH reviewer only")
     args = parser.parse_args(argv)
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8")
@@ -100,14 +120,25 @@ def main(argv=None):
         if not args.run:
             return
     try:
-        if args.command in ("install", "run"):
-            asyncio.run(launch(args.provider))
+        if args.command in ("status", "stop"):
+            from . import background
+            if args.command == "stop":
+                background.stop()
+                print("Local reviewer stop requested.")
+            else:
+                print(json.dumps(background.status()))
+        elif args.command in ("install", "run"):
+            asyncio.run(launch(args.provider, args.url))
+        elif args.command == "doctor" and args.provider in CLIENTS:
+            asyncio.run(device.check_login(args.provider))
+            print("CLI is signed in.")
         else:
-            asyncio.run(worker.control(args.command, getattr(args, "provider", "cursor")))
+            command = "status" if args.command == "ssh-status" else args.command
+            asyncio.run(worker.control(command, "cursor"))
     except KeyboardInterrupt:
         print("\nStopped.")
     except (OSError, asyncio.TimeoutError, KeyError, TypeError, json.JSONDecodeError):
-        sys.exit("Server connection failed. Check OpenSSH, GSKT_SSH_HOST and GSKT_REMOTE_DIR.")
+        sys.exit("Could not contact the reviewer. Check your connection and configuration.")
     except ValueError as exc:
         sys.exit(str(exc))
 

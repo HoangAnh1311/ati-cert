@@ -32,6 +32,19 @@ function setup(t) {
   return { run, doc:w.document };
 }
 
+test('local reviewer command copies the selected provider and web origin only', async t => {
+  const { run, doc } = setup(t);
+  run(`window.copied = ''; navigator.clipboard = { writeText: async value => { window.copied = value; } };
+    connectReviewer()`);
+  const command = doc.querySelector('[data-command]');
+  assert.equal(command.value, 'npx -y github:HoangAnh1311/ati-cert codex --url https://example.test');
+  const provider = doc.querySelector('[data-provider]');
+  provider.value = 'claude';
+  provider.onchange();
+  await doc.querySelector('[data-copy]').onclick();
+  assert.equal(run('window.copied'), 'npx -y github:HoangAnh1311/ati-cert claude --url https://example.test');
+});
+
 function uploadStep(t, multiple = false) {
   const { run, doc } = setup(t);
   run(`S.step = 2; window.requestAnimationFrame = fn => fn();

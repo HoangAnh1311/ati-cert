@@ -1,12 +1,13 @@
-"""Private Astra bridge. Only the SSH stdio process ever builds or sees evidence."""
+"""Review queues for paired local devices and the legacy SSH reviewer."""
 import argparse
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
@@ -17,10 +18,118 @@ COOKIE = "__Host-gskt-astra"
 SESSION = 30 * 86400
 HEARTBEAT = 35
 WORKER = "astra:worker"
+PENDING_SECONDS = 300
 
 
 def _hash(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+@contextmanager
+def _transaction():
+    with closing(sqlite3.connect(config.DATA_DIR / "gskt.db")) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
+def _prefix(digest):
+    return f"astra:local:{digest}:" if digest else "astra:"
+
+
+def _remove_device(conn, digest):
+    conn.execute("DELETE FROM review_devices WHERE digest=?", (digest,))
+    conn.execute("DELETE FROM kv WHERE key GLOB ?", (_prefix(digest) + "*",))
+
+
+def _unlink(conn, cookie):
+    if cookie:
+        row = conn.execute("SELECT digest FROM review_devices WHERE browser=?", (_hash(cookie),)).fetchone()
+        if row:
+            _remove_device(conn, row["digest"])
+
+
+def forget_device(request, response):
+    with _transaction() as conn:
+        _unlink(conn, request.cookies.get(COOKIE))
+    response.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="strict")
+
+
+def _same_origin(request):
+    if (request.headers.get("origin") != "https://" + request.headers["host"]
+            or request.headers.get("content-type", "").split(";")[0] != "application/json"):
+        raise HTTPException(403, "Confirm from the ATICert web app")
+
+
+@router.post("/connect")
+def connect(payload: dict, request: Request, response: Response):
+    """Only the logged-in browser can approve a pending terminal. Never expose the worker key."""
+    _same_origin(request)
+    digest = payload.get("digest")
+    provider = payload.get("provider")
+    if (not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)
+            or provider not in ("codex", "claude")):
+        raise HTTPException(400, "Invalid device")
+    cookie = secrets.token_urlsafe(32)
+    with _transaction() as conn:
+        now = db.now()
+        changed = conn.execute(
+            "UPDATE review_devices SET browser=?, expires=? "
+            "WHERE digest=? AND provider=? AND browser IS NULL AND expires>?",
+            (_hash(cookie), now + SESSION, digest, provider, now))
+        if not changed.rowcount:
+            raise HTTPException(403, "Expired or already used")
+        _unlink(conn, request.cookies.get(COOKIE))
+    response.set_cookie(COOKIE, cookie, max_age=SESSION, path="/", secure=True, httponly=True, samesite="strict")
+    return {"ok": True}
+
+
+@router.post("/disconnect")
+def disconnect(request: Request, response: Response):
+    _same_origin(request)
+    forget_device(request, response)
+    return {"ok": True}
+
+
+def _begin(digest, provider):
+    if provider not in ("codex", "claude"):
+        raise HTTPException(400, "Invalid provider")
+    with _transaction() as conn:
+        now = db.now()
+        for row in conn.execute("SELECT digest FROM review_devices WHERE expires<=?", (now,)).fetchall():
+            _remove_device(conn, row["digest"])
+        if conn.execute("SELECT count(*) FROM review_devices WHERE browser IS NULL").fetchone()[0] >= 128:
+            raise HTTPException(429, "Too many pending devices")
+        if not conn.execute("INSERT OR IGNORE INTO review_devices(digest,provider,expires) VALUES(?,?,?)",
+                            (digest, provider, now + PENDING_SECONDS)).rowcount:
+            raise HTTPException(409, "Device already exists")
+    return {"state": "pending", "expires_in": PENDING_SECONDS}
+
+
+@router.post("/device")
+def device(payload: dict, request: Request):
+    """Outbound HTTPS only. The bearer authorizes this device, never general API access."""
+    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", request.headers.get("authorization", ""))
+    if not match:
+        raise HTTPException(401, "Device key required")
+    digest = _hash(match[1])
+    action = payload.get("action")
+    if action == "begin":
+        return _begin(digest, payload.get("provider"))
+    if action == "close":
+        with _transaction() as conn:
+            _remove_device(conn, digest)
+        return {"ok": True}
+    record = db.query_one("SELECT browser,expires FROM review_devices WHERE digest=?", (digest,))
+    if not record or record["expires"] <= db.now():
+        raise HTTPException(401, "Device expired or disconnected")
+    if action == "poll":
+        return {"state": "connected" if record["browser"] else "pending"}
+    if not record["browser"]:
+        raise HTTPException(403, "Browser approval required")
+    if action != "tick" or payload.get("state") not in ("ready", "busy", "error"):
+        raise HTTPException(400, "Invalid heartbeat")
+    return {"job": _tick(payload, digest)}
 
 
 def issue_token():
@@ -30,7 +139,7 @@ def issue_token():
 
 
 @router.post("/pair")
-def pair(payload: dict, response: Response):
+def pair(payload: dict, response: Response, request: Request):
     token = payload.get("token")
 
     def consume(saved):
@@ -40,6 +149,8 @@ def pair(payload: dict, response: Response):
         return None
 
     db.kv_update("astra:pair", consume)
+    with _transaction() as conn:
+        _unlink(conn, request.cookies.get(COOKIE))
     session = secrets.token_urlsafe(32)
     db.kv_set("astra:session:" + _hash(session), db.now() + SESSION)
     response.set_cookie(COOKIE, session, max_age=SESSION, path="/", secure=True, httponly=True, samesite="strict")
@@ -80,12 +191,19 @@ def _online(worker, now):
 def status(payload: dict, request: Request):
     session = request.cookies.get(COOKIE)
     now = db.now()
-    if not session or db.kv_get("astra:session:" + _hash(session), 0) <= now:
+    record = session and db.query_one(
+        "SELECT digest,provider FROM review_devices WHERE browser=? AND expires>?", (_hash(session), now))
+    if not record and (not session or db.kv_get("astra:session:" + _hash(session), 0) <= now):
         return {"state": "unpaired", "result": None}
-    worker = db.kv_get(WORKER)
+    prefix = _prefix(record["digest"] if record else None)
+    worker_key = prefix + "worker"
+    worker = db.kv_get(worker_key)
+    reply = {"state": "offline", "result": None}
+    if record:
+        reply["provider"] = record["provider"]
     if not _online(worker, now):
-        return {"state": "offline", "result": None}
-    reply = {"state": worker["state"], "result": None}
+        return reply
+    reply["state"] = worker["state"]
     cid = payload.get("cert_id")
     if worker["state"] == "error" or not isinstance(cid, str) or not cid:
         return reply
@@ -94,7 +212,7 @@ def status(payload: dict, request: Request):
     rev = _revision(cid, now, partial=True)
     if not rev:
         return reply
-    cached = db.kv_get("astra:cert:" + cid)
+    cached = db.kv_get(prefix + "cert:" + cid)
     # Navigation saves unchanged data. An identical reviewed revision is still valid
     # during the quiet period, even though a new job cannot start yet.
     if cached and rev == "check:" + cached[0]:
@@ -102,7 +220,7 @@ def status(payload: dict, request: Request):
     elif rev.startswith("check:") and not checks:
         return reply
     if checks:
-        saved = db.kv_get("astra:checks:" + cid)
+        saved = db.kv_get(prefix + "checks:" + cid)
         if saved and saved[0] == rev.removeprefix("check:"):
             reply["check"] = saved[1].get(f"step{step}")
             if rev.startswith("check:"):
@@ -112,7 +230,7 @@ def status(payload: dict, request: Request):
         if isinstance(result, dict):
             reply["result"] = result["photos"]
             reply["findings"] = result["findings"]
-            reply["revision"] = rev
+            reply["revision"] = _hash(prefix + rev) if record else rev
         else:
             reply["result"] = result
         if not checks or "check" in reply:
@@ -127,7 +245,7 @@ def status(payload: dict, request: Request):
                 current["queue"][cid] = rev
             return current
 
-        db.kv_update(WORKER, enqueue)
+        db.kv_update(worker_key, enqueue)
     return reply
 
 
@@ -184,7 +302,7 @@ def _current(cid, rev, now, conn=None):
     return actual == rev or (partial and actual == rev.removeprefix("check:"))
 
 
-def _dispatch(conn, worker, prepared, now):
+def _dispatch(conn, worker, prepared, now, prefix):
     cid, rev, evidence, bindings = prepared
     partial = rev.startswith("check:")
     if worker["queue"].get(cid) != rev or (not partial and not _has_budget(worker, now)):
@@ -194,13 +312,13 @@ def _dispatch(conn, worker, prepared, now):
         return None
     if "step1" in evidence:
         from .astra_review import summary
-        _put(conn, "astra:checks:" + cid, [rev.removeprefix("check:"), summary(evidence)])
+        _put(conn, prefix + "checks:" + cid, [rev.removeprefix("check:"), summary(evidence)])
     if partial:
         return None
     batch = evidence.get("cases") or []
     cache_input = [cid, rev, bindings, evidence] if batch else evidence
-    key = "astra:result:" + _hash(json.dumps(cache_input, sort_keys=True))
-    _put(conn, "astra:cert:" + cid, [rev, key])
+    key = prefix + "result:" + _hash(json.dumps(cache_input, sort_keys=True))
+    _put(conn, prefix + "cert:" + cid, [rev, key])
     if conn.execute("SELECT 1 FROM kv WHERE key=?", (key,)).fetchone():
         return None
     allowed = [c["photo"] for c in evidence["step3"]["candidates"]
@@ -219,18 +337,21 @@ def _dispatch(conn, worker, prepared, now):
     return {"id": job_id, "evidence": evidence}
 
 
-def _tick(message):
+def _tick(message, digest=None):
     state = message["state"]
     if state not in ("ready", "busy", "error"):
         return None
-    prepared = _prepare(db.kv_get(WORKER), db.now(), busy=state == "busy") if state != "error" else None
-    # Atomically reserve the evidence hash, global budget and job before writing stdout.
-    # Use one short transaction across multiple kv keys (db.kv_update covers only one).
-    with closing(sqlite3.connect(config.DATA_DIR / "gskt.db")) as conn, conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN IMMEDIATE")
+    prefix = _prefix(digest)
+    worker_key = prefix + "worker"
+    prepared = _prepare(db.kv_get(worker_key), db.now(), busy=state == "busy") if state != "error" else None
+    # Recheck approval after the potentially slow second OCR pass, before dispatch.
+    with _transaction() as conn:
         now = db.now()
-        row = conn.execute("SELECT value FROM kv WHERE key=?", (WORKER,)).fetchone()
+        if digest and not conn.execute(
+                "SELECT 1 FROM review_devices WHERE digest=? AND browser IS NOT NULL AND expires>?",
+                (digest, now)).fetchone():
+            raise HTTPException(401, "Device expired or disconnected")
+        row = conn.execute("SELECT value FROM kv WHERE key=?", (worker_key,)).fetchone()
         worker = json.loads(row[0]) if row else {}
         if not _online(worker, now):
             worker = {"queue": {}, "starts": worker.get("starts", [])}
@@ -262,9 +383,9 @@ def _tick(message):
         worker["starts"] = [t for t in worker["starts"] if t > now - 3600]
         job = None
         if prepared and (not worker.get("active") or prepared[1].startswith("check:")):
-            job = _dispatch(conn, worker, prepared, now)
+            job = _dispatch(conn, worker, prepared, now, prefix)
         worker.update(at=now, state="busy" if worker.get("active") and state == "ready" else state)
-        _put(conn, WORKER, worker)
+        _put(conn, worker_key, worker)
         return job
 
 

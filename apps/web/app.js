@@ -374,6 +374,36 @@ async function route() {
 
 // ---------------- certificate list ----------------
 
+function connectReviewer() {
+  const body = dialog(`<h2>Kết nối AI cá nhân</h2>
+    <p>Chọn công cụ đã đăng nhập trên máy bạn. Tài khoản này sẽ dùng hạn mức của bạn để kiểm tra tem.</p>
+    <label class="field"><span>Công cụ</span><select data-provider autofocus>
+      <option value="codex">Codex</option><option value="claude">Claude Code</option>
+    </select></label>
+    <label class="field"><span>Chạy lệnh này trong Terminal hoặc PowerShell</span>
+      <textarea rows="3" readonly spellcheck="false" data-command></textarea></label>
+    <p class="small muted">Cần Node.js 18+, Git và Python 3.9+. Khi trang xác nhận mở ra, chỉ kết nối nếu mã trùng với Terminal.</p>
+    <div class="row dlg-actions"><button type="button" class="ghost" data-close>Đóng</button>
+      <button type="button" data-copy>Sao chép lệnh</button></div>`, 'narrow');
+  const provider = $('[data-provider]', body), command = $('[data-command]', body);
+  const update = () => {
+    const name = provider.value === 'claude' ? 'claude' : 'codex';
+    command.value = `npx -y github:HoangAnh1311/ati-cert ${name} --url ${location.origin}`;
+  };
+  provider.onchange = update;
+  update();
+  $('[data-copy]', body).onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(command.value);
+      toast('Đã sao chép lệnh');
+    } catch {
+      command.focus();
+      command.select();
+      toast('Nhấn Ctrl+C hoặc ⌘C để sao chép');
+    }
+  };
+}
+
 async function renderList() {
   await saveNow();
   S.cert = null;
@@ -383,6 +413,7 @@ async function renderList() {
     <div class="page-head">
       <h1>Chứng thư</h1>
       <div class="row">
+        ${/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(location.origin) ? '<button class="link-btn" id="connect-reviewer">Kết nối AI cá nhân</button>' : ''}
         <button class="ghost" id="append-cert" ${drafts.length ? '' : 'disabled title="Chưa có bản nháp"'}>Bổ sung vào bản nháp</button>
         <button id="new-cert">${icon('plus')} Tạo chứng thư mới</button>
       </div>
@@ -412,6 +443,7 @@ async function renderList() {
         </tbody>
       </table>
     </div>`;
+  $('#connect-reviewer')?.addEventListener('click', connectReviewer);
   $('#new-cert').addEventListener('click', async () => {
     const c = await api('/api/certs', { method: 'POST' });
     location.hash = `#/cert/${c.id}/1`;
@@ -539,7 +571,7 @@ function stepStates() {
     groups.length ? ['done', `${groups.length} thiết bị`] : ['todo', 'Chưa có thiết bị'],
     !imgs.length ? ['todo', 'Chưa có ảnh'] : busy ? ['busy', `AI đang đọc ${busy} ảnh`] : failed ? ['danger', `${failed} ảnh lỗi`]
       : trayImgs().length ? ['warn', `${trayImgs().length} ảnh chưa xếp thiết bị`] : ['done', `${imgs.length} ảnh`],
-    !imgs.length ? ['idle', 'Chờ ảnh'] : findings ? ['warn', `Astra · ${findings} ảnh cần xem`] : open ? ['warn', `${open} dòng cần xử lý`] : ['done', 'Đã xếp xong'],
+    !imgs.length ? ['idle', 'Chờ ảnh'] : findings ? ['warn', `${S.astraReview.name} · ${findings} ảnh cần xem`] : open ? ['warn', `${open} dòng cần xử lý`] : ['done', 'Đã xếp xong'],
     S.cert.status === 'exported' ? ['done', 'Đã xuất'] : sorted ? ['todo', 'Sẵn sàng xuất'] : ['idle', 'Chưa sẵn sàng'],
   ];
 }
@@ -3499,7 +3531,8 @@ function showAstraFindings(data) {
   S.astraReview = null;
   if (cert && revision && Array.isArray(data.findings) && [3, 4].includes(S.step)) {
     const root = $('#step .doc');
-    const review = S.astraReview = { cert, revision, root, epoch: S.reviewEpoch };
+    const name = data.provider === 'claude' ? 'Claude Code' : data.provider === 'codex' ? 'Codex' : 'Astra';
+    const review = S.astraReview = { cert, revision, root, name, epoch: S.reviewEpoch };
     for (const f of data.findings.slice(0, 5)) {
       const g = cert.data.groups[f.group - 1];
       const img = S.images.find(i => i.id === f.image && i.group_id === g?.id && i.status === 'done' && !i.purged);
@@ -3517,7 +3550,7 @@ function showAstraFindings(data) {
       const suggest = f.suggest && (!chip || chip.images.length === 1);
       const from = current ? kindName(g, current) : 'Chưa xếp';
       const value = { model: img.ai?.model, ref: proofOf(img)?.ref, document: proofOf(img)?.sn?.[0] }[f.reason];
-      const summary = `Astra · Ảnh ${f.photo}: ${reviewReasons[f.reason]}${value ? ` (${value})` : ''}${f.visual === 1 ? ' · Đã đọc lại' : ''}`;
+      const summary = `${name} · Ảnh ${f.photo}: ${reviewReasons[f.reason]}${value ? ` (${value})` : ''}${f.visual === 1 ? ' · Đã đọc lại' : ''}`;
       const detail = suggest ? `${from} → ${kindName(g, key)}` : 'Kiểm tra trên ảnh trước khi sửa';
       const note = document.createElement('div');
       note.dataset.astraNote = '';

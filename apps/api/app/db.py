@@ -46,6 +46,13 @@ _conn.executescript(
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS review_devices (
+        digest TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        browser TEXT UNIQUE,
+        expires REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS review_device_expiry ON review_devices(expires);
     """
 )
 _columns = {r["name"] for r in _conn.execute("PRAGMA table_info(images)")}

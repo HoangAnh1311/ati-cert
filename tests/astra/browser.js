@@ -9,9 +9,10 @@ const vm = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../../apps/web/astra.js'), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const digest = 'ab12ef34' + '9'.repeat(56);
 
-function browser(hash = '', hidden = false) {
-  const location = new URL('https://example.test/app?lang=vi' + hash);
+function browser(hash = '', hidden = false, protocol = 'https') {
+  const location = new URL(`${protocol}://example.test/app?lang=vi` + hash);
   const events = new EventTarget();
   const status = {
     hidden: true, style: {}, textContent: '',
@@ -23,18 +24,33 @@ function browser(hash = '', hidden = false) {
     },
     set innerHTML(_) { assert.fail('HTML insertion'); },
   };
+  const disconnect = Object.assign(new EventTarget(), {
+    hidden: true, disabled: false,
+    click() { this.dispatchEvent(new Event('click')); },
+  });
   const document = Object.assign(new EventTarget(), {
     hidden,
-    getElementById(id) { assert.equal(id, 'astra-status'); return status; },
+    getElementById(id) {
+      if (id === 'astra-disconnect') return disconnect;
+      assert.equal(id, 'astra-status');
+      return status;
+    },
     createElement() { return { style: {}, setAttribute() {} }; },
   });
   const requests = [], toasts = [], timers = new Map();
+  const answers = [], prompts = [], findings = [];
   const context = vm.createContext({
     URL, AbortController, document, location,
     history: { replaceState(_, __, url) { location.href = new URL(url, location).href; } },
     addEventListener: events.addEventListener.bind(events),
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
+    confirm(msg) {
+      prompts.push({ msg, hash: location.hash, requests: requests.length });
+      return answers.shift() ?? false;
+    },
+    showAstraFindings(data) { findings.push(data); },
+    showLogin() { context.stopAstra(); },
     fetch(path, options) {
       return new Promise((resolve, reject) => {
         requests.push({ path, options, body: JSON.parse(options.body), hash: location.hash, resolve, reject });
@@ -48,7 +64,7 @@ function browser(hash = '', hidden = false) {
   vm.runInContext(source, context);
   const state = vm.runInContext('const S = { cert: null }; S', context);
   return {
-    ...context, state, requests, status, timers, toasts,
+    ...context, state, requests, status, timers, toasts, disconnect, answers, prompts, findings,
     navigate(next) {
       const oldURL = location.href;
       location.hash = next;
@@ -65,8 +81,8 @@ function browser(hash = '', hidden = false) {
       timers.delete(fn);
       fn();
     },
-    async reply(data, ok = true) {
-      requests.at(-1).resolve({ ok, json: async () => data });
+    async reply(data, ok = true, status = ok ? 200 : 403) {
+      requests.at(-1).resolve({ ok, status, json: async () => data });
       await flush();
     },
   };
@@ -97,7 +113,8 @@ test('scrub before login, pair once, then poll with the current certificate', as
   }
   await b.reply({ state: 'ready', result: [42] });
   assert.equal(b.status.hidden, false);
-  assert.match(b.status.textContent, /Sẵn sàng/);
+  assert.match(b.status.textContent, /Astra: Sẵn sàng/);
+  assert.equal(b.disconnect.hidden, true);
   assert.equal(b.status.title, '');
   b.state.cert = Object.freeze({ id: 'one' });
   b.navigate('#/cert/one/1');
@@ -232,4 +249,184 @@ test('navigation clears old recommendations; stale replies and logout cannot res
   assert.equal(b.timers.size, 0);
   b.startAstra();
   assert.deepEqual(b.requests.at(-1).body, { cert_id: 'two' });
+});
+
+test('local link is scrubbed before login; only a visible, confirmed link is sent', async () => {
+  const b = browser(`#/connect/codex/${digest}`, true);
+  assert.equal(b.location.href, 'https://example.test/app?lang=vi');
+  b.stopAstra();
+  b.startAstra();
+  assert.equal(b.prompts.length, 0);
+  assert.equal(b.requests.length, 0);
+  b.answers.push(true);
+  b.visibility(false);
+  b.startAstra();
+  assert.equal(b.prompts.length, 1);
+  const prompt = b.prompts[0];
+  assert.equal(prompt.requests, 0);
+  assert.equal(prompt.hash, '');
+  for (const text of ['AB12EF34', 'Terminal', 'Codex', 'chạy nền', 'máy của bạn', 'hạn mức']) {
+    assert.ok(prompt.msg.includes(text));
+  }
+  assert.doesNotMatch(prompt.msg, /ab12ef349/i);
+  const req = b.requests[0];
+  assert.equal(req.path, '/api/astra/connect');
+  assert.deepEqual(req.body, { provider: 'codex', digest });
+  assert.equal(req.options.method, 'POST');
+  assert.equal(req.options.credentials, 'same-origin');
+  assert.equal(req.options.mode, 'same-origin');
+  assert.equal(req.options.headers['Content-Type'], 'application/json');
+  assert.equal(req.options.redirect, 'error');
+  assert.equal(b.status.hidden, true);
+  assert.deepEqual(b.toasts, []);
+  await b.reply({ ok: true });
+  assert.deepEqual(b.toasts, [{ msg: 'Đã kết nối Codex', bad: false }]);
+  assert.equal(b.requests[1].path, '/api/astra/status');
+  assert.deepEqual(b.requests[1].body, { cert_id: null });
+  await b.reply({ state: 'offline', provider: 'codex' });
+  assert.match(b.status.textContent, /Codex: Mất kết nối/);
+  assert.equal(b.disconnect.hidden, false);
+  b.tick();
+  b.requests.at(-1).reject(new Error('unavailable'));
+  await flush();
+  assert.match(b.status.textContent, /Codex: Mất kết nối/);
+  assert.equal(b.disconnect.hidden, false);
+});
+
+test('cancel preserves the route, active review, and outstanding poll without reconnecting', async () => {
+  const b = browser('#/cert/one/3');
+  Object.assign(b.state, { cert: { id: 'one' }, step: 3 });
+  let routes = 0;
+  b.addEventListener('hashchange', () => routes++);
+  b.startAstra();
+  const report = { state: 'ready', provider: 'claude', result: [3], revision: 'r1' };
+  await b.reply(report);
+  const before = b.status['aria-label'];
+  b.tick();
+  b.navigate(`#/connect/codex/${digest}`);
+  assert.equal(b.prompts[0].hash, '#/cert/one/3');
+  assert.equal(b.location.hash, '#/cert/one/3');
+  assert.equal(routes, 0);
+  assert.equal(b.requests.length, 2);
+  assert.equal(b.requests[1].options.signal.aborted, false);
+  assert.equal(b.status['aria-label'], before);
+  assert.equal(b.findings.at(-1), report);
+  assert.equal(b.disconnect.hidden, false);
+  assert.deepEqual(b.toasts, []);
+  await b.reply({ state: 'busy', provider: 'claude' });
+  assert.match(b.status.textContent, /Claude: Đang xử lý/);
+  b.tick();
+  assert.equal(b.requests.at(-1).path, '/api/astra/status');
+  assert.equal(b.prompts.length, 1);
+});
+
+test('unpaired stays idle on cancel or malformed links; a fresh link can connect once', async () => {
+  const b = browser('#/catalog');
+  b.startAstra();
+  await b.reply({ state: 'unpaired', provider: 'claude' });
+  assert.equal(b.disconnect.hidden, true);
+  for (const suffix of [`codex/${digest.toUpperCase()}`, `claude/${digest.slice(1)}`, `codex/${digest}0`,
+    `claude/${digest}/extra`, `other/${digest}`, `<img>/${digest}`, '']) {
+    b.navigate('#/connect/' + suffix);
+    assert.equal(b.location.hash, '#/catalog');
+    assert.equal(b.toasts.at(-1).bad, true);
+  }
+  assert.equal(b.prompts.length, 0);
+  assert.ok(b.toasts.every(t => !t.msg.includes(digest) && !t.msg.includes('<')));
+  b.navigate(`#/connect/claude/${digest}`);
+  b.visibility(true);
+  b.visibility(false);
+  assert.equal(b.prompts.length, 1);
+  assert.equal(b.requests.length, 1);
+  assert.equal(b.timers.size, 0);
+  b.answers.push(true, true);
+  b.navigate(`#/connect/claude/${digest}`);
+  assert.match(b.prompts.at(-1).msg, /Claude/);
+  assert.deepEqual(b.requests.at(-1).body, { provider: 'claude', digest });
+  await b.reply({ ok: 'true', detail: digest });
+  assert.equal(b.toasts.at(-1).bad, true);
+  assert.ok(!b.toasts.at(-1).msg.includes(digest));
+  assert.equal(b.timers.size, 0);
+  assert.equal(b.requests.length, 2);
+  b.navigate(`#/connect/claude/${digest}`);
+  await b.reply({ ok: true });
+  await b.reply({ state: 'ready', provider: 'claude' });
+  assert.match(b.status.textContent, /Claude: Sẵn sàng/);
+  assert.equal(b.disconnect.hidden, false);
+
+  const insecure = browser(`#/connect/claude/${digest}`, false, 'http');
+  assert.equal(insecure.location.hash, '');
+  insecure.startAstra();
+  assert.equal(insecure.prompts.length, 0);
+  assert.equal(insecure.requests[0].path, '/api/astra/status');
+});
+
+test('disconnect requires consent, recovers on failure, and clears stale results on success', async () => {
+  const b = browser('#/cert/one/4');
+  Object.assign(b.state, { cert: { id: 'one' }, step: 4 });
+  b.startAstra();
+  const report = { state: 'ready', provider: 'claude', result: [4], revision: 'r1' };
+  await b.reply(report);
+  b.disconnect.click();
+  assert.match(b.prompts[0].msg, /Ngắt kết nối Claude/);
+  assert.equal(b.requests.length, 1);
+  assert.equal(b.findings.at(-1), report);
+  b.answers.push(true, true);
+  b.disconnect.click();
+  const req = b.requests.at(-1);
+  assert.equal(req.path, '/api/astra/disconnect');
+  assert.deepEqual(req.body, {});
+  assert.equal(req.options.method, 'POST');
+  assert.equal(req.options.redirect, 'error');
+  assert.equal(req.options.credentials, 'same-origin');
+  assert.equal(req.options.headers['Content-Type'], 'application/json');
+  assert.equal(b.findings.at(-1), null);
+  assert.equal(b.status.title, '');
+  assert.equal(b.disconnect.disabled, true);
+  assert.deepEqual(b.toasts, []);
+  await b.reply({ detail: '<script>' }, false);
+  assert.equal(b.toasts.at(-1).bad, true);
+  assert.equal(b.disconnect.disabled, false);
+  await b.reply(report);
+  b.tick();
+  const poll = b.requests.at(-1);
+  b.disconnect.click();
+  assert.equal(poll.options.signal.aborted, true);
+  await b.reply({ ok: true });
+  assert.equal(b.toasts.at(-1).bad, false);
+  assert.equal(b.status.hidden, true);
+  assert.equal(b.disconnect.hidden, true);
+  assert.equal(b.findings.at(-1), null);
+  assert.equal(b.timers.size, 0);
+  b.visibility(false);
+  assert.equal(b.requests.at(-1).path, '/api/astra/disconnect');
+});
+
+test('reject unknown provider labels and discard stale checks and session-bound links', async () => {
+  const b = browser('#/cert/one/3');
+  Object.assign(b.state, { cert: { id: 'one' }, step: 3 });
+  b.startAstra();
+  b.state.reviewEpoch = 1;
+  await b.reply({ state: 'ready', provider: '<img onerror=alert(1)>', check: { tray: 2 }, result: [1] });
+  assert.equal(b.status['aria-label'], 'Astra: Sẵn sàng');
+  assert.equal(b.status.title, '');
+  assert.equal(b.findings.at(-1), null);
+  assert.equal(b.disconnect.hidden, true);
+  b.visibility(true);
+  b.navigate(`#/connect/claude/${digest}`);
+  b.stopAstra();
+  b.startAstra();
+  b.visibility(false);
+  assert.equal(b.prompts.length, 0);
+  assert.equal(b.requests.at(-1).path, '/api/astra/status');
+  await b.reply({ state: 'ready', provider: 'codex' });
+  b.answers.push(true);
+  b.navigate(`#/connect/claude/${digest}`);
+  await b.reply({}, false, 401);
+  assert.equal(b.timers.size, 0);
+  assert.equal(b.status.hidden, true);
+  assert.equal(b.disconnect.hidden, true);
+  b.startAstra();
+  assert.equal(b.requests.at(-1).path, '/api/astra/status');
+  assert.equal(b.prompts.length, 1);
 });

@@ -92,6 +92,13 @@ main:focus { outline: none; }
 .side-step.st-idle .step-name { color: var(--text-muted); font-weight: 500; }
 .side-foot { margin-top: auto; display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); padding: var(--sp-3) var(--sp-2) 0; border-top: 1px solid var(--border); }
 .ai-status { font-size: var(--fs-sm); color: var(--text-muted); }
+.astra-row { display: contents; }
+.astra-row:has(button:not([hidden])) { display: flex; align-items: baseline; gap: var(--sp-1); max-width: 100%; }
+#astra-disconnect { flex: none; text-decoration: underline; }
+@media (min-width: 901px) {
+  .side-collapsed .side-foot .astra-row { display: contents; }
+  .side-collapsed #astra-disconnect { display: none; }
+}
 #astra-status { white-space: pre-line; overflow-wrap: anywhere; max-width: 100%; }
 .ai-status.ok::before, .status-ring, .side-collapsed .side-foot::before { content: ""; display: inline-block; width: 9px; height: 9px; border: 2px solid currentColor; border-radius: 50%; vertical-align: 1px; }
 .ai-status.ok::before { color: var(--success-mark); margin-right: 4px; }

@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import barcode, cert_import, config, draft_export, db, docgen, fuse, images, label_evidence, matcher, pool, request_import, sequence, vision, verify
 from .storage import storage
-from .astra import router as astra_router
+from .astra import forget_device, router as astra_router
 from .routes_cfg import router as cfg_router
 
 log = logging.getLogger("gskt")
@@ -580,6 +580,11 @@ async def require_login(request: Request, call_next):
         return JSONResponse({"detail": f"File vượt quá {config.MAX_UPLOAD_MB} MB"}, status_code=413, headers={"Connection": "close"})
     path = request.url.path
     public = path in ("/", "/api/login", "/api/me") or path.startswith("/static/")
+    if path == "/api/astra/device" and request.method == "POST":
+        # The terminal has a device-scoped bearer, not a browser login.
+        if not length.isdigit() or int(length) > 4096:
+            return JSONResponse({"detail": "Invalid heartbeat size"}, status_code=413)
+        public = True
     if config.APP_PASSWORD and not public and not valid_session(request.cookies.get(COOKIE, "")):
         return JSONResponse({"detail": "Chưa đăng nhập"}, status_code=401)
     response = await call_next(request)
@@ -607,9 +612,10 @@ async def login(payload: dict):
 
 
 @app.post("/api/logout")
-async def logout():
+def logout(request: Request):
     response = JSONResponse({"ok": True})
     response.delete_cookie(COOKIE)
+    forget_device(request, response)
     return response
 
 

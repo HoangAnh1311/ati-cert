@@ -1,6 +1,7 @@
 """Offline bridge tests: real SQLite schema, synthetic config/evidence, in-process HTTPS."""
 import io
 import json
+import secrets
 import sys
 import tempfile
 import types
@@ -37,7 +38,7 @@ class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(self.api, base_url="https://testserver")
         self.addCleanup(self.client.close)
-        for table in ("certificates", "deleted_images", "kv"):
+        for table in ("certificates", "deleted_images", "kv", "review_devices"):
             self.db.execute("DELETE FROM " + table)
         self.clock = Mock(return_value=self.db.db_now())
         clock = patch.object(self.db, "now", self.clock)
@@ -76,6 +77,90 @@ class BridgeTest(unittest.TestCase):
 
     def tick(self, state="ready", **kwargs):
         return self.bridge._tick({"state": state, **kwargs})
+
+    def terminal(self, key, action="tick", **fields):
+        return self.client.post("/api/astra/device", headers={"Authorization": "Bearer " + key},
+                                json={"action": action, "state": "ready", **fields})
+
+    def approve(self, key, provider="codex", browser=None, origin="https://testserver"):
+        return (browser or self.client).post("/api/astra/connect", headers={"Origin": origin},
+                                             json={"provider": provider, "digest": self.bridge._hash(key)})
+
+    def test_local_device_requires_explicit_one_time_approval(self):
+        key = secrets.token_urlsafe(32)
+        self.assertEqual(self.client.post("/api/astra/device", json={}).status_code, 401)
+        self.assertEqual(self.terminal(key).status_code, 401)
+        self.assertEqual(self.terminal(key, "begin", provider="codex").json()["state"], "pending")
+        self.assertEqual(self.terminal(key, "begin", provider="codex").status_code, 409)
+        self.assertEqual(self.terminal(key).status_code, 403)
+        self.assertEqual(self.approve(key, "claude").status_code, 403)
+        self.assertEqual(self.approve(key, origin="https://other.test").status_code, 403)
+        self.assertEqual(self.terminal(key, "poll").json()["state"], "pending")
+        self.assertTrue(self.approve(key).json()["ok"])
+        self.assertEqual(self.approve(key).status_code, 403)
+        self.assertEqual(self.terminal(key, "poll").json()["state"], "connected")
+        self.assertEqual(self.status()["state"], "offline")
+        self.assertEqual(self.terminal(key).json(), {"job": None})
+        self.assertEqual(self.status(None), {"state": "ready", "provider": "codex", "result": None})
+        self.assertNotIn(key, str(dict(self.db.query_one("SELECT * FROM review_devices"))))
+        self.assertEqual(self.client.post("/api/astra/disconnect", json={},
+                                         headers={"Origin": "https://testserver"}).status_code, 200)
+        self.assertEqual(self.terminal(key).status_code, 401)
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assertFalse(self.db.query("SELECT key FROM kv WHERE key GLOB 'astra:local:*'"))
+
+    def test_device_queues_budgets_and_results_are_independent_even_for_same_draft(self):
+        a, b = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        other = TestClient(self.api, base_url="https://testserver")
+        self.addCleanup(other.close)
+        self.tick()
+        for key, name, browser in ((a, "codex", self.client), (b, "claude", other)):
+            self.assertTrue(self.terminal(key, "begin", provider=name).is_success)
+            self.assertTrue(self.approve(key, name, browser).is_success)
+            self.assertIsNone(self.terminal(key).json()["job"])
+        self.assertEqual(self.status()["provider"], "codex")
+        self.assertIsNone(self.terminal(b).json()["job"])
+        first = self.terminal(a).json()["job"]
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.db.kv_get(self.bridge.WORKER)["starts"], [])
+        self.terminal(a, completed={"id": first["id"], "photos": [4]})
+        self.assertEqual(self.status()["result"], [4])
+        poll = lambda: other.post("/api/astra/status", json={"cert_id": CID}).json()
+        self.assertEqual(poll(), {"state": "ready", "result": None, "provider": "claude"})
+        second = self.terminal(b).json()["job"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.terminal(b, completed={"id": first["id"], "photos": [1]})
+        self.assertIsNone(poll()["result"])
+        self.terminal(b, completed={"id": second["id"], "photos": [1]})
+        self.assertEqual(poll()["result"], [1])
+        self.assertEqual(self.status()["result"], [4])
+        self.terminal(a, "close")
+        self.assertEqual(self.status()["state"], "unpaired")
+        self.assertEqual(poll()["result"], [1])
+
+    def test_device_replacement_expiry_and_revocation_during_snapshot(self):
+        a, b, c = [secrets.token_urlsafe(32) for _ in range(3)]
+        self.terminal(a, "begin", provider="codex")
+        self.clock.return_value += 300
+        self.assertEqual(self.approve(a).status_code, 403)
+        for key in (a, b):
+            self.terminal(key, "begin", provider="codex")
+            self.assertTrue(self.approve(key).is_success)
+        self.assertEqual(self.terminal(a).status_code, 401)
+        self.terminal(b)
+        self.status()
+
+        def revoke(*args):
+            self.terminal(b, "close")
+            return self.evidence
+
+        self.snapshot.side_effect = revoke
+        self.assertEqual(self.terminal(b).status_code, 401)
+        self.terminal(c, "begin", provider="codex")
+        self.assertTrue(self.approve(c).is_success)
+        self.clock.return_value += self.bridge.SESSION
+        self.assertEqual(self.terminal(c).status_code, 401)
+        self.assertEqual(self.status()["state"], "unpaired")
 
     def start(self):
         self.assertEqual(self.pair().status_code, 200)

@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # ATICert reviewer
 
-From the project root, run `python3 -m apps.agent status`. On Windows use `py -3` instead of `python3`.
+From the project root, run `python3 -m apps.agent ssh-status`. On Windows use `py -3` instead of `python3`.
 Report a single line: Ready, Busy, CLI error or Offline, with `age_s` when available. If SSH fails, report
 that status could not be verified. This is a server heartbeat, not proof of browser pairing.
 

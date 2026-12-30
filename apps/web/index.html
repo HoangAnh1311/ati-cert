@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ATICert · Chứng thư giám định</title>
-  <link rel="icon" type="image/svg+xml" href="/static/aticert.svg?v=66">
-  <link rel="stylesheet" href="/static/styles.css?v=68">
+  <link rel="icon" type="image/svg+xml" href="/static/aticert.svg?v=69">
+  <link rel="stylesheet" href="/static/styles.css?v=69">
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="icon-library" aria-hidden="true">
@@ -43,13 +43,13 @@
   <div class="shell" id="shell">
     <header class="mobile-bar">
       <button type="button" class="icon-btn menu-toggle" id="side-open" aria-controls="sidebar" aria-expanded="false" aria-label="Mở menu"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-menu"/></svg></button>
-      <a class="brand" href="#/"><img class="brand-mark" src="/static/aticert.svg?v=66" alt="">ATICert</a>
+      <a class="brand" href="#/"><img class="brand-mark" src="/static/aticert.svg?v=69" alt="">ATICert</a>
       <span class="mobile-ctx" id="mobile-ctx"></span>
     </header>
 
     <aside class="sidebar" id="sidebar" aria-label="Thanh điều hướng">
       <div class="side-head">
-        <a class="brand" href="#/" title="ATICert · Chứng thư giám định"><img class="brand-mark" src="/static/aticert.svg?v=66" alt=""><span class="side-label">ATICert <small>Chứng thư giám định</small></span></a>
+        <a class="brand" href="#/" title="ATICert · Chứng thư giám định"><img class="brand-mark" src="/static/aticert.svg?v=69" alt=""><span class="side-label">ATICert <small>Chứng thư giám định</small></span></a>
         <button type="button" class="icon-btn side-collapse" id="side-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="Thu gọn thanh bên" title="Thu gọn thanh bên ( [ )"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#ui-collapse"/></svg></button>
       </div>
       <nav id="nav" class="side-nav" aria-label="Chính" hidden>
@@ -60,7 +60,10 @@
       <section class="side-cert" id="side-cert" aria-label="Chứng thư đang mở" hidden></section>
       <div class="side-foot">
         <span id="ai-status" class="ai-status" title="" role="status">AI: …</span>
-        <span id="astra-status" class="ai-status" role="status" hidden></span>
+        <div class="astra-row">
+          <span id="astra-status" class="ai-status" role="status" hidden></span>
+          <button type="button" class="link-btn" id="astra-disconnect" aria-label="Ngắt kết nối" title="Ngắt kết nối" hidden>Ngắt</button>
+        </div>
         <button type="button" class="ghost small" id="logout" hidden>Đăng xuất</button>
       </div>
     </aside>
@@ -76,7 +79,7 @@
   <div id="live" class="sr-only" aria-live="polite"></div>
 
   <script src="/static/vendor/Sortable.min.js"></script>
-  <script src="/static/astra.js?v=68"></script>
-  <script src="/static/app.js?v=68"></script>
+  <script src="/static/astra.js?v=69"></script>
+  <script src="/static/app.js?v=69"></script>
 </body>
 </html>
